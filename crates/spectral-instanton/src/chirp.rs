@@ -644,7 +644,10 @@ pub fn jacobian_matvec<P: Pes>(
     Ok(out)
 }
 
-/// `J v` with the nodal products `H(x_t) δx_t` supplied by `product(t, δx_t)`.
+/// [`jacobian_matvec`] with the curvature at node `t` supplied by
+/// `product(t, δx_t)` in place of the surface. The kinetic part is the same.
+/// A product of the wrong length is [`SiError::value`]. A non-finite product,
+/// mass, direction, or image is [`SiError::NonFinite`].
 pub fn jacobian_matvec_nodal<F>(
     k_count: usize,
     masses: &[f64],
@@ -655,6 +658,11 @@ pub fn jacobian_matvec_nodal<F>(
 where
     F: FnMut(usize, &[f64]) -> Result<Vec<f64>, SiError>,
 {
+    if masses.iter().any(|mass| !mass.is_finite()) || v.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("a nodal Jacobian input"),
+        });
+    }
     let d = masses.len();
     let nodes = grid.nodes();
     let dx = on_grid(v, k_count, d, grid, 0)?;
@@ -664,12 +672,22 @@ where
         if image.len() != d {
             return Err(SiError::value("directional product length"));
         }
+        if image.iter().any(|value| !value.is_finite()) {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal curvature product"),
+            });
+        }
         hv[t * d..(t + 1) * d].copy_from_slice(&image);
     }
     let mut out = potential_projection(&hv, k_count, d, grid)?;
     let kin = kinetic_gradient(v, k_count, masses, grid)?;
     for i in 0..out.len() {
         out[i] += kin[i];
+    }
+    if out.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("a nodal Jacobian image"),
+        });
     }
     Ok(out)
 }
@@ -1939,6 +1957,105 @@ mod tests {
         );
         assert_eq!(counter.gradient, grid.nodes() as u64);
         assert_eq!(counter.hessian, grid.nodes() as u64);
+    }
+
+    #[test]
+    fn nodal_matvec_with_exact_blocks_is_the_product_matvec() {
+        let d = 2usize;
+        let k_count = 12usize;
+        let masses = vec![3.0, 0.5];
+        let a = vec![-0.4, 0.1, 0.1, 0.9];
+        let mut pes = Quadratic { a: a.clone(), d };
+        let grid = ChirpGrid::new(ChirpMap::new(0.8, 5.0e-2).unwrap(), 7.0, 2 * k_count).unwrap();
+        let coeff: Vec<f64> = (0..k_count * d)
+            .map(|i| ((i * 7 + 3) % 11) as f64 / 11.0 - 0.5)
+            .collect();
+        let v: Vec<f64> = (0..k_count * d)
+            .map(|i| ((i * 5 + 1) % 13) as f64 / 13.0 - 0.5)
+            .collect();
+        let mut counter = CallCounter::default();
+        let eval = evaluate(&coeff, k_count, &masses, &grid, 0.0, &mut pes, &mut counter).unwrap();
+        assert_eq!(eval.gradient.len(), grid.nodes() * d);
+        for t in 0..grid.nodes() {
+            let x = &eval.path[t * d..(t + 1) * d];
+            assert_eq!(&eval.gradient[t * d..(t + 1) * d], pes.apply(x).as_slice());
+        }
+        let jv = jacobian_matvec(
+            &eval.path,
+            k_count,
+            &masses,
+            &grid,
+            &v,
+            &mut pes,
+            &mut counter,
+        )
+        .unwrap();
+        let before = counter;
+        let mut visited = vec![false; grid.nodes()];
+        let nodal = jacobian_matvec_nodal(k_count, &masses, &grid, &v, |t, dx| {
+            visited[t] = true;
+            Ok(pes.apply(dx))
+        })
+        .unwrap();
+        assert!(visited.iter().all(|seen| *seen));
+        assert_eq!(counter, before);
+        assert_eq!(nodal, jv);
+    }
+
+    #[test]
+    fn nodal_matvec_refuses_a_non_finite_product() {
+        let masses = [1.0, 1.0];
+        let grid = ChirpGrid::new(ChirpMap::new(0.8, 5.0e-2).unwrap(), 4.0, 8).unwrap();
+        let v = vec![0.1; 4];
+        let refused =
+            jacobian_matvec_nodal(2, &masses, &grid, &v, |_t, _dx| Ok(vec![f64::NAN, 0.0]));
+        assert!(matches!(
+            refused,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal curvature product"),
+            })
+        ));
+        let infinite = jacobian_matvec_nodal(2, &masses, &grid, &v, |_t, _dx| {
+            Ok(vec![f64::INFINITY, 0.0])
+        });
+        assert!(matches!(
+            infinite,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal curvature product"),
+            })
+        ));
+    }
+
+    #[test]
+    fn nodal_matvec_refuses_a_non_finite_mass_or_image() {
+        let grid = ChirpGrid::new(ChirpMap::new(0.8, 5.0e-2).unwrap(), 4.0, 8).unwrap();
+        let v = vec![0.1; 4];
+        fn finite(_t: usize, _dx: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(vec![0.0, 0.0])
+        }
+        let nan_mass = jacobian_matvec_nodal(2, &[f64::NAN, 1.0], &grid, &v, finite);
+        assert!(matches!(
+            nan_mass,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal Jacobian input"),
+            })
+        ));
+        let infinite_mass = jacobian_matvec_nodal(2, &[f64::INFINITY, 1.0], &grid, &v, finite);
+        assert!(matches!(
+            infinite_mass,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal Jacobian input"),
+            })
+        ));
+        let overflow = jacobian_matvec_nodal(2, &[1.0, 1.0], &grid, &v, |_t, _dx| {
+            Ok(vec![1.0e308, -1.0e308])
+        });
+        assert!(matches!(
+            overflow,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal Jacobian image"),
+            })
+        ));
     }
 
     /// Trapezoid sums on `[0, π]` of integrands even about both ends, doubled

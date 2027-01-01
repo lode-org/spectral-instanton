@@ -236,25 +236,24 @@ fn the_rate_settles_with_the_number_of_modes() {
 
 #[test]
 fn a_row_without_a_useful_error_is_refused() {
-    let report = debye("moved-line", 14, [50.0, 20.0, 2.0], &[1.778]);
+    // log10(k beta hbar) from the hierarchical equations of motion. Another line between fast and
+    // slow modes leaves less than 2 k_B T of a barrier in the first bath.
+    for (name, parts, factor, exact) in [
+        ("moved-line", [50.0, 20.0, 2.0], 1.778, -1.302),
+        ("half-the-cutoff", [50.0, 10.0, 4.0], 2.4, -1.548),
+    ] {
+        let report = debye(name, 14, parts, &[factor]);
+        let row = &report["results"][0];
+        assert_eq!(row["status"], "ok", "{row}");
+        let distance = (number(row, "log10_reduced_rate") - exact).abs();
+        assert!(distance < number(row, "log10_error"), "{row}");
+    }
+
+    let report = debye("wide-error", 14, [50.0, 10.0, 8.0], &[3.2]);
     let row = &report["results"][0];
     assert_eq!(row["status"], "refused");
     assert!(row["rate_per_s"].is_null() && row["log10_error"].is_null());
     let reason = row["refusal"]["reason"].as_str().unwrap();
-    assert!(
-        reason.contains("the line between fast and slow modes"),
-        "{reason}"
-    );
-
-    // log10(k beta hbar) is -1.548 in the hierarchical equations of motion.
-    let report = debye("half-the-cutoff", 14, [50.0, 10.0, 4.0], &[2.4]);
-    let row = &report["results"][0];
-    assert_eq!(row["status"], "ok", "{row}");
-    let distance = (number(row, "log10_reduced_rate") + 1.548).abs();
-    assert!(distance < number(row, "log10_error"), "{row}");
-
-    let report = debye("wide-error", 14, [50.0, 10.0, 8.0], &[3.2]);
-    let reason = report["results"][0]["refusal"]["reason"].as_str().unwrap();
     assert!(
         reason.contains("the estimated error of the log10"),
         "{reason}"
@@ -481,24 +480,15 @@ fn the_sign_of_the_coupling_does_not_matter() {
 
 #[test]
 fn a_row_without_one_of_the_limits_is_refused() {
-    let config = bath(
-        "no-barrier",
-        &[(FACTORS, "coupling_factors = [20.0, 40.0]")],
-    );
+    let config = bath("no-barrier", &[(FACTORS, "coupling_factors = [40.0]")]);
     let output = any_coupling(&config, &[]);
     assert_eq!(output.status.code(), Some(3));
-    for (row, message) in report(&output)["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(["barrier on the lower adiabatic surface is 1.67", "no "])
-    {
-        assert_eq!(row["status"], "refused");
-        assert!(row["rate_per_s"].is_null() && row["log10_error"].is_null());
-        let reason = row["refusal"]["reason"].as_str().unwrap();
-        assert!(reason.contains(message), "{reason}");
-        assert!(number(row, "log10_golden_rule") < 0.0);
-    }
+    let row = &report(&output)["results"][0];
+    assert_eq!(row["status"], "refused");
+    assert!(row["rate_per_s"].is_null() && row["log10_error"].is_null());
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("no "), "{reason}");
+    assert!(number(row, "log10_golden_rule") < 0.0);
 
     let inverted = [
         (DRIVING_FORCE, "driving_force_kcal_mol = 50.0"),
@@ -509,6 +499,20 @@ fn a_row_without_one_of_the_limits_is_refused() {
     let table = String::from_utf8_lossy(&output.stdout);
     assert!(table.starts_with("system,command,model,modes,temperature_k,coupling_factor"));
     assert!(table.contains("inverted regime"), "{table}");
+}
+
+/// The exact rate is from hierarchical equations of
+/// motion.
+#[test]
+fn a_low_barrier_of_many_modes_has_its_exact_rate_inside_the_error() {
+    let report = debye("low-barrier", 14, [40.0, 10.0, 4.0], &[5.62]);
+    let rows = report["results"].as_array().unwrap();
+    for (row, exact) in rows.iter().zip([-0.325]) {
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["lower_surface_method"], "low-barrier", "{row}");
+        let distance = (number(row, "log10_reduced_rate") - exact).abs();
+        assert!(distance < number(row, "log10_error"), "{exact}: {row}");
+    }
 }
 
 /// The shipped states with a crossing next to a barrier, with the tilt of the wells and the
@@ -623,7 +627,103 @@ fn a_reactant_with_several_minima_is_refused() {
     let errors = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{errors}");
     assert!(output.stdout.is_empty());
-    assert!(errors.contains("the reactant has 2 wells"), "{errors}");
+    assert!(errors.contains("the reactant has 2 minima"), "{errors}");
+}
+
+/// The exact rates are from the levels of the well and the transmission through the lower surface.
+/// The barrier between the wells limits them, and the second well is in equilibrium. The orbit on
+/// the lower surface takes thousands of cosines here, and its determinant has no digit.
+#[test]
+fn a_crossing_beside_a_barrier_has_its_exact_rate_inside_the_error_bar() {
+    for (temperature, status, exact) in [
+        (200.0, "ok", -22.480),
+        (250.0, "ok", -22.122),
+        (280.0, "approximate", -21.415),
+        (315.775, "approximate", -20.044),
+    ] {
+        let config = beside_barrier("both-limits", 0.005, json!([[-2.0]]), temperature);
+        let output = any_coupling(&config, &[]);
+        assert_eq!(output.status.code(), Some(0));
+        let report = report(&output);
+        let row = &report["results"][0];
+        assert_eq!(row["status"], status, "{row}");
+        assert_eq!(row["lower_surface_method"], "from-limit", "{row}");
+        assert!(number(row, "adiabatic_weight") > 0.95, "{row}");
+        let distance = (number(row, "log10_reduced_rate") - exact).abs();
+        let error = number(row, "log10_error");
+        assert!(distance < error && error < 0.5, "{exact}: {row}");
+        let warning = row["warning"].as_str().unwrap_or_default();
+        let merging = warning.contains("paths merge");
+        assert_eq!(merging, status == "approximate", "{row}");
+        // The file does not list the higher well, which has no part of the population.
+        assert!(warning.contains("also has a well at [1.93"), "{row}");
+    }
+}
+
+/// The further well is lower than the listed one and has 58 % of the population. The exact rate is
+/// from the transmission through the lower surface over the levels of both wells.
+#[test]
+fn a_lower_well_that_the_file_does_not_list_is_in_the_error() {
+    let config = beside_barrier("lower-well", -5e-5, json!([[-2.0]]), 200.0);
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("also has a well at [2.00"), "{warning}");
+    let distance = (number(row, "log10_reduced_rate") + 19.168).abs();
+    let error = number(row, "log10_error");
+    assert!(distance < error && error < 0.5, "{row}");
+    assert!(number(&row["errors"], "reactant") > 0.3, "{row}");
+}
+
+/// It has nearly all of the population, so nothing is left of the rate of the listed one.
+#[test]
+fn a_much_lower_well_that_the_file_does_not_list_leaves_no_rate() {
+    let config = beside_barrier("much-lower-well", -0.005, json!([[-2.0]]), 200.0);
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let report = report(&output);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "refused");
+    assert!(row["rate_per_s"].is_null());
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("a well that the file does not list"),
+        "{reason}"
+    );
+}
+
+/// Only one coordinate has an exact golden rule to put in place of the one of the paths.
+#[test]
+fn paths_that_merge_have_no_rate_with_two_coordinates() {
+    let config = beside_barrier("merging-paths", 0.005, json!([[-2.0, 0.0]]), 315.775);
+    let states = config.with_file_name("states.json");
+    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&states).unwrap()).unwrap();
+    file["coordinates"] = json!(["x", "y"]);
+    for state in file["states"].as_array_mut().unwrap() {
+        let across = json!({ "coefficient": 0.05, "powers": { "y": 2 } });
+        state["energy_hartree"].as_array_mut().unwrap().push(across);
+    }
+    file["couplings"][0]["crossings_bohr"] = json!([[0.4, 0.0]]);
+    std::fs::write(&states, file.to_string()).unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let masses = "masses_amu = [1.0071927";
+    std::fs::write(
+        &config,
+        text.replace(masses, &format!("{masses}, 1.0071927")),
+    )
+    .unwrap();
+
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let report = report(&output);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "refused");
+    assert!(row["rate_per_s"].is_null() && row["log10_golden_rule"].is_null());
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("next to the barrier"), "{reason}");
 }
 
 #[test]
@@ -636,6 +736,16 @@ fn a_configuration_that_cannot_be_used_exits_two_and_says_why() {
                 "driving_force_kcal_mol = 0.0\ncutoff_cm1 = 500.0",
             ),
             "either cutoff_cm1, or oscillator_cm1",
+        ),
+        (
+            "endless-oscillator",
+            ("oscillator_cm1 = 834.04176", "oscillator_cm1 = 1e300"),
+            "model.oscillator_cm1 is 1e300",
+        ),
+        (
+            "too-cold",
+            ("temperatures = [300.0]", "temperatures = [1e-3]"),
+            "temperatures has 1e-3 K",
         ),
         (
             "zero-factor",

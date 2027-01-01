@@ -22,6 +22,10 @@ use crate::pes::Pes;
 use crate::spectral::{self, ExternalMotion};
 use crate::ColdSystem;
 
+pub(crate) mod cut;
+pub(crate) mod ends;
+pub(crate) mod floor;
+
 /// Most stations of one side.
 const MOST_STATIONS: usize = 90;
 /// Largest miss of the quadratic model over one step, in quantum energies and as
@@ -44,6 +48,14 @@ const DEEP: f64 = 5.0;
 const SOFTENS: f64 = 0.75;
 /// Relaxations across the path at one distance.
 const MOST_RELAXATIONS: usize = 12;
+/// Largest angle on the way down between the gradient at the end of a step and the one
+/// that the quadratic model has there. The bend of the path over the step is of this
+/// size, and is put right to the next order.
+const TILT: f64 = 0.15;
+/// Part of the steepest slope so far below which a gradient has no say in the step. Next
+/// to a minimum its direction is that of its error.
+const LEVEL_OFF: f64 = 0.1;
+const MOST_CORRECTIONS: usize = 4;
 
 /// The path at one distance `s` from the saddle, in mass-weighted length.
 #[derive(Clone, Copy, Debug)]
@@ -101,12 +113,15 @@ pub(crate) struct Scale {
 /// A mode that softens beside the barrier makes a well of zero-point energy.
 /// Its excited states have deeper wells, and the slow wave couples to them.
 /// `frequencies` are in falling order at each station. Those at the bottom can
-/// belong to turns that the last station has no frequency for.
+/// belong to turns that the last station has no frequency for. A bond that only the
+/// separate species have is no such mode, so none is held above its frequency at the
+/// saddle, and both sides keep the same top.
 fn hold(stations: &mut [Station], frequencies: &[Vec<f64>]) {
-    let Some(last) = frequencies.last() else {
+    let [saddle, .., last] = frequencies else {
         return;
     };
-    for (i, end) in last.iter().enumerate() {
+    for (i, (top, end)) in saddle.iter().zip(last).enumerate() {
+        let end = top.min(*end);
         let at = |own: &Vec<f64>| own.get(i).copied().unwrap_or(0.0);
         let soft = frequencies.iter().any(|own| at(own) < SOFTENS * end);
         for (station, own) in stations.iter_mut().zip(frequencies) {
@@ -137,6 +152,17 @@ struct Local {
     energy: f64,
     gradient: Vec<f64>,
     hessian: Vec<f64>,
+}
+
+/// The next point of the path.
+struct Next {
+    q: Vec<f64>,
+    energy: f64,
+    gradient: Vec<f64>,
+    /// Direction of the path where the gradient does not show it.
+    along: Vec<f64>,
+    /// Angle between the gradient and that of the model of the step before.
+    tilt: f64,
 }
 
 /// The two species of a molecule that has come apart.
@@ -532,6 +558,7 @@ impl<P: Pes> Walker<'_, P> {
         let mut stations = vec![self.station(0.0, &here, &along)?];
         stations[0].slope = 0.0;
         let mut step = 0.15 * self.scale.width;
+        let mut steepest = 0.0_f64;
         let mut falling = true;
         let mut flat_before = false;
         while stations.len() < MOST_STATIONS {
@@ -544,14 +571,14 @@ impl<P: Pes> Walker<'_, P> {
             {
                 falling = false;
             }
-            let (next, moved) = match self.advance(&here, &along, step, falling, stations.len()) {
+            let next = match self.advance(&here, &along, step, falling, stations.len()) {
                 Ok(next) => next,
                 Err(error) => return self.lost(stations, error),
             };
-            let change: Vec<f64> = next.0.iter().zip(&here.q).map(|(a, b)| a - b).collect();
+            let change: Vec<f64> = next.q.iter().zip(&here.q).map(|(a, b)| a - b).collect();
             let model =
                 dot(&here.gradient, &change) + 0.5 * dot(&change, &apply(&here.hessian, &change));
-            let miss = (next.1 - here.energy - model).abs();
+            let miss = (next.energy - here.energy - model).abs();
             let height = (last.total() - self.scale.level).abs();
             let allowed = STEP_MISS[0] * self.scale.quantum + STEP_MISS[1] * height;
             let better = (allowed / miss.max(1.0e-3 * allowed)).cbrt();
@@ -559,8 +586,19 @@ impl<P: Pes> Walker<'_, P> {
                 step *= (0.8 * better).clamp(0.1, 0.5);
                 continue;
             }
+            let steep = dot(&next.gradient, &next.gradient).sqrt();
+            let tilt = if falling && steep > LEVEL_OFF * steepest {
+                next.tilt
+            } else {
+                0.0
+            };
+            if tilt > TILT && step > 1.0e-3 * self.scale.width {
+                step *= (0.8 * (TILT / tilt).sqrt()).clamp(0.2, 0.7);
+                continue;
+            }
             let length = dot(&change, &change).sqrt();
-            here = match self.local(next.0, Some((next.1, next.2))) {
+            let moved = next.along;
+            here = match self.local(next.q, Some((next.energy, next.gradient))) {
                 Ok(local) => local,
                 Err(error) => return self.lost(stations, error),
             };
@@ -580,7 +618,9 @@ impl<P: Pes> Walker<'_, P> {
                 Err(error) => return self.lost(stations, error),
             };
             stations.push(station);
-            step *= (0.9 * better).clamp(0.3, 2.0);
+            steepest = steepest.max(station.slope.abs());
+            let straighter = (TILT / tilt.max(1.0e-3 * TILT)).sqrt();
+            step *= (0.9 * better.min(straighter)).clamp(0.3, 2.0);
 
             let reach = self.reach(&station);
             step = step.min(0.5 * reach.max(self.scale.width));
@@ -636,8 +676,67 @@ impl<P: Pes> Walker<'_, P> {
         }
     }
 
-    /// The next point with its energy and gradient, and the direction there.
-    #[allow(clippy::type_complexity)]
+    /// The next point down the path. The first try takes the potential at `here` as
+    /// quadratic. The path bends over the step, and next to the saddle, where the slope is
+    /// small, a point beside it has a gradient that points back to it and not along it.
+    /// So what the gradient at the end misses, which grows with the square of the
+    /// distance, is put into the model.
+    fn down(
+        &mut self,
+        here: &Local,
+        along: &[f64],
+        step: f64,
+        from_saddle: bool,
+    ) -> Result<Next, SiError> {
+        let d = here.q.len();
+        let mut missed = vec![0.0; d];
+        let mut tilt = None;
+        let mut q = Vec::new();
+        for _ in 0..MOST_CORRECTIONS {
+            let next = if from_saddle {
+                leave_saddle(here, along, step, &missed)?
+            } else {
+                descend(here, step, &missed)?
+            };
+            let moved: Vec<f64> = next.iter().zip(&q).map(|(a, b)| a - b).collect();
+            q = next;
+            let (energy, gradient) = self.point(&q)?;
+            let change: Vec<f64> = q.iter().zip(&here.q).map(|(a, b)| a - b).collect();
+            let start: &[f64] = if from_saddle { &[] } else { &here.gradient };
+            let mut model = apply(&here.hessian, &change);
+            for (model, start) in model.iter_mut().zip(start) {
+                *model += start;
+            }
+            let angle = |model: &[f64]| {
+                let [one, other] = [model, &gradient].map(|v| normalized(v.to_vec()));
+                let apart: Vec<f64> = one.iter().zip(&other).map(|(a, b)| a - b).collect();
+                dot(&apart, &apart).sqrt()
+            };
+            let tilt = *tilt.get_or_insert_with(|| angle(&model));
+            for ((missed, own), model) in missed.iter_mut().zip(&gradient).zip(&model) {
+                *missed = own - model;
+            }
+            let settled = !moved.is_empty() && dot(&moved, &moved).sqrt() < 1.0e-3 * step;
+            if settled || tilt > TILT || tilt < 0.01 * TILT {
+                return Ok(Next {
+                    q,
+                    energy,
+                    gradient,
+                    along: along.to_vec(),
+                    tilt,
+                });
+            }
+        }
+        let (energy, gradient) = self.point(&q)?;
+        Ok(Next {
+            q,
+            energy,
+            gradient,
+            along: along.to_vec(),
+            tilt: tilt.unwrap_or(0.0),
+        })
+    }
+
     fn advance(
         &mut self,
         here: &Local,
@@ -645,19 +744,9 @@ impl<P: Pes> Walker<'_, P> {
         step: f64,
         falling: bool,
         count: usize,
-    ) -> Result<((Vec<f64>, f64, Vec<f64>), Vec<f64>), SiError> {
+    ) -> Result<Next, SiError> {
         if falling {
-            let q = if count == 1 {
-                here.q
-                    .iter()
-                    .zip(along)
-                    .map(|(q, v)| q + step * v)
-                    .collect()
-            } else {
-                descend(here, step)?
-            };
-            let (energy, gradient) = self.point(&q)?;
-            return Ok(((q, energy, gradient), along.to_vec()));
+            return self.down(here, along, step, count == 1);
         }
         let direction = match self.pair(&here.q)? {
             Some(pair) => pair.apart,
@@ -705,7 +794,13 @@ impl<P: Pes> Walker<'_, P> {
                 if gain > 0.05 * self.scale.quantum {
                     break;
                 }
-                return Ok(((q, energy, gradient), normalized(total)));
+                return Ok(Next {
+                    q,
+                    energy,
+                    gradient,
+                    along: normalized(total),
+                    tilt: 0.0,
+                });
             }
             left = gain;
             for (q, change) in q.iter_mut().zip(&change) {
@@ -718,59 +813,102 @@ impl<P: Pes> Walker<'_, P> {
     }
 }
 
-/// Steepest descent over the length `step` on the quadratic model of a point.
-fn descend(here: &Local, step: f64) -> Result<Vec<f64>, SiError> {
+/// The point of the path at the distance `step` from the saddle along its unstable mode.
+/// `missed` is the gradient there beyond that of the quadratic model. With a curvature
+/// `-a` along the path, it moves a mode of curvature `k` by `-missed/(k + 2a)`.
+fn leave_saddle(
+    here: &Local,
+    along: &[f64],
+    step: f64,
+    missed: &[f64],
+) -> Result<Vec<f64>, SiError> {
     let d = here.q.len();
     let (values, vectors) = eigh(&here.hessian, d)?;
-    let parts: Vec<f64> = (0..d)
-        .map(|k| (0..d).map(|i| vectors[i * d + k] * here.gradient[i]).sum())
+    let top = values.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+    let falls = -dot(along, &apply(&here.hessian, along));
+    let mut q: Vec<f64> = (here.q.iter().zip(along))
+        .map(|(q, v)| q + step * v)
         .collect();
-    let speed = |t: f64| {
-        parts
-            .iter()
-            .zip(&values)
-            .map(|(g, value)| (g * (-value * t).exp()).powi(2))
-            .sum::<f64>()
-            .sqrt()
+    for (k, value) in values.iter().enumerate() {
+        // The path stays on a ridge, where the symmetry holds it.
+        if *value <= 1.0e-10 * top {
+            continue;
+        }
+        let part: f64 = (0..d).map(|i| vectors[i * d + k] * missed[i]).sum();
+        for i in 0..d {
+            q[i] -= part / (value + 2.0 * falls.max(0.0)) * vectors[i * d + k];
+        }
+    }
+    Ok(q)
+}
+
+/// Steepest descent over the length `step` on the quadratic model of a point, with a
+/// gradient that has `missed` more at the end of the step and grows to that with the
+/// square of the distance.
+fn descend(here: &Local, step: f64, missed: &[f64]) -> Result<Vec<f64>, SiError> {
+    let d = here.q.len();
+    let (values, vectors) = eigh(&here.hessian, d)?;
+    let split = |v: &[f64]| -> Vec<f64> {
+        (0..d)
+            .map(|k| (0..d).map(|i| vectors[i * d + k] * v[i]).sum())
+            .collect()
     };
-    let (mut time, mut length) = (0.0, 0.0);
+    let (parts, missed) = (split(&here.gradient), split(missed));
+    let bends = missed.iter().any(|part| *part != 0.0);
+    let fast = values.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+    // Gradient of the model at `moved`, each mode in its own part.
+    let pull = |moved: &[f64], length: f64| -> Vec<f64> {
+        let grown = (length / step).powi(2);
+        (0..d)
+            .map(|k| parts[k] + values[k] * moved[k] + grown * missed[k])
+            .collect()
+    };
+    // Exact for a pull that is linear in the distance.
+    let go = |value: f64, pull: f64, time: f64| {
+        if (value * time).abs() > 1.0e-9 {
+            pull * (-value * time).exp_m1() / value
+        } else {
+            -pull * time
+        }
+    };
+    let mut moved = vec![0.0; d];
+    let mut length = 0.0;
     // The model can have its minimum within the step.
     for _ in 0..20_000 {
-        let now = speed(time);
-        if !(now > 0.0) || length >= step {
+        let now = pull(&moved, length);
+        let speed = dot(&now, &now).sqrt();
+        if !(speed > 0.0) || length >= step {
             break;
         }
-        let fast = values.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
-        let dt = (0.005 * step / now).min(if fast > 0.0 { 0.2 / fast } else { f64::MAX });
-        let part = speed(time + 0.5 * dt) * dt;
+        let mut dt = (0.005 * step / speed).min(if fast > 0.0 { 0.2 / fast } else { f64::MAX });
+        let half: Vec<f64> = (0..d)
+            .map(|k| moved[k] + go(values[k], now[k], 0.5 * dt))
+            .collect();
+        let middle = pull(&half, length + 0.5 * dt * speed);
+        let part = dot(&middle, &middle).sqrt() * dt;
         if part < 1.0e-9 * step {
             // Only the slowest mode is left.
-            let slow = values
-                .iter()
-                .zip(&parts)
-                .map(|(value, g)| (value, (g * (-value * time).exp()).abs()))
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map_or(0.0, |(value, _)| *value);
-            if slow > 0.0 {
-                let rest = now / slow;
+            let slow = (0..d).max_by(|a, b| now[*a].abs().total_cmp(&now[*b].abs()));
+            if let Some(slow) = slow.filter(|k| values[*k] > 0.0 && !bends) {
+                let rest = speed / values[slow];
                 let wanted = ((step - length) / rest).min(1.0 - 1.0e-6);
-                time -= (-wanted).ln_1p() / slow;
+                moved[slow] -= wanted * now[slow] / values[slow];
             }
             break;
         }
         let share = ((step - length) / part).min(1.0);
-        time += share * dt;
+        dt *= share;
+        let grown = ((length + 0.5 * share * part) / step).powi(2);
+        for k in 0..d {
+            let pull = parts[k] + values[k] * moved[k] + grown * missed[k];
+            moved[k] += go(values[k], pull, dt);
+        }
         length += share * part;
     }
     let mut q = here.q.clone();
     for k in 0..d {
-        let by = if (values[k] * time).abs() > 1.0e-9 {
-            parts[k] * (-values[k] * time).exp_m1() / values[k]
-        } else {
-            -parts[k] * time
-        };
         for i in 0..d {
-            q[i] += by * vectors[i * d + k];
+            q[i] += moved[k] * vectors[i * d + k];
         }
     }
     Ok(q)

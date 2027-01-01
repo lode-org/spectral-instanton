@@ -164,7 +164,11 @@ elsewhere. No limit is taken numerically.
 
 The functions are polynomials in \(z=1-\beta_c/\beta\), fitted to eight orbits
 between \(\beta/\beta_c=1.06\) and 2.7. They do not depend on the temperature of
-the row. This replaces the integral over the amplitude of the soft ring mode,
+the row. On a barrier of one to three quanta with a flat foot the energy of the orbits
+levels off at the foot, and \(\Gamma\) of the coldest ones grows without limit. Such
+orbits say nothing about the energies above them, and the polynomials would carry them
+into every row. An orbit past 1.6 with \(|\Gamma|>1\) is therefore left out with every
+colder one, and three at 1.16, 1.29 and 1.45 take their place. This replaces the integral over the amplitude of the soft ring mode,
 \(\tfrac12e^{B_1}\mathrm{erfcx}(\varphi_1)\) in the uniform formula; it is not
 added to it. The path that goes round twice has its pole at \(\rho=2\). It is
 only in \(\pi\rho/\sin\pi\rho\), and from \(\rho=1.5\) on the correction is
@@ -197,12 +201,53 @@ changes with temperature, which the symmetric barrier does not test.
 | 7, −1 | −0.08 to −0.23 | 0.021 | 0.018 |
 | 30, 0.3 | −0.04 to −0.09 | 0.004 | 0.003 |
 
+Two quartic barriers that go on flat beyond their minima, less the exact transmission.
+The coldest rows are above the limits below and have no corrected rate, so the size is
+that of the correction in the warning.
+
+| Quanta | \(\rho\) = 0.8 | 0.95 | 1.1 | 1.3 | 1.5 |
+|---|---|---|---|---|---|
+| 1.25, without | −0.18 | −0.26 | −0.33 | −0.41 | −0.50 |
+| 1.25, corrected | −0.01 | −0.04 | −0.06 | −0.04 | +0.02 |
+| 2, without | −0.07 | −0.12 | −0.19 | −0.31 | −0.40 |
+| 2, corrected | +0.02 | −0.01 | −0.06 | −0.12 | −0.15 |
+
+## Stiff vibrations across the path
+
+Let \(X\) be the vibrations in which the path never moves, by symmetry those that are not
+totally symmetric. They enter through their determinant alone, whose change along the path
+is a force \(f_X=\tfrac12S^{(3)}G_X\) on it. With \(X\) integrated for every path, the
+effective action \(S+\tfrac12\ln\det S''_{XX}\) is stationary on another path \(q^*\).
+There \(\nabla S+f_X=0\), and the curvature is \(S''+D\) with
+\(D=\tfrac12S^{(4)}G_X-\tfrac12S^{(3)}G_XG_XS^{(3)}\).
+
+The first order has \(f_X\) and \(D\) once. For stiff vibrations that change much along the
+path its terms are large and cancel. `anharmonic.stiff_vibrations` is the rest,
+
+\[
+B=\bigl[W_D(q^*)-W(q_0)\bigr]
+-\bigl[\tfrac12f_XGf_X+f_XG(f-f_X)-\tfrac12\operatorname{Tr}GD\bigr],
+\]
+
+with the orbit \(q_0\), the plain rate \(W\) about a path, the whole force \(f\) of first
+order, and the second bracket as `stiff_first_order`. \(B\) has no first order, so nothing
+counts twice. Without such vibrations it is absent, and it is dropped below 0.01.
+
+\(q^*\) is found by turning the force on in steps. Where that does not end in a path of the
+same index there is no corrected rate. The bar takes a quarter of \(|B|\) for what the term
+leaves out: the change of \(f_X\) beyond \(D\), and the products of \(X\) with the other
+modes. That quarter is a rounded guess.
+
 ## When it does not hold
 
 No term of this order measures the next one. The report gives the size of the
 largest part as `next_order`, an estimate. The correction stands in fields of its
-own, and the recommended rate does not contain it. The report leaves the
-corrected \(\ln\kappa\) out where the numerical error is above 0.1, or where one of
+own, and the recommended rate does not contain it. The bar of the recommended rate is
+at least 1.25 times the correction, and at least \(\Gamma\) of the reactants. That
+rate leaves out the orders after the first too: on models with an exact rate they
+made what is missing up to 1.1 times the correction. Where the
+orbits give no correction, \(\Gamma\) of the orbit nearest in temperature takes its
+place. The report leaves the corrected \(\ln\kappa\) out where the numerical error is above 0.1, or where one of
 these sizes is above 0.5:
 
 - the part of one soft mode, also where the sum is small. Near a temperature at
@@ -232,8 +277,12 @@ is not recommended:
 The values are \(\ln k\) less the exact one. The correction makes six of the seven
 better. The push is below 0.1 on both models and does not tell them apart. On
 H + CH\(_4\) at 100 K a path integral on the same surface is 0.97 ± 0.3 below the
-first order. There the size of the correction, 0.90, is above the limit. None of the
-second-order terms that were calculated explains these gaps.
+first order. There the size of the correction, 0.90, is above the limit.
+
+The table is without \(B\) of the section on stiff vibrations. With it the first model is
+−0.05, +0.01 and +0.07 from the exact value at 150, 125 and 100 K, and at 100 K \(B\) is
+above the limit of 0.5, so there is no corrected rate. The gaps of the second model stay,
+and nothing that was calculated explains them.
 
 **A soft bend in the cold.** Four more models, from 150 to 60 K with \(T_c=341\) K, tested
 this with a rule that was fixed beforehand. The correction failed. On the model with the
@@ -244,26 +293,27 @@ it is larger than without the correction. A size limit does not help: the larges
 
 **A real surface.** Collinear D + D\(_2\) on the CCI surface has an exact quantum
 rate that uses no orbit: scattering in hyperspherical coordinates, then the
-Boltzmann integral. The crossover is at 243.2 K. \(\ln\kappa\) less the exact value,
-without the correction for the recommended rate:
+Boltzmann integral. The crossover is at 243.2 K. The correction has \(\Gamma\) of D\(_2\), so
+the exact rate is taken over the real D\(_2\) and not over the harmonic one. The two differ
+by 0.033 in \(\ln\kappa\) at 500 K and by 0.081 at 200 K. \(\ln\kappa\) less the exact
+value, without the correction for the recommended rate, which has a harmonic D\(_2\):
 
 | \(T\) (K) | without the correction | with it | bar |
 |---|---|---|---|
-| 500 | +0.250 | −0.009 | 0.29 |
-| 256 | +0.124 | +0.005 | 0.24 |
-| 228 | −0.006 | +0.004 | 0.24 |
-| 200 | −0.254 | +0.028 | 0.34 |
-| 185 | −0.009 | +0.062 | 0.48 |
-| 170 | −0.097 | +0.112 | 0.47 |
-| 120 | −0.161 | −0.282 | 0.49 |
-| 100 | −0.108 | −0.253 | 0.36 |
+| 500 | +0.278 | +0.019 | 0.28 |
+| 256 | +0.187 | +0.068 | 0.23 |
+| 228 | +0.109 | +0.076 | 0.23 |
+| 200 | −0.030 | +0.109 | 0.32 |
+| 120 | −0.026 | −0.147 | 0.48 |
+| 100 | +0.054 | −0.091 | 0.35 |
 
-At 21 of 33 temperatures no part is above the limits, and the exact value is inside
-the bar at all 21. From 120 K down the recommended rate holds \(s\), and the
-correction, which takes its place, is no better: at 100 K the other first-order terms
-are negative and take the rate further from the exact one. It is no test of a bend or a rotation, which a reaction on a
-line does not have. From 164 to 125 K a part is above the limit: the part of the
-mode that softens there is up to 1.2.
+At 22 of 41 temperatures no part is above the limits, and the exact value is inside
+the bar at all 22. The corrected rate is too high at all 17 from 500 to 200 K, and from 210 K
+down it is further off than the recommended one. From 120 K down the recommended rate holds
+\(s\), and the correction, which takes its place, makes it worse: the other first-order terms
+are negative there. It is no test of a bend or a rotation, which a reaction on a
+line does not have. From 198 to 125 K the correction or a part of it is above the limit: the
+part of the mode that softens there is up to 1.3.
 
 The change of the orbit with its energy is not looked at as a soft mode, and the
 others are measured with it held. Next to \(T_c\) it is the softest mode, and the

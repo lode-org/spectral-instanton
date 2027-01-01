@@ -422,6 +422,31 @@ fn the_bar_covers_barriers_that_are_not_symmetric_eckart() {
     }
 }
 
+/// The orbit of the symmetric Eckart barrier `V sech²` has the energy `V/ρ²` at
+/// `β = ρβ_c`, and the curvature of its action follows from that.
+#[test]
+fn the_ratio_of_the_curvatures_of_the_action_is_that_of_the_eckart_barrier() {
+    let mut eckart = Eckart::from_opacity(12.0, 300.0).expect("barrier");
+    let masses = [eckart.mass];
+    let system = ColdSystem {
+        masses: &masses,
+        x_ts: &[0.0],
+        e_ts: eckart.barrier,
+        molecule: false,
+        periodic: false,
+    };
+    let beta_c = 1.0 / (KB_DEFAULT * 300.0);
+    for ratio in [1.05, 1.3, 2.0, 4.0, 8.0, 12.0] {
+        let plain = cold_ln_kappa(&mut eckart, &system, ratio * beta_c).expect("plain");
+        let found = plain.meeting.expect("a ratio");
+        let exact = 4.0 / (1.0 + ratio).powi(2);
+        assert!(
+            (found / exact - 1.0).abs() < 1e-3,
+            "{ratio}: {found} {exact}"
+        );
+    }
+}
+
 /// `exp(-x² - 0.45x⁴)`, smooth and narrower than its parabola.
 fn narrowing(x: f64) -> [f64; 3] {
     let slope = 2.0 * x + 1.8 * x.powi(3);
@@ -543,6 +568,46 @@ fn an_orbit_through_a_corner_of_its_curvature_has_a_rate() {
     }
 }
 
+/// A Gaussian of 0.011 hartree and 0.6 bohr that falls faster on one side from a
+/// tenth of its width on. Closer to the top it is symmetric to the last bit.
+fn half_seamed(x: f64) -> [f64; 3] {
+    let (height, width) = (0.011_028_326_529_536_201, 0.6);
+    let s = x / width;
+    let past = (s - 0.1).max(0.0);
+    let slope = 2.0 * s + 3.0 * past * past;
+    let g = height * (-s * s - past.powi(3)).exp();
+    [
+        g,
+        -slope * g / width,
+        (slope * slope - 2.0 - 6.0 * past) * g / (width * width),
+    ]
+}
+
+/// The first orbit lies where the surface is symmetric to the last bit, and the
+/// larger ones do not. A search that kept to symmetric paths would get close to
+/// the temperature with paths that are no orbits of this surface, and give up.
+#[test]
+fn a_search_drops_a_reflection_that_the_surface_loses_further_out() {
+    let case = Case::new(half_seamed, 0.0, 0.0, 12.0);
+    for ratio in [1.755, 1.8, 1.88, 1.945, 2.03, 2.145] {
+        let run = |curvature| {
+            let options = ColdOptions {
+                curvature,
+                ..ColdOptions::default()
+            };
+            let mut line = Barrier::line(half_seamed);
+            cold_ln_kappa_with_options(&mut line, &case.system(), ratio * case.beta_c, options)
+                .unwrap_or_else(|error| panic!("{ratio}: {error}"))
+        };
+        let rate = run(ColdCurvature::Interpolated);
+        let given_up = rate.carried_fallback.map(|fallback| fallback.reason);
+        assert!(given_up.is_none(), "{ratio}: {given_up:?}");
+        let direct = run(ColdCurvature::Surface);
+        let apart = (rate.log_kappa - direct.log_kappa).abs();
+        assert!(apart <= rate.bar + direct.bar, "{ratio}: {apart:e}");
+    }
+}
+
 /// The same with a harmonic mode across the orbit, which leaves the rate as it
 /// is. The two legs of the determinant then meet at a point that each reaches
 /// with other rounding, and its two Hessians are no noise.
@@ -603,18 +668,21 @@ fn with_noise(profile: Profile, noise: f64, by_phase: bool) -> (Result<ColdRate,
     (rate, surface.asked)
 }
 
-/// Noise that is too large ends the determinant with its own refusal, and no
-/// search for a corner follows the measurement of the noise.
+/// Noise is no corner: its measurement ends the search for one, and the bar of
+/// the rate holds it.
 #[test]
 fn noise_of_the_products_starts_no_search_for_a_corner() {
     for by_phase in [false, true] {
-        let (refused, asked) = with_noise(narrow, 1e-2, by_phase);
-        let refusal = refused.expect_err("noise above the limit").to_string();
+        let exact = with_noise(narrow, 0.0, by_phase).0.expect("quiet forces");
+        let (noisy, asked) = with_noise(narrow, 5e-2, by_phase);
+        let noisy = noisy.expect("noise within the limit");
+        let error = (noisy.log_kappa - exact.log_kappa).abs();
+        assert!(error < noisy.bar, "{by_phase}: {error:e} {:e}", noisy.bar);
+        // A search for a corner takes the products of a whole grid.
         assert!(
-            refusal.starts_with("sector_refusal:product_noise:"),
-            "{by_phase}: {refusal}"
+            asked < 10,
+            "{by_phase}: {asked} products after the noise was known"
         );
-        assert_eq!(asked, 0, "{by_phase}: products after the noise was known");
     }
 }
 
@@ -1222,7 +1290,11 @@ fn an_orbit_whose_determinant_stalls_is_not_solved_again() {
     )
     .expect_err("the curvature has corners between the time steps");
     assert!(refusal.to_string().contains("stalled"), "{refusal}");
-    assert_eq!(solves.get(), 4, "{refusal}");
+    // Three orbits are the fewest that give a family, so two refusals end it. The orbit between
+    // them has a rate, with what the corners leave open in its bar.
+    let found = "only 1 of 4 orbits below the crossover were found";
+    assert!(refusal.to_string().contains(found), "{refusal}");
+    assert_eq!(solves.get(), 3, "{refusal}");
 }
 
 /// The curvature of a `production` run cannot be certified, so the second try

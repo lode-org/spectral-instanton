@@ -196,7 +196,9 @@ pub struct BridgeErrors {
     /// the error of the outer two states alone. `None` where that is not known, and then the row
     /// has no error.
     pub numerical: Option<f64>,
-    /// Half of the next order in `hbar`, which is in the rate, and the squares of its parts.
+    /// Half of the next order in `hbar`, which is in the rate, and the squares of its parts. For a
+    /// molecule with several vibrations the rate does not have it. This is then all of it, or 0
+    /// where `numerical` has it.
     pub next_order: f64,
     /// The orders after the second one in each coupling.
     pub coupling: f64,
@@ -245,7 +247,7 @@ pub(super) struct Mechanisms {
     /// Reasons against `ok` that the caller has.
     pub reasons: Vec<String>,
     /// What else the warning says.
-    pub notes: Vec<&'static str>,
+    pub notes: Vec<String>,
     /// What the upper end of an `approximate` row has more.
     pub above: f64,
     pub gap: Option<f64>,
@@ -277,8 +279,7 @@ impl Mechanisms {
         let own = self.errors.through_bridge();
         let missing = exp_certified(self.left.min(0.0));
         let mut reasons = std::mem::take(&mut self.reasons);
-        let notes = std::mem::take(&mut self.notes);
-        let mut notes: Vec<String> = notes.into_iter().map(String::from).collect();
+        let mut notes = std::mem::take(&mut self.notes);
         if own.is_none() && self.through_bridge.is_some() {
             reasons.push(
                 "the error of the rate of the reactant and the product alone is not known, so \
@@ -542,6 +543,7 @@ impl BridgeModel {
             reasons: Vec::new(),
             notes: (steps[0].and_then(|(_, from)| from.note()).into_iter())
                 .chain(steps[1].and_then(|(_, from)| from.second_note()))
+                .map(String::from)
                 .collect(),
             above: ABOVE,
             gap: None,
@@ -676,7 +678,7 @@ mod tests {
             left: f64::NEG_INFINITY,
             has_path: true,
             reasons: Vec::new(),
-            notes: vec!["a note on the first step"],
+            notes: vec!["a note on the first step".into()],
             above: ABOVE,
             gap: Some(-0.01),
             effective_coupling: None,

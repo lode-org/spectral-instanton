@@ -3,16 +3,23 @@
 
 use std::fmt::Write;
 
+use super::anharmonic::AnharmonicSummary;
+use super::coupling;
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::remedy::Remedies;
 use super::{
-    above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport, BEND_UNFINISHED,
-    NOISE_LIMITED, UNCERTAIN,
+    above_target, crossover, further_hill, Formula, RateFormula, RateRecord, WorkflowCommand,
+    WorkflowReport, BEND_UNFINISHED, NOISE_LIMITED, UNCERTAIN,
 };
 
 const ERRORS: &str = "± and the range in brackets: the estimated error of the formula and of the \
                       calculation, not a bound. Where they are missing, nothing here estimates \
                       the error of the formula.";
+
+/// The orbit command recommends no rate, so none of its rows has an error of the formula.
+const ERROR_OF_AN_ORBIT: &str = "The numerical error is that of the calculation only, not the \
+                                 distance to the exact rate. The rate command gives the error of \
+                                 the formula.";
 
 type Constant = fn(&RowRateConstants) -> Option<&RateConstant>;
 
@@ -72,6 +79,7 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                 let mark = match row.status {
                     UNCERTAIN => " (uncertain)",
                     BEND_UNFINISHED => " (bend-unfinished)",
+                    further_hill::UNDECIDED => " (hill-undecided)",
                     _ if carried => " (approximate)",
                     _ => "",
                 };
@@ -105,6 +113,9 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                 None => warnings.push((row.temperature_k.to_string(), text)),
             }
         }
+        if let Some(hill) = (row.further_hill.as_ref()).filter(|hill| hill.is_into_well()) {
+            notes.push(format!("{} K: {}", row.temperature_k, hill.note));
+        }
         let k = row.rate_constant.as_ref();
         let [best, plain] = [
             k.and_then(|k| k.recommended_orbits),
@@ -125,6 +136,9 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                     row.temperature_k
                 ));
             }
+        }
+        if let Some(note) = row.path_coupling.as_ref().and_then(coupling::cost) {
+            notes.push(format!("{} K: {note}", row.temperature_k));
         }
         if let Some(excess) = k.and_then(|k| k.soft_mirror_mode) {
             notes.push(format!(
@@ -166,12 +180,25 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         .iter()
         .any(|row| crossover::best(row).is_some())
     {
-        line(&mut out, ERRORS);
+        line(
+            &mut out,
+            match report.command {
+                WorkflowCommand::Orbit => ERROR_OF_AN_ORBIT,
+                WorkflowCommand::Rate | WorkflowCommand::Scan => ERRORS,
+            },
+        );
     }
     if let Some(left_out) = report.bar_leaves_out {
         line(&mut out, &format!("This error leaves out {left_out}."));
     }
-    first_order(&mut out, report);
+    let search = (report.crossover.as_ref()).and_then(|known| known.further_hill.as_ref());
+    if let Some(reason) = search.and_then(|search| search.refusal.as_ref()) {
+        line(&mut out, &format!("Hills behind the wells: {reason}."));
+    }
+    let corrections: Vec<_> = (report.results.iter())
+        .filter_map(|row| Some((row.temperature_k, row.anharmonic.as_ref()?)))
+        .collect();
+    first_order(&mut out, &corrections);
 
     if let Some(saddle) = &report.saddle {
         line(&mut out, "");
@@ -248,21 +275,21 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     out
 }
 
+/// The column behind the first order in the table of the corrected `ln κ`.
+const AFTER_CORRECTION: usize = 5;
+
 /// The terms of the corrected `ln κ`, and why a row has none.
-fn first_order(out: &mut String, report: &WorkflowReport) {
-    let rows = || {
-        (report.results.iter())
-            .filter_map(|row| row.anharmonic.as_ref().map(|own| (row.temperature_k, own)))
-    };
-    if rows().next().is_none() {
+fn first_order(out: &mut String, rows: &[(f64, &AnharmonicSummary)]) {
+    if rows.is_empty() {
         return;
     }
+    let stiff = rows.iter().any(|(_, own)| own.stiff_vibrations.is_some());
     line(out, "");
     line(
         out,
         "First-order anharmonic correction of ln kappa, which no rate above contains:",
     );
-    let heads = [
+    let mut heads = vec![
         "T (K)",
         "formula",
         "ln kappa of it",
@@ -272,7 +299,10 @@ fn first_order(out: &mut String, report: &WorkflowReport) {
         "estimate of the next order",
         "corrected ln kappa",
     ];
-    let mut table = vec![heads.map(str::to_string).to_vec()];
+    if stiff {
+        heads.insert(AFTER_CORRECTION, "stiff vibrations");
+    }
+    let mut table = vec![heads.into_iter().map(str::to_string).collect::<Vec<_>>()];
     let mut parts = vec![[
         "T (K)",
         "path",
@@ -286,14 +316,14 @@ fn first_order(out: &mut String, report: &WorkflowReport) {
     let mut notes = Vec::new();
     let signed = |value: Option<f64>| value.map_or("-".to_string(), |value| format!("{value:+.4}"));
     let size = |value: Option<f64>| value.map_or("-".to_string(), |value| format!("{value:.4}"));
-    for (temperature, own) in rows() {
+    for (temperature, own) in rows {
         if let Some(reason) = own.refusal.as_ref().or(own.warning.as_ref()) {
             notes.push(format!("{temperature} K: {reason}"));
         }
         if own.correction.is_none() {
             continue;
         }
-        table.push(vec![
+        let mut cells = vec![
             temperature.to_string(),
             own.formula.unwrap_or("-").to_string(),
             signed(own.formula_ln_kappa),
@@ -303,8 +333,12 @@ fn first_order(out: &mut String, report: &WorkflowReport) {
             signed(own.correction),
             size(own.bar.numerical),
             size(own.bar.next_order),
-            (own.ln_kappa).map_or("-".to_string(), |value| format!("{value:+.4}")),
-        ]);
+            signed(own.ln_kappa),
+        ];
+        if stiff {
+            cells.insert(AFTER_CORRECTION, signed(own.stiff_vibrations));
+        }
+        table.push(cells);
         let apart: f64 = own.reactants.iter().map(|term| term.value).sum();
         parts.push(vec![
             temperature.to_string(),
@@ -381,12 +415,14 @@ fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
     if row.status == NOISE_LIMITED {
         return row.stopping_bar.above_target.clone();
     }
-    let formula = match row.recommended.as_ref().map(|best| best.formula) {
-        Some(Formula::Uniform | Formula::FromReactantLevel) => None,
+    let formula = match further_hill::formula(row) {
+        Some(Formula::Uniform | Formula::FromReactantLevel | Formula::OverFurtherHill) => None,
         Some(
             Formula::BendIntegrated
             | Formula::UniformBendIntegrated
-            | Formula::BendIntegratedFromReactantLevel,
+            | Formula::BendIntegratedFromReactantLevel
+            | Formula::DirectionIntegrated
+            | Formula::UniformDirectionIntegrated,
         ) => Some(RateFormula::BendIntegrated),
         Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => {
             Some(RateFormula::RotationIntegrated)
@@ -433,4 +469,44 @@ fn species(species: &SpeciesSummary) -> String {
         let _ = write!(text, ", vibrations {} cm⁻¹", frequencies.join(" "));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_terms_of_a_corrected_rate_add_up_in_the_text() {
+        let own = |stiff_vibrations, ln_kappa| {
+            let mut own = AnharmonicSummary::default();
+            own.formula_ln_kappa = Some(12.4);
+            own.correction = Some(0.25);
+            own.stiff_vibrations = stiff_vibrations;
+            own.ln_kappa = Some(ln_kappa);
+            own
+        };
+        let table = |rows: &[&AnharmonicSummary]| {
+            let rows: Vec<_> = rows.iter().map(|own| (150.0, *own)).collect();
+            let mut out = String::new();
+            first_order(&mut out, &rows);
+            let lines: Vec<Vec<String>> = (out.lines().skip(2).take(1 + rows.len()))
+                .map(|line| {
+                    (line.split("   ").map(str::trim))
+                        .filter(|cell| !cell.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .collect();
+            lines
+        };
+        let (moved, quiet) = (own(Some(0.3), 12.95), own(None, 12.65));
+        let with = table(&[&moved, &quiet]);
+        assert_eq!(with[0][4..6], ["correction", "stiff vibrations"]);
+        assert_eq!(with[1][4..6], ["+0.2500", "+0.3000"]);
+        assert_eq!(with[1].last().expect("a cell"), "+12.9500");
+        assert_eq!(with[2][4..6], ["+0.2500", "-"]);
+        let without = table(&[&quiet]);
+        assert_eq!(without[0].len(), with[0].len() - 1);
+        assert!(!without[0].contains(&"stiff vibrations".to_string()));
+    }
 }

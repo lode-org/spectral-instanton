@@ -223,6 +223,51 @@ fn eliminate(a: &Matrix, b: &Matrix) -> (Matrix, c64) {
     (x, log)
 }
 
+/// Inverse of a symmetric matrix of blocks of `size` where only neighbours have entries. The last
+/// block can be larger. Each pair of blocks takes one product, and the general inverse takes one
+/// for each three blocks. Like [`RealTime::side`] it has no pivots between the blocks.
+fn inverse_of_blocks(a: &Matrix, size: usize) -> Matrix {
+    let n = a.nrows();
+    let count = (n / size).max(1);
+    let end = |k: usize| if k + 1 == count { n } else { (k + 1) * size };
+    let block =
+        |i: usize, j: usize| a.submatrix(i * size, j * size, end(i) - i * size, end(j) - j * size);
+    let mut inverse = Matrix::zeros(n, n);
+    // `-S_k^-1 A_(k, k + 1)` with what is left of each block after those before it.
+    let mut steps: Vec<Matrix> = Vec::with_capacity(count);
+    let mut alone: Vec<Matrix> = Vec::with_capacity(count);
+    for k in 0..count {
+        let mut left = block(k, k).to_owned();
+        if let Some(step) = steps.last() {
+            left += block(k, k - 1) * step;
+        }
+        let lu = left.partial_piv_lu();
+        alone.push(lu.solve(Matrix::identity(left.nrows(), left.nrows())));
+        if k + 1 < count {
+            steps.push(-lu.solve(block(k, k + 1)));
+        }
+    }
+    for k in (0..count).rev() {
+        let (from, rows) = (k * size, end(k) - k * size);
+        let mut own = alone[k].clone();
+        if let Some(step) = steps.get(k) {
+            let below = end(k);
+            let across = step * inverse.submatrix(below, below, end(k + 1) - below, n - below);
+            own += across.submatrix(0, 0, rows, end(k + 1) - below) * step.transpose();
+            inverse
+                .submatrix_mut(from, below, rows, n - below)
+                .copy_from(&across);
+            inverse
+                .submatrix_mut(below, from, n - below, rows)
+                .copy_from(across.transpose());
+        }
+        inverse
+            .submatrix_mut(from, from, rows, rows)
+            .copy_from(&own);
+    }
+    inverse
+}
+
 /// Whether a permutation is an odd one.
 fn odd(places: &[usize]) -> bool {
     let mut seen = vec![false; places.len()];
@@ -1593,6 +1638,13 @@ impl<'a> RealTime<'a> {
         nodes
     }
 
+    /// The two-loop term of `ln Z` of the reactant around the minimum, which its harmonic value
+    /// lacks.
+    pub fn ln_anharmonic_partition(&self) -> Result<f64, SiError> {
+        let counts = self.counts(c64::new(0.0, 0.0))?;
+        Ok(self.next_order(&self.rest(counts, false)?, false)?.re)
+    }
+
     /// The two-loop term of `ln C`, or that of the partition function without the coupling.
     fn next_order(&self, path: &Path, coupled: bool) -> Result<c64, SiError> {
         let (d, p) = (self.d(), DEGREE);
@@ -1638,7 +1690,7 @@ impl<'a> RealTime<'a> {
                 }
             }
         }
-        let even = solve(&matrix, &Matrix::identity(nodes * d, nodes * d)).0;
+        let even = inverse_of_blocks(&matrix, p * d);
         // The same with both turning points held.
         let end = |k: usize| if k < d { k } else { k + (nodes - 2) * d };
         let ends = Matrix::from_fn(2 * d, 2 * d, |i, j| even[(end(i), end(j))]);
@@ -1736,5 +1788,36 @@ impl<'a> RealTime<'a> {
             }
         }
         Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_inverse_of_blocks_is_the_general_one() {
+        let mut signs = crate::golden_workflow::noise::Signs::new(6);
+        for (size, count) in [(3, 1), (3, 2), (4, 6), (30, 5)] {
+            // The last block has one more unknown, as that with the turning point.
+            let n = size * count + 1;
+            let mut a = Matrix::zeros(n, n);
+            for i in 0..n {
+                for j in 0..=i {
+                    let block = |k: usize| (k / size).min(count - 1);
+                    if block(i) - block(j) < 2 {
+                        a[(i, j)] = c64::new(signs.normal(), signs.normal());
+                        a[(j, i)] = a[(i, j)];
+                    }
+                }
+                a[(i, i)] += c64::new(2.0, 1.0) * (size as f64).sqrt();
+            }
+            let (general, _) = solve(&a, &Matrix::identity(n, n));
+            let apart = (&inverse_of_blocks(&a, size) - &general).norm_max();
+            assert!(
+                apart < 1e-10 * general.norm_max(),
+                "{size} {count}: {apart}"
+            );
+        }
     }
 }

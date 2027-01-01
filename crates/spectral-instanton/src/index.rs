@@ -350,7 +350,9 @@ fn product_noise<S: PointSurface>(
 /// The residuals of the report become error bars. They hold the noise of the
 /// gradient, which is measured, and the change of the curvature with twice the
 /// step. A mode whose bar contains the cutoff is measured again with longer
-/// steps. One that is still open then stays in [`IndexReport::unresolved`].
+/// steps. One that is still open then stays in [`IndexReport::unresolved`]. Of
+/// the steps that leave modes open, the report is that of the one whose widest
+/// bar of an open mode is smallest.
 ///
 /// A search that ran out of Hessian products can have missed a mode that it
 /// does not list. It is [`SiError::UnresolvedMorse`].
@@ -377,7 +379,7 @@ pub(crate) fn counted_index<S: PointSurface>(
         free: free(0.0)?,
     };
     let mut best: Option<IndexReport> = None;
-    let mut least = (true, usize::MAX, f64::INFINITY);
+    let mut least = (true, f64::INFINITY);
     let (mut noise, mut evaluations) = (None, 0);
     let mut factors = VecDeque::from([1.0, LONGER_STEPS[0], LONGER_STEPS[1]]);
     while let Some(factor) = factors.pop_front() {
@@ -439,7 +441,9 @@ pub(crate) fn counted_index<S: PointSurface>(
             continue;
         }
         let settled = report.unresolved == 0;
-        let open = (ran_out, report.unresolved, widest);
+        // Not the fewest open modes: with a short step, noise can lift a falling
+        // mode so far that it looks settled, and wider bars then win.
+        let open = (ran_out, widest);
         if best.is_none() || open < least {
             (best, least) = (Some(report), open);
         }
@@ -849,7 +853,9 @@ mod tests {
     fn add_noise(noise: f64, x: &[f64], gradient: &mut [f64]) {
         let mut word = 7u64;
         for value in x {
-            word = (word ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            // Rounded, so that the last digits of a mathematics library change nothing.
+            let place = (value * 1e9).round() as i64 as u64;
+            word = (word ^ place).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             word ^= word >> 29;
         }
         for slot in gradient {
@@ -1077,31 +1083,40 @@ mod tests {
 
     #[test]
     fn a_mode_within_the_noise_comes_with_its_bar() -> Result<(), SiError> {
-        let report = soft_bend(0.05, 1e-2, 0)?;
-        assert_eq!(report.negative, 0, "{:?}", report.values);
-        assert!(report.unresolved > 0 && !report.is_first_order());
-        let open = (report.values.iter().zip(&report.residuals))
-            .filter(|&(value, bar)| value - bar < -1e-4 && -1e-4 <= value + bar);
-        assert_eq!(open.count(), report.unresolved);
+        for draw in 0..50 {
+            let report = soft_bend(0.05, 1e-2, draw)?;
+            // The steep mode can be certain, the soft one never is.
+            assert!(report.negative <= 1, "{draw}: {:?}", report.values);
+            assert!(report.unresolved > 0 && !report.is_first_order(), "{draw}");
+            let open = (report.values.iter().zip(&report.residuals))
+                .filter(|&(value, bar)| value - bar < -1e-4 && -1e-4 <= value + bar);
+            assert_eq!(open.count(), report.unresolved, "{draw}");
+        }
         Ok(())
     }
 
     #[test]
     fn every_mode_within_the_noise_is_counted() -> Result<(), SiError> {
         // Twelve falling modes, more than an index check lists by itself.
-        let gate = RgpotGate::new(|x: &[f64]| {
-            let slopes = x.iter().enumerate();
-            let mut gradient: Vec<f64> = slopes.map(|(i, x)| -0.01 * (i + 1) as f64 * x).collect();
-            add_noise(1e-2, x, &mut gradient);
-            Ok((0.0, gradient))
-        });
-        let (_, report) = saddle_index(gate, &[0.1; 12])?;
-        assert_eq!(
-            report.negative + report.unresolved,
-            12,
-            "{:?}",
-            report.values
-        );
+        for noise in [1e-5, 1e-4, 1e-3, 1e-2] {
+            for draw in 0..200 {
+                let gate = RgpotGate::new(|x: &[f64]| {
+                    let slopes = x.iter().enumerate();
+                    let mut gradient: Vec<f64> =
+                        slopes.map(|(i, x)| -0.01 * (i + 1) as f64 * x).collect();
+                    add_noise(noise, x, &mut gradient);
+                    Ok((0.0, gradient))
+                });
+                // The geometry decides the errors, so each draw is another place.
+                let (_, report) = saddle_index(gate, &[0.1 + 1e-3 * f64::from(draw); 12])?;
+                assert_eq!(
+                    report.negative + report.unresolved,
+                    12,
+                    "{noise}, {draw}: {:?}",
+                    report.values
+                );
+            }
+        }
         Ok(())
     }
 

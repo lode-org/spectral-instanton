@@ -58,6 +58,7 @@ pub(crate) const WRONG_STATE: &str = "Either the surface goes over to another el
 /// Steps of [`RgpotGate::checked_hessian`] after the first one, by that one.
 const OTHER_STEPS: [f64; 3] = [0.9, 1.1, 0.8];
 
+type Lengthen = Box<dyn FnMut(&[f64], &[f64]) -> Result<bool, SiError> + Send>;
 type OrbitCheck = Box<dyn FnMut(&dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> + Send>;
 
 fn geometry_key(x: &[f64]) -> Vec<u64> {
@@ -109,7 +110,9 @@ pub struct RgpotGate<F> {
     independent: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     energies: Option<Box<dyn FnMut() -> Vec<[f64; 3]> + Send>>,
     orbit_check: Option<OrbitCheck>,
+    lengthen: Option<Lengthen>,
     mixed_step: Option<Box<dyn FnMut() -> Result<bool, SiError> + Send>>,
+    product_step: Option<Box<dyn Fn() -> Option<f64> + Send>>,
     hessian: Option<Box<dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     batch: Option<Batch>,
     expected: Option<Expected>,
@@ -146,7 +149,9 @@ where
             independent: None,
             energies: None,
             orbit_check: None,
+            lengthen: None,
             mixed_step: None,
+            product_step: None,
             hessian: None,
             batch: None,
             expected: None,
@@ -227,12 +232,28 @@ where
         self.orbit_check = Some(Box::new(check));
     }
 
+    /// Closure for [`Pes::lengthen_steps`]. A later call replaces the one stored here.
+    pub(crate) fn set_lengthen<H>(&mut self, lengthen: H)
+    where
+        H: FnMut(&[f64], &[f64]) -> Result<bool, SiError> + Send + 'static,
+    {
+        self.lengthen = Some(Box::new(lengthen));
+    }
+
     /// Closure for [`Pes::shorten_a_mixed_step`]. A later call replaces the one stored here.
     pub(crate) fn set_mixed_step<H>(&mut self, shorten: H)
     where
         H: FnMut() -> Result<bool, SiError> + Send + 'static,
     {
         self.mixed_step = Some(Box::new(shorten));
+    }
+
+    /// Closure for [`Pes::product_step`]. A later call replaces the one stored here.
+    pub(crate) fn set_product_step<H>(&mut self, step: H)
+    where
+        H: Fn() -> Option<f64> + Send + 'static,
+    {
+        self.product_step = Some(Box::new(step));
     }
 
     /// Exact energy Hessian. A later call replaces the one stored here.
@@ -493,10 +514,18 @@ where
         self.orbit_check.as_mut().map_or(Ok(()), |check| check(at))
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        (self.lengthen.as_mut()).map_or(Ok(false), |lengthen| lengthen(x, v))
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.mixed_step
             .as_mut()
             .map_or(Ok(false), |shorten| shorten())
+    }
+
+    fn product_step(&self) -> Option<f64> {
+        self.product_step.as_ref().and_then(|step| step())
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {

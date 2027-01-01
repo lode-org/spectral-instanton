@@ -8,6 +8,7 @@
 //! is a Gaussian integral at any complex time. The golden-rule rate is the integral of it over
 //! `t`, and the instanton is the leading order of this integral.
 
+mod at_energy;
 mod paths;
 
 use std::f64::consts::{LN_2, PI, SQRT_2};
@@ -18,6 +19,7 @@ use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified}
 use crate::error::SiError;
 use crate::linalg;
 
+pub(super) use at_energy::{window, Average, SUM_ERROR, WIDTHS, WINDOWS};
 pub(super) use paths::QuadraticPath;
 
 /// Periods of the slowest vibration over which the function can come back, as for a bath.
@@ -137,6 +139,21 @@ pub(super) struct Correlation {
     directions: Vec<f64>,
     /// Directions of the vibrations of the product in those of the reactant, row-major.
     turn: Vec<f64>,
+    most_times: usize,
+}
+
+/// One state for a complex time: its part of `ln C`, and the Gaussian of the end points.
+struct Evolution {
+    /// Whether the time is negative.
+    inverted: bool,
+    analytic: c64,
+    log_determinant: c64,
+    converges: bool,
+    turned: f64,
+    /// Those of the reactant have the diagonal only, and those of the product the lower part.
+    sums: Vec<c64>,
+    differences: Vec<c64>,
+    force: Vec<c64>,
 }
 
 /// `ln C`: the part that is analytic in the time, and the part with a phase that is known up
@@ -219,61 +236,71 @@ impl Correlation {
             states: [reactant, product],
             turn: (0..n * n).map(|cell| overlap(cell / n, cell % n)).collect(),
             directions: from,
+            most_times: MOST_TIMES,
         })
+    }
+
+    /// Looks for a return at up to eight times as many times, for one very soft vibration beside
+    /// stiff ones.
+    pub fn with_more_times(self) -> Self {
+        Self {
+            most_times: 8 * MOST_TIMES,
+            ..self
+        }
     }
 
     pub fn beta(&self) -> f64 {
         self.beta
     }
 
-    /// Whether the reactant bends down in a direction. It then has no levels.
-    pub fn reactant_bends_down(&self) -> bool {
-        self.states[0].frequencies.iter().any(|w| w.im > 0.0)
+    /// Whether a state bends down in a direction. It then has no levels.
+    pub fn bends_down(&self, state: usize) -> bool {
+        self.states[state].frequencies.iter().any(|w| w.im > 0.0)
     }
 
     /// `ln C(s + i t)`, in the vibrations of the reactant.
     fn log(&self, s: f64, t: f64) -> LogTrace {
+        let reactant = self.evolution(0, c64::new(self.beta - s, -t));
+        let product = self.evolution(1, c64::new(s, t));
+        self.joined(&reactant, &product)
+    }
+
+    /// One state for the time `time`, in the vibrations of the reactant.
+    fn evolution(&self, state: usize, time: c64) -> Evolution {
         let n = self.states[0].slopes.len();
-        let times = [c64::new(self.beta - s, -t), c64::new(s, t)];
-        let mut analytic = c64::new(0.0, 0.0);
-        let mut log_determinant = c64::new(0.0, 0.0);
+        let zero = c64::new(0.0, 0.0);
+        let vibrations = &self.states[state];
+        let mut analytic = -time * vibrations.energy;
+        let mut log_determinant = zero;
         let mut converges = true;
         let mut turned = 0.0;
-        // The propagators are Gaussians in the sum and in the difference of the end points.
-        let mut sums = vec![c64::new(0.0, 0.0); n * n];
-        let mut differences = sums.clone();
-        let mut force = vec![c64::new(0.0, 0.0); n];
-        for (state, (vibrations, time)) in self.states.iter().zip(times).enumerate() {
-            let mut tanh = Vec::with_capacity(n);
-            let mut coth = Vec::with_capacity(n);
-            analytic -= time * vibrations.energy;
-            let mut pull = Vec::with_capacity(n);
-            for (frequency, slope) in vibrations.frequencies.iter().zip(&vibrations.slopes) {
-                converges &= frequency.im * time.re.abs() < PI;
-                let mode = Propagator::new(*frequency, time);
-                analytic += mode.gain * (slope * slope);
-                tanh.push(mode.tanh);
-                coth.push(mode.coth);
-                pull.push(mode.pull * -*slope);
-                if frequency.im == 0.0 {
-                    // Its phase can make many turns from one time to the next.
-                    analytic -= mode.turn * 0.5;
-                    log_determinant += mode.sinh;
-                } else {
-                    log_determinant += mode.sinh + mode.turn;
-                    turned += (mode.sinh + mode.turn).im.abs();
-                }
+        let mut tanh = Vec::with_capacity(n);
+        let mut coth = Vec::with_capacity(n);
+        let mut pull = Vec::with_capacity(n);
+        for (frequency, slope) in vibrations.frequencies.iter().zip(&vibrations.slopes) {
+            converges &= frequency.im * time.re.abs() < PI;
+            let mode = Propagator::new(*frequency, time);
+            analytic += mode.gain * (slope * slope);
+            tanh.push(mode.tanh);
+            coth.push(mode.coth);
+            pull.push(mode.pull * (-SQRT_2 * slope));
+            if frequency.im == 0.0 {
+                // Its phase can make many turns from one time to the next.
+                analytic -= mode.turn * 0.5;
+                log_determinant += mode.sinh;
+            } else {
+                log_determinant += mode.sinh + mode.turn;
+                turned += (mode.sinh + mode.turn).im.abs();
             }
+        }
+        if state == 1 {
+            let mut sums = vec![zero; n * n];
+            let mut differences = sums.clone();
+            let mut force = vec![zero; n];
             for i in 0..n {
-                if state == 0 {
-                    force[i] += pull[i] * SQRT_2;
-                    sums[i * n + i] += tanh[i];
-                    differences[i * n + i] += coth[i];
-                    continue;
-                }
                 let row = &self.turn[i * n..(i + 1) * n];
                 for (pull, turn) in pull.iter().zip(row) {
-                    force[i] += *pull * (SQRT_2 * turn);
+                    force[i] += *pull * *turn;
                 }
                 for j in 0..=i {
                     let other = &self.turn[j * n..(j + 1) * n];
@@ -283,17 +310,50 @@ impl Correlation {
                     }
                 }
             }
+            (tanh, coth, pull) = (sums, differences, force);
         }
+        Evolution {
+            inverted: time.re < 0.0,
+            analytic,
+            log_determinant,
+            converges,
+            turned,
+            sums: tanh,
+            differences: coth,
+            force: pull,
+        }
+    }
+
+    /// The trace over both states. The propagators are Gaussians in the sum and in the difference
+    /// of the end points.
+    fn joined(&self, reactant: &Evolution, product: &Evolution) -> LogTrace {
+        let n = reactant.force.len();
+        let with_diagonal = |whole: &[c64], diagonal: &[c64]| {
+            let mut whole = whole.to_vec();
+            for (i, part) in diagonal.iter().enumerate() {
+                whole[i * n + i] += *part;
+            }
+            whole
+        };
+        let mut sums = with_diagonal(&product.sums, &reactant.sums);
+        let mut differences = with_diagonal(&product.differences, &reactant.differences);
+        let forces = reactant.force.iter().zip(&product.force);
+        let mut force: Vec<c64> = forces.map(|(a, b)| *a + *b).collect();
         let (sums, squared, negative_sums, turned_sums) = eliminate(&mut sums, &mut force);
         let (differences, _, negative_differences, turned_differences) =
             eliminate(&mut differences, &mut []);
-        let inverted = times.iter().any(|time| time.re < 0.0);
-        converges &= negative_sums == 0 && negative_differences == if inverted { n } else { 0 };
+        let inverted = reactant.inverted || product.inverted;
         LogTrace {
-            analytic: analytic + squared * 0.5,
-            log_determinant: log_determinant + sums + differences,
-            converges,
-            turned: turned + turned_sums + turned_differences,
+            analytic: reactant.analytic + product.analytic + squared * 0.5,
+            log_determinant: reactant.log_determinant
+                + product.log_determinant
+                + sums
+                + differences,
+            converges: reactant.converges
+                && product.converges
+                && negative_sums == 0
+                && negative_differences == if inverted { n } else { 0 },
+            turned: reactant.turned + product.turned + turned_sums + turned_differences,
         }
     }
 
@@ -404,7 +464,7 @@ impl Correlation {
 
     fn returned(&self, modulus: &impl Fn(f64) -> f64, half: f64, width: f64) -> Option<f64> {
         let count = (2.0 * half * width).ceil().max(16.0);
-        if count * (2 * PERIODS) as f64 > MOST_TIMES as f64 {
+        if count * (2 * PERIODS) as f64 > self.most_times as f64 {
             return None;
         }
         let count = count as usize;
@@ -420,6 +480,18 @@ impl Correlation {
             .map(|pair| 0.5 * (pair[0] + pair[1]))
             .fold(0.0, f64::max);
         Some(largest / weights[0]).filter(|share| share.is_finite())
+    }
+
+    /// Action of a path in units of `hbar`.
+    pub fn action(&self, path: &QuadraticPath) -> f64 {
+        // The analytic part has the zero-point energies too.
+        let zero_point = |state: usize, time: f64| {
+            let frequencies = self.states[state].frequencies.iter();
+            0.5 * time * frequencies.map(|w| w.re).sum::<f64>()
+        };
+        let time = path.time;
+        let zero_points = zero_point(0, self.beta - time) + zero_point(1, time);
+        -self.log(time, 0.0).analytic.re - zero_points
     }
 
     /// Leading order of [`Self::log_integral`], which is what the instanton between the surfaces
@@ -511,6 +583,18 @@ impl Correlation {
     /// first pass, since a fast vibration can make one while the others still decay. `None` when
     /// the function does not die out.
     pub fn log_first_pass(&self) -> Option<f64> {
+        let (s, start, end) = self.first_pass()?;
+        self.log_integral_to(s, start, end, true)
+    }
+
+    /// Whether the first pass is over within half a period of the slowest vibration. Otherwise the
+    /// function has come back in it, and [`Self::log_first_pass`] has more than one passage.
+    pub fn passes_once(&self) -> bool {
+        (self.first_pass()).is_some_and(|(_, start, end)| end <= start.half)
+    }
+
+    /// The line where the function is smallest, its start and the time where it has died out.
+    fn first_pass(&self) -> Option<(f64, Start, f64)> {
         let s = self.smallest_line(self.inside()?)?;
         let start = self.start(s)?;
         let step = 0.1 / start.width;
@@ -519,7 +603,7 @@ impl Correlation {
         while modulus(last + 1) < modulus(last) && modulus(last) > DECAYED {
             last += 1;
         }
-        self.log_integral_to(s, start, last as f64 * step, true)
+        Some((s, start, last as f64 * step))
     }
 
     /// Logarithm of the integral of `C(s + i t)` over `t`, to the end of the first decay.

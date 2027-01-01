@@ -3,7 +3,7 @@
 //! With the function `phi` of the level with the energy `E` and the function `psi` of the product
 //! at the same energy, normalized to `<psi_E | psi_E'> = delta(E - E')`, the golden rule is
 //! ```text
-//! k = 2 pi / hbar V^2 |<psi | phi>|^2.
+//! k = 2 pi / hbar |<psi | V | phi>|^2.
 //! ```
 //! Both functions come from the rule of Numerov on the sampled curves. The functions of the levels
 //! are those with the right number of nodes. The product is integrated from its inner wall to where
@@ -16,11 +16,13 @@
 //!
 //! Between two levels the bond has no state. See [`moved_wall`] for the rate there.
 //!
-//! The coupling is the same at every place. Units are those of [`BondStates`]. Places count in the
-//! direction in which the bond gets longer.
+//! The coupling `V` is a factor in the integral of both functions. It is the same at every place
+//! unless [`BondStates::sample_with_coupling`] has another one. Units are those of [`BondStates`].
+//! Places count in the direction in which the bond gets longer.
 
 use std::cell::OnceCell;
 use std::f64::consts::PI;
+use std::iter;
 
 use rgsafemath_core::{exact_sum_f64, ln_certified};
 
@@ -83,6 +85,9 @@ const LEAST: f64 = 3e-4;
 /// Rounding error of an overlap, over the integral of the size of both functions.
 const ROUNDING: f64 = 1e-14;
 
+/// A coupling of one and its slope.
+const CONSTANT: [f64; 2] = [1.0, 0.0];
+
 /// What the product has at the energy of a level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) enum Product {
@@ -93,15 +98,15 @@ pub(in super::super) enum Product {
     Failed,
 }
 
-/// A level of the bond and its rate, in atomic units and for a coupling of one hartree.
+/// A level of the bond and its rate, in atomic units and for a coupling of one hartree, or for one
+/// that is counted in its own unit.
 #[derive(Clone, Copy, Debug)]
 pub(in super::super) struct LevelRate {
     pub level: Level,
     /// Estimated error of the energy of the level.
-    #[expect(dead_code, reason = "a sum over the levels needs it")]
     pub energy_error: f64,
     pub product: Product,
-    /// `int phi psi dq` with the function of the product normalized in energy. Both functions are
+    /// `int phi V psi dq` with the function of the product normalized in energy. Both functions are
     /// positive where the bond is short, at their inner wall. Zero without an open product.
     pub overlap: f64,
     /// Estimated error of `overlap`, infinite where it is not known.
@@ -158,7 +163,7 @@ fn mean_weight(levels: &[TurningLevel]) -> Option<Probability> {
 /// What the bond has at an energy.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "a sum over the levels needs the energies")
+    expect(dead_code, reason = "only the tests read the levels and the limit")
 )]
 pub(in super::super) enum AtAnEnergy {
     /// No level: this is the lowest one, and it is higher.
@@ -176,10 +181,7 @@ pub(in super::super) enum AtAnEnergy {
 #[derive(Clone, Copy, Debug)]
 pub(in super::super) struct TurningLevel {
     /// Square of this angular momentum.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "a sum over the levels needs it")
-    )]
+    #[cfg_attr(not(test), expect(dead_code, reason = "only the tests read it"))]
     pub square: f64,
     /// Change of the energy with `square`.
     pub change: f64,
@@ -251,6 +253,8 @@ fn between(from: (f64, [f64; 2]), to: (f64, [f64; 2]), place: f64) -> [f64; 3] {
 struct Point {
     place: f64,
     states: [[f64; 2]; 2],
+    /// The coupling and its slope.
+    coupling: [f64; 2],
     /// Whether the curves with half of the samples have it too.
     coarse: bool,
 }
@@ -284,6 +288,8 @@ pub(super) struct Steps {
     product: Vec<f64>,
     /// The product on the steps before the first one, from there on.
     wall: Vec<f64>,
+    /// The coupling on the same steps as both states.
+    coupling: Vec<f64>,
     /// Square root of the moment of inertia.
     arms: Vec<f64>,
     /// The samples of the reactant.
@@ -332,8 +338,27 @@ impl BondStates {
     /// Samples both states where they need more points than they have, and the product from the
     /// last common sample to where it is flat. `state` is as in [`BondStates::new`].
     pub fn sample_for_rates(&mut self, state: &mut dyn FnMut(f64) -> Option<[[f64; 2]; 2]>) {
+        self.sample_with_coupling(state, &mut |_| Some(CONSTANT));
+    }
+
+    /// The same with a coupling that changes along the bond. `coupling` gives it with its slope, at
+    /// the distances of `state` and in any unit. `None` when it has no number at a sample.
+    pub fn sample_with_coupling(
+        &mut self,
+        state: &mut dyn FnMut(f64) -> Option<[[f64; 2]; 2]>,
+        coupling: &mut dyn FnMut(f64) -> Option<[f64; 2]>,
+    ) -> Option<()> {
         let outward = self.turning[1].signum();
         let root = self.omega.sqrt();
+        let mut coupling = |place: f64| -> Option<[f64; 2]> {
+            let [value, slope] = coupling(outward * place / root)?;
+            let found = [value, outward * slope / root];
+            found.iter().all(|part| part.is_finite()).then_some(found)
+        };
+        let mut points = self.points();
+        for point in &mut points {
+            point.coupling = coupling(point.place)?;
+        }
         let mut sample = |place: f64| -> Option<Point> {
             let part = |[value, slope]: [f64; 2]| {
                 [value / self.omega, outward * slope / (self.omega * root)]
@@ -343,10 +368,16 @@ impl BondStates {
             known.then_some(Point {
                 place,
                 states,
+                coupling: CONSTANT,
                 coarse: false,
             })
         };
-        let (near, finer) = self.near(&mut sample);
+        let (near, finer) = self.near(points, &mut |place| {
+            Some(Point {
+                coupling: coupling(place)?,
+                ..sample(place)?
+            })
+        });
         let far = near.last().map(|last| {
             let (far, is_cut) = self.far(*last, &mut sample);
             if is_cut {
@@ -364,6 +395,7 @@ impl BondStates {
             finer,
         });
         self.steps = OnceCell::new();
+        Some(())
     }
 
     /// The same samples with noise of these standard deviations, on the energies of each state and
@@ -462,6 +494,7 @@ impl BondStates {
                 Point {
                     place: outward * (reactant.start + i as f64 * reactant.step),
                     states: [part(reactant), part(product)],
+                    coupling: CONSTANT,
                     coarse: i % 2 == 0,
                 }
             })
@@ -472,20 +505,31 @@ impl BondStates {
         points
     }
 
-    /// The samples of both curves, and those between them where one is not on the curves through
-    /// its two neighbours. The largest misfit is the next one.
-    fn near(&self, sample: &mut dyn FnMut(f64) -> Option<Point>) -> (Vec<Point>, u32) {
-        let mut points = self.points();
+    /// The common samples `points`, and those between them where one is not on the curves through
+    /// its two neighbours. The largest misfit is the next one. That of the coupling counts over the
+    /// largest coupling where the levels are.
+    fn near(
+        &self,
+        mut points: Vec<Point>,
+        sample: &mut dyn FnMut(f64) -> Option<Point>,
+    ) -> (Vec<Point>, u32) {
+        let is_inside = |point: &&Point| point.states[0][0] <= self.highest;
+        let largest = (points.iter().filter(is_inside)).fold(f64::MIN_POSITIVE, |most, point| {
+            most.max(point.coupling[0].abs())
+        });
         let misfit = |[from, middle, to]: [&Point; 3]| {
-            let miss = [0, 1].map(|state| {
-                let height = (middle.states[state][0] - self.highest).max(0.0);
-                let ends = [from, to].map(|point| (point.place, point.states[state]));
+            let miss = |of: &dyn Fn(&Point) -> [f64; 2]| {
+                let ends = [from, to].map(|point| (point.place, of(point)));
                 let [value, slope, _] = between(ends[0], ends[1], middle.place);
-                let [own, own_slope] = middle.states[state];
+                let [own, own_slope] = of(middle);
                 let apart = (own_slope - slope).abs() * (to.place - from.place) / 8.0;
-                ((own - value).abs() + apart) / (1.0 + height)
-            });
-            miss[0].max(miss[1])
+                (own - value).abs() + apart
+            };
+            let height = |state: usize| 1.0 + (middle.states[state][0] - self.highest).max(0.0);
+            let of_states =
+                [0, 1].map(|state| miss(&|point: &Point| point.states[state]) / height(state));
+            let of_coupling = miss(&|point: &Point| point.coupling) / (largest * height(0));
+            of_states[0].max(of_states[1]).max(of_coupling)
         };
         // Pieces with their misfit, their three samples and the halvings so far.
         let mut pieces: Vec<(f64, [Point; 3], u32)> = points
@@ -616,9 +660,13 @@ impl BondStates {
     }
 
     /// The harmonic quantum of the reactant.
-    #[expect(dead_code, reason = "a sum over the levels needs it")]
     pub fn quantum(&self) -> f64 {
         self.omega
+    }
+
+    /// The moment of inertia at the crossing.
+    pub fn moment_of_inertia(&self) -> f64 {
+        self.turning[0] * self.turning[0]
     }
 
     /// Every level that has this energy at some angular momentum, from the lowest one, there. For
@@ -802,10 +850,12 @@ impl BondStates {
 impl Steps {
     /// With every sample, or with half of them and twice the step.
     fn new(bond: &BondStates, samples: &RateSamples, coarse: bool) -> Self {
-        let chosen = |points: &[Point], state: usize| {
+        let kept = |points: &[Point], of: &dyn Fn(&Point) -> [f64; 2]| {
             let points = points.iter().filter(|point| point.coarse || !coarse);
-            Samples::new(points.map(|point| (point.place, point.states[state])))
+            Samples::new(points.map(|point| (point.place, of(point))))
         };
+        let chosen =
+            |points: &[Point], state: usize| kept(points, &|point: &Point| point.states[state]);
         let curve = &bond.curves[0];
         let doubled = if coarse { 2 } else { 1 };
         let parts = bond.parts(samples.finer);
@@ -834,6 +884,10 @@ impl Steps {
             reactant: along(0),
             product: along(1),
             wall,
+            coupling: {
+                let curve = kept(&samples.near, &|point: &Point| point.coupling);
+                places.iter().map(|q| curve.along(*q)[0]).collect()
+            },
             arms: places.iter().map(|q| length[0] + length[1] * q).collect(),
             beyond: beyond(&far, length),
             near: chosen(&samples.near, 0),
@@ -1089,8 +1143,12 @@ impl Turned<'_> {
         }
         let with = |end: WallEnd| {
             let wave = self.wave(bound.energy, end)?;
-            let pairs = bound.function.iter().zip(&wave);
-            let parts: Vec<f64> = pairs.map(|(level, wave)| level * wave).collect();
+            let known = &self.steps.coupling;
+            let coupling = iter::repeat_n(&known[0], self.before).chain(known);
+            let pairs = bound.function.iter().zip(&wave).zip(coupling);
+            let parts: Vec<f64> = pairs
+                .map(|((level, wave), coupling)| level * wave * coupling)
+                .collect();
             let sizes: Vec<f64> = parts.iter().map(|part| part.abs()).collect();
             let sums = [parts, sizes].map(|parts| self.steps.step * exact_sum_f64(&parts));
             sums.iter().all(|sum| sum.is_finite()).then_some(sums)
@@ -1704,6 +1762,80 @@ mod tests {
         let [with, without] =
             [&bond, &smooth].map(|bond| bond.level_rates(156.0).unwrap()[2].rate());
         assert!((with / without).ln().abs() > 0.1, "{with} {without}");
+    }
+
+    /// Couplings that grow, that vanish next to the crossing, and that have a peak narrower than the
+    /// distance of two samples. The exact rates have the coupling inside the integral, from
+    /// Numerov's method and from the Green's function of the product, which agree within 1e-3.
+    #[test]
+    fn a_coupling_that_changes_along_the_bond_has_the_exact_rates() {
+        type Coupling = fn(f64) -> [f64; 2];
+        let grows: Coupling = |r| {
+            let value = (2.5 * (r - CROSSING)).exp();
+            [value, 2.5 * value]
+        };
+        let turns: Coupling = |r| [(r - CROSSING - 0.02) / 0.1, 10.0];
+        let narrow: Coupling = |r| {
+            let u = (r - 2.5) / 0.01;
+            let peak = 2.0 * (-u * u).exp();
+            [1.0 + peak, -2.0 * u / 0.01 * peak]
+        };
+        for (coupling, more, exact) in [
+            (
+                grows,
+                0..3,
+                [2.243_458e-7, 2.772_357_6e-2, 8.456_246, 89.229_82, 2.421_79],
+            ),
+            (
+                turns,
+                0..1,
+                [7.434_28e-10, 1.983_724e-4, 0.121_332, 2.799_594, 1.364_19],
+            ),
+            (
+                narrow,
+                4..100,
+                [2.102_844e-7, 2.747_271e-2, 8.991_105, 105.887_2, 6.470_09],
+            ),
+        ] {
+            for outward in [1.0, -1.0] {
+                let (mut bond, _) = bond([NONE; 2], outward);
+                let plain = bond.samples.as_ref().unwrap().near.len();
+                let root = MASS.sqrt();
+                let place = |distance: f64| CROSSING + outward * distance / root;
+                let part = |[value, slope]: [f64; 2]| [value, outward * slope / root];
+                bond.sample_with_coupling(
+                    &mut |distance| Some(curves(STEEP, [NONE; 2], place(distance)).map(part)),
+                    &mut |distance| Some(part(coupling(place(distance)))),
+                )
+                .unwrap();
+                let added = bond.samples.as_ref().unwrap().near.len() - plain;
+                assert!(more.contains(&added), "{added}");
+                let energies = [
+                    0.005_325_436,
+                    0.018_585_276,
+                    0.031_221_498,
+                    0.043_234_102,
+                    0.054_623_087,
+                ];
+                let exact: Vec<_> = energies.into_iter().zip(exact).collect();
+                assert_levels(&bond, 0.0, 1, &exact);
+            }
+        }
+    }
+
+    /// A surface can end where its states go on.
+    #[test]
+    fn a_coupling_without_a_number_leaves_the_bond_without_samples() {
+        let (mut bond, _) = bond([NONE; 2], 1.0);
+        let states = |distance: f64| {
+            let place = CROSSING + distance / MASS.sqrt();
+            let part = |[value, slope]: [f64; 2]| [value, slope / MASS.sqrt()];
+            Some(curves(STEEP, [NONE; 2], place).map(part))
+        };
+        let ended = bond.sample_with_coupling(&mut states.clone(), &mut |distance| {
+            (distance < 0.0).then_some([1.0, 0.0])
+        });
+        assert!(ended.is_none());
     }
 
     /// The product rises so fast at the inner end that the longer steps are too long for it there.

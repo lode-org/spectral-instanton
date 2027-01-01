@@ -42,9 +42,13 @@ use crate::CertifyOptions;
 use rgsafemath_core::exact_sum_f64;
 
 mod energies;
+pub(crate) mod hills;
 mod outside;
+mod source;
+pub(crate) mod straight;
 pub(crate) use energies::{ln_share, Energies, Reach, Threshold, UNTOUCHED};
 pub(crate) use outside::Outside;
+pub(crate) use source::{RestBends, Source};
 
 /// Distances `β/β_c - 1` of the orbits behind the values next to the
 /// crossover. Orbits closer in have an action gap below one: they see only the
@@ -109,7 +113,9 @@ pub struct OwnOrbit {
     slope: f64,
     h: f64,
     /// First correction in `ħ` along the orbit to `-ln κ`, with the mean
-    /// slope of `∮V_ss dτ` between the orbit and the top of the barrier.
+    /// slope of `∮V_ss dτ` between the orbit and the top of the barrier. Where
+    /// the orbit is about to meet another one it is larger in size by
+    /// [`growth_at_a_meeting`].
     pub next_order: f64,
     /// The same with the slope at the energy of the orbit. The two agree for
     /// the symmetric Eckart barrier. On one that narrows fast the correction
@@ -771,6 +777,33 @@ fn quieter_rate<P: Pes>(
     })
 }
 
+/// What `ln κ` of an orbit has too much where it is about to meet another one, from
+/// [`ColdRate::meeting`].
+///
+/// The plain rate has the width of its integral over the energies from the curvature
+/// of the action at the orbit, `-dβ/dE`. That goes to zero where two orbits meet, and
+/// the rate to infinity, while the integral stays finite. With the mean curvature
+/// between the orbit and the top in its place `ln κ` is smaller by half the logarithm
+/// of the ratio. That one is up to about 1 on an ordinary barrier, and changes
+/// nothing there.
+pub(crate) fn growth_at_a_meeting(meeting: Option<f64>) -> f64 {
+    meeting
+        .filter(|ratio| *ratio > 1.0)
+        .map_or(0.0, |ratio| 0.5 * ratio.ln())
+}
+
+/// Growth of a plain rate at a meeting, see [`growth_at_a_meeting`], that is still
+/// no sign of one. The same limit as that of the coupling to the vibrations across
+/// the path.
+pub(crate) const SMALL_GROWTH: f64 = 0.25;
+
+/// Part of `growth` that the uniform rate goes without. A smaller growth than
+/// [`SMALL_GROWTH`] is in the bar alone: without it the rate comes hardly closer to
+/// the exact one on average, and on some barriers it goes away from it.
+fn taken_out(growth: f64) -> f64 {
+    (growth - SMALL_GROWTH).max(0.0)
+}
+
 fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
     let map = ChirpMap::from_parts(
         rate.map == ColdMap::Plain,
@@ -780,6 +813,16 @@ fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
         rate.amplitude,
     )?;
     Ok(Orbit::new(&rate.coeff, rate.k_count, map))
+}
+
+/// `ln A` of an orbit.
+fn ln_opening(ratio: f64, action_gap: f64) -> f64 {
+    action_gap.ln() + ratio.ln() - 2.0 * (ratio - 1.0).ln()
+}
+
+/// `δh` of an orbit: what the modes across the path add to `ln κ`.
+pub(crate) fn transverse_share(ratio: f64, ln_kappa: f64, action_gap: f64) -> f64 {
+    ln_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_opening(ratio, action_gap))
 }
 
 impl OwnOrbit {
@@ -794,6 +837,9 @@ impl OwnOrbit {
 
     /// Read the orbit behind a returned plain rate. It needs a few products
     /// for the curvature along the path and no new orbit.
+    ///
+    /// Where the orbit is about to meet another one, `next_order` has what the plain
+    /// rate grows by, and `ln_kappa` goes without what is above [`SMALL_GROWTH`].
     pub fn new<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
@@ -803,15 +849,18 @@ impl OwnOrbit {
     ) -> Result<Self, SiError> {
         let orbit = path_of(rate)?;
         let path = [-rate.action, (rate.b_int - rate.action) / beta];
+        let growth = growth_at_a_meeting(rate.meeting);
         let own = Self::read(
             pes,
             system,
             [beta, beta_c],
             &orbit,
             path,
-            [rate.log_kappa, rate.bar, rate.orbit_bar],
+            [rate.log_kappa - taken_out(growth), rate.bar, rate.orbit_bar],
         )?;
         Ok(Self {
+            // A family fits this over its orbits, and parts of opposite sign cancel there.
+            next_order: own.next_order + growth.copysign(own.next_order),
             force_noise: rate.measured_noise,
             ..own
         })
@@ -859,7 +908,7 @@ impl OwnOrbit {
                 "the orbit does not lie below the barrier on the cold side of the crossover",
             ));
         }
-        let ln_a = action_gap.ln() + ratio.ln() - 2.0 * delta.ln();
+        let ln_a = ln_opening(ratio, action_gap);
         pes.check_orbit(&|angle| orbit.at_mapped(angle))?;
         let mut products = 0;
         pes.set_phase(Phase::Orbit);
@@ -894,7 +943,7 @@ impl OwnOrbit {
             action_gap,
             ln_a,
             slope: beta_c * depth / action_gap - (1.0 + ratio) / (ratio * delta),
-            h: (ln_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_a)) / delta,
+            h: transverse_share(ratio, ln_kappa, action_gap) / delta,
             next_order: mean / 24.0,
             next_order_here: here / 24.0,
             force_noise: None,
@@ -1131,6 +1180,7 @@ impl CrossoverFamily {
         let mut refused = vec![];
         let mut ladder = None;
         let mut paths = vec![];
+        let mut noisy = false;
         for delta in family {
             if let Some(orbit) = known.iter().find(|orbit| orbit.is_at(1.0 + delta)) {
                 orbits.push(*orbit);
@@ -1170,6 +1220,7 @@ impl CrossoverFamily {
                     certify: CertifyOptions {
                         strict: true,
                         jacobi_flow: false,
+                        feast_hill: false,
                     },
                     // The interpolated one cannot be certified.
                     curvature: ColdCurvature::Surface,
@@ -1182,7 +1233,15 @@ impl CrossoverFamily {
                     orbits.push(orbit);
                     paths.push(path);
                 }
-                Err(error) => refused.push((1.0 + delta, error.to_string())),
+                Err(error) => {
+                    refused.push((1.0 + delta, error.to_string()));
+                    // Noise does not spare the orbits at the other temperatures.
+                    let left = family.len() - refused.len();
+                    noisy |= error.stays_on_a_tighter_orbit();
+                    if noisy && left < LEAST_ORBITS {
+                        break;
+                    }
+                }
             }
         }
         if orbits.len() < LEAST_ORBITS {
@@ -1197,6 +1256,15 @@ impl CrossoverFamily {
                 reasons.join("; ")
             )));
         }
+        Self::of(beta_c, orbits, refused, paths)
+    }
+
+    fn of(
+        beta_c: f64,
+        orbits: Vec<OwnOrbit>,
+        refused: Vec<(f64, String)>,
+        paths: Vec<SolvedOrbit>,
+    ) -> Result<Self, SiError> {
         let fit = Shape::through(&orbits)?;
         let dropped = (0..orbits.len())
             .map(|skip| {
@@ -1257,9 +1325,16 @@ impl CrossoverFamily {
     pub fn uniform(&self, beta: f64) -> Result<CrossoverRate, SiError> {
         let ratio = self.ratio(beta)?;
         if ratio < Self::OWN_ORBIT_FROM {
-            return self.meeting(ratio, Self::near);
+            return self.meeting(ratio, Self::near, self.last_shared());
         }
         self.colder(ratio)
+    }
+
+    /// The orbit at [`CrossoverFamily::OWN_ORBIT_FROM`].
+    fn last_shared(&self) -> Option<&OwnOrbit> {
+        self.orbits
+            .iter()
+            .find(|orbit| orbit.is_at(Self::OWN_ORBIT_FROM))
     }
 
     /// The form of [`OwnOrbit::uniform`] with the orbits of the family.
@@ -1272,18 +1347,18 @@ impl CrossoverFamily {
     }
 
     /// `rate` at `ratio`, moved below the crossover so that it goes over into the
-    /// rate from [`CrossoverFamily::OWN_ORBIT_FROM`] on without a step: that of the
-    /// orbit there, or of the family where that orbit gives none. Nothing moves at
-    /// the crossover.
+    /// rate from [`CrossoverFamily::OWN_ORBIT_FROM`] on without a step: that of `own`,
+    /// the orbit there, or of the family where that orbit gives none. Nothing moves
+    /// at the crossover.
     fn meeting(
         &self,
         ratio: f64,
         rate: impl Fn(&Self, f64) -> Result<CrossoverRate, SiError>,
+        own: Option<&OwnOrbit>,
     ) -> Result<CrossoverRate, SiError> {
         let mut found = rate(self, ratio)?;
         let end = Self::OWN_ORBIT_FROM;
         if ratio > 1.0 && ratio < end {
-            let own = self.orbits.iter().find(|orbit| orbit.is_at(end));
             let colder = match own.map(OwnOrbit::uniform) {
                 Some(Ok(own)) => Ok(own),
                 _ => self.colder(end),
@@ -1351,7 +1426,7 @@ impl CrossoverFamily {
     /// It answers where the factor grows so fast above the crossover that
     /// [`CrossoverFamily::uniform`] gives nothing.
     pub fn bounded(&self, beta: f64) -> Result<CrossoverRate, SiError> {
-        self.meeting(self.ratio(beta)?, Self::alone_under)
+        self.meeting(self.ratio(beta)?, Self::alone_under, self.last_shared())
     }
 
     fn alone_under(&self, ratio: f64) -> Result<CrossoverRate, SiError> {
@@ -1566,13 +1641,17 @@ mod tests {
         )
     }
 
-    /// Noise that is over the limit of the first search sends it to the default
+    /// A first search that the noise ends without a rate sends it to the default
     /// target. The shared part of the bar then follows from that one. Some of the
     /// larger noises leave no rate.
     #[test]
     fn the_target_is_the_one_of_the_search_that_found_the_orbit() {
         let mut lowered = [0, 0];
-        for noise in [2.0e-3, 4.0e-3, 1.45e-2, 1.55e-2, 1.63e-2, 1.88e-2, 1.9e-2] {
+        let noises = [2.0e-3, 4.0e-3, 1.45e-2, 1.55e-2, 1.63e-2, 1.88e-2, 1.9e-2];
+        for noise in noises
+            .into_iter()
+            .chain((0..24).map(|at| 0.15 + 0.0175 * f64::from(at)))
+        {
             let Ok((rate, target)) = quieter(noise, ColdCurvature::Surface, false) else {
                 continue;
             };

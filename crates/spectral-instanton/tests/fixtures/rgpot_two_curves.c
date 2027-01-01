@@ -2,10 +2,13 @@
  * repulsive curve for the product, and a parabola above their crossing for a bridge between them.
  * The configuration is text: `reactant`, `product`, `bridge`, `low-bridge` for the same parabola
  * a little below the crossing or `deep-bridge` for a steep one with its minimum below that of the
- * reactant, the number of the call, from 0, that comes from another electronic state, then the standard deviation of the noise of each
+ * reactant, or a curve of its own as below, the number of the call, from 0, that comes from another electronic state, then the standard deviation of the noise of each
  * force in eV/angstrom, and its seed. No number: every call has the right state, and the forces
- * have no noise. The noise is the same whenever a geometry comes again. An engine says on stderr
- * how many calls it had. */
+ * have no noise. The noise is the same whenever a geometry comes again to 1e-6 angstrom, so that
+ * the last bits, which differ between machines, do not change it. An engine says on stderr how many
+ * calls it had.
+ * A curve of its own is `own-morse` with energy, depth, range and place, or `own-parabola` with
+ * energy, place, slope and curvature, in atomic units. */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -36,6 +39,8 @@ typedef struct {
     int bridge;
     int low;
     int deep;
+    int own;
+    double curve[4];
     long calls;
     long wrong;
     double noise;
@@ -49,7 +54,7 @@ int rgpot_engine_abi_version(void)
 
 engine *rgpot_engine_create(const void *config, size_t size, char *error, size_t error_size)
 {
-    char text[64] = {0};
+    char text[128] = {0};
     char state[16] = {0};
     engine *made = calloc(1, sizeof *made);
     if (made == NULL || size >= sizeof text) {
@@ -60,6 +65,17 @@ engine *rgpot_engine_create(const void *config, size_t size, char *error, size_t
     memcpy(text, config, size);
     made->wrong = -1;
     sscanf(text, "%15s %ld %lf %lu", state, &made->wrong, &made->noise, &made->seed);
+    made->own = strcmp(state, "own-morse") == 0 ? 1 : strcmp(state, "own-parabola") == 0 ? 2 : 0;
+    if (made->own) {
+        double *own = made->curve;
+        made->wrong = -1;
+        made->noise = 0.0;
+        if (sscanf(text, "%*s %lf %lf %lf %lf", own, own + 1, own + 2, own + 3) != 4) {
+            snprintf(error, error_size, "the curve needs four numbers");
+            free(made);
+            return NULL;
+        }
+    }
     made->product = strcmp(state, "product") == 0;
     made->low = strcmp(state, "low-bridge") == 0;
     made->deep = strcmp(state, "deep-bridge") == 0;
@@ -93,7 +109,8 @@ static void add_noise(const engine *made, const double *x, double *forces)
     uint64_t state = mix(2 * made->seed + (made->product ? 1 : 0));
     for (int i = 0; i < 6; i++) {
         uint64_t bits;
-        memcpy(&bits, x + i, sizeof bits);
+        double near = round(x[i] * 1e6) + 0.0;
+        memcpy(&bits, &near, sizeof bits);
         state = mix(state ^ bits);
     }
     for (int i = 0; i < 6; i++) {
@@ -134,6 +151,15 @@ int rgpot_engine_force(engine *made, long atoms, const double *x, const int *num
         double fall = made->deep ? deep_bridge_slope : bridge_slope;
         value = morse(crossing, &unused) + above + (fall + 0.5 * bridge_curvature * off) * off;
         slope = fall + bridge_curvature * off;
+    }
+    if (made->own == 1) {
+        double left = exp(-made->curve[2] * (r - made->curve[3]));
+        value = made->curve[0] + made->curve[1] * (1.0 - left) * (1.0 - left);
+        slope = 2.0 * made->curve[1] * made->curve[2] * left * (1.0 - left);
+    } else if (made->own == 2) {
+        double off = r - made->curve[1];
+        value = made->curve[0] + (made->curve[2] + 0.5 * made->curve[3] * off) * off;
+        slope = made->curve[2] + made->curve[3] * off;
     }
     if (made->calls++ == made->wrong) {
         value += 0.15;

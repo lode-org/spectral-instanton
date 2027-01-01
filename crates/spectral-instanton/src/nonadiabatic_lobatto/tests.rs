@@ -1366,6 +1366,7 @@ fn only_hessians_of_the_surfaces_are_exact() {
         &orbit.mesh,
         &orbit.dofs,
         &orbit.samples,
+        true,
         2,
         None,
         &mut true_hessians,

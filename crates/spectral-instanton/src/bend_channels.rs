@@ -37,6 +37,16 @@ const MOST_STATIONS: usize = 160;
 const AHEAD: f64 = 1.0;
 /// A step that changes the energy by less than this is followed by a longer one.
 const FLAT_STEP: f64 = 20.0 * WAVENUMBER;
+/// Every how many stations the modes across the path are measured. Where the others
+/// do not predict a measured one, those beside it are measured too.
+const MEASURED: usize = 3;
+/// Part of `ln κ` at the coldest temperature that a prediction may be off by, both of
+/// the modes at a station and of the Hessian from one station to the next.
+const PREDICTED: f64 = 0.2;
+/// Largest part of the rate in a window of [`WINDOW`] with which the modes are left
+/// unmeasured at some stations. A prediction can be off by a factor of two in this
+/// part, and that must not decide whether a resonance carries the rate.
+const NO_RESONANCE: f64 = 0.03;
 /// Force below which the path goes straight on, until its frequencies are those of
 /// the separated parts.
 const VANISHING_FORCE: f64 = 1e-7;
@@ -141,6 +151,23 @@ struct Station {
     turns: Turns,
 }
 
+impl Station {
+    const UNKNOWN: Self = Self {
+        s: f64::NAN,
+        energy: f64::NAN,
+        slope: f64::NAN,
+        others: f64::NAN,
+        bend: f64::NAN,
+        quartic: f64::NAN,
+        softest: f64::NAN,
+        lowest: f64::NAN,
+        turns: Turns {
+            moments: [f64::NAN; 3],
+            axes: [[f64::NAN; 3]; 3],
+        },
+    };
+}
+
 /// Principal moments of inertia, the smallest first, and their axes.
 #[derive(Clone, Copy, Debug)]
 struct Turns {
@@ -184,6 +211,21 @@ impl Turns {
     }
 }
 
+/// Where a point of the path is, and what its modes are found with.
+struct Place {
+    y: Vec<f64>,
+    tangent: Vec<f64>,
+    pair: Option<Pair>,
+    /// Frequency of the bend at the last point before that has one.
+    former: f64,
+}
+
+/// A point of the path. The modes across it are not known while it has a `place`.
+struct Waypoint {
+    station: Station,
+    place: Option<Place>,
+}
+
 /// The potential of the path and of the bend across it.
 #[derive(Clone, Debug)]
 pub(crate) struct BendPath {
@@ -195,13 +237,16 @@ pub(crate) struct BendPath {
     shapes: [Vec<f64>; 2],
 }
 
-/// `None` where the saddle has no degenerate bend or `beta` is not below the
-/// crossover temperature.
-pub(crate) fn bend_path<P: Pes>(
+/// A path, and the rates over it or why it has none.
+type RatesOnPath = (BendPath, Result<Vec<ChannelRate>, SiError>);
+
+/// The path and the rates over it at each of the `betas` that is below the crossover
+/// temperature, in their order. `None` where the saddle has no degenerate bend.
+pub(crate) fn rates_along_path<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
-    beta: f64,
-) -> Result<Option<BendPath>, SiError> {
+    betas: &[f64],
+) -> Result<Option<RatesOnPath>, SiError> {
     let motion = system_motion(system)?;
     let saddle = cbe::saddle_modes(pes, system.x_ts, system.masses, motion)?;
     let mut order: Vec<usize> = (0..saddle.values.len()).collect();
@@ -215,9 +260,8 @@ pub(crate) fn bend_path<P: Pes>(
         return Err(SiError::runtime("the saddle has no unstable mode"));
     }
     let crossover = 2.0 * PI / (-values[0]).sqrt();
-    if beta <= crossover {
-        return Ok(None);
-    }
+    // The levels at both ends are asked for above the crossover temperature too.
+    let beta = betas.iter().copied().fold(crossover, f64::max);
     let pair = [vector(first), vector(first + 1)];
     let bend = values[first].sqrt();
     let mut walker = Walker {
@@ -236,33 +280,58 @@ pub(crate) fn bend_path<P: Pes>(
     let mut held = Some(pair.clone());
     let middle = walker.across(&start, &hessian, &mode, &mut held, bend)?;
     let others = middle.others;
-    let mut stations = vec![Station {
-        s: 0.0,
-        energy: 0.0,
-        slope: 0.0,
-        ..middle
+    let mut path = vec![Waypoint {
+        station: middle,
+        place: None,
     }];
     let mut shapes = [Vec::new(), Vec::new()];
     for (sign, shape) in [-1.0, 1.0].into_iter().zip(&mut shapes) {
         let side;
-        (side, *shape) = walker.descend(&start, &mode, sign, pair.clone(), bend)?;
-        stations.extend(side.into_iter().map(|station| Station {
-            s: sign * station.s,
-            slope: -sign * station.slope,
-            ..station
+        (side, *shape) =
+            walker.descend(&start, &hessian, &mode, sign, pair.clone(), (bend, beta))?;
+        path.extend(side.into_iter().map(|mut point| {
+            point.station.s *= sign;
+            point.station.slope *= -sign;
+            point
         }));
     }
-    stations.sort_by(|a, b| a.s.total_cmp(&b.s));
-    let end = |station: &Station| path_end(station, system.e_ts, &middle.turns);
-    let ends = [end(&stations[0])?, end(&stations[stations.len() - 1])?];
-    Ok(Some(BendPath {
-        stations,
-        ends,
+    path.sort_by(|a, b| a.station.s.total_cmp(&b.station.s));
+    walker.measure_where_needed(&mut path, beta)?;
+    let end = |point: &Waypoint| path_end(&point.station, system.e_ts, &middle.turns);
+    let mut found = BendPath {
+        stations: read_between(&path)?,
+        ends: [end(&path[0])?, end(&path[path.len() - 1])?],
         shapes,
         crossover,
         bend,
         others,
-    }))
+    };
+    let below: Vec<f64> = betas.iter().copied().filter(|b| *b > crossover).collect();
+    if below.is_empty() {
+        return Ok(Some((found, Ok(Vec::new()))));
+    }
+    let mut rates = channel_rates(&found, &below);
+    let certain = (rates.as_ref()).is_ok_and(|r| r.iter().all(|r| r.share < NO_RESONANCE));
+    if !certain && path.iter().any(|point| point.place.is_some()) {
+        for point in &mut path {
+            walker.measure(point)?;
+        }
+        found.stations = read_between(&path)?;
+        rates = channel_rates(&found, &below);
+    }
+    Ok(Some((found, rates)))
+}
+
+/// All stations, with the modes of those that are not known from the known ones.
+fn read_between(path: &[Waypoint]) -> Result<Vec<Station>, SiError> {
+    let known = path.iter().filter(|point| point.place.is_none());
+    let known: Vec<Station> = known.map(|point| point.station).collect();
+    (path.iter())
+        .map(|point| match point.place {
+            None => Ok(point.station),
+            Some(_) => read_off(&known, &point.station),
+        })
+        .collect()
 }
 
 fn path_end(end: &Station, e_ts: f64, of_saddle: &Turns) -> Result<PathEnd, SiError> {
@@ -319,6 +388,8 @@ impl<P: Pes> Walker<'_, P> {
         Ok(self.plain(&product))
     }
 
+    /// The Hessian at `y`. Whole ones have the rigid motions, and those from products
+    /// have zeros there: nothing reads that part.
     fn hessian(&mut self, y: &[f64]) -> Result<Vec<f64>, SiError> {
         let d = y.len();
         let x = self.plain(y);
@@ -332,11 +403,17 @@ impl<P: Pes> Walker<'_, P> {
                 h
             }
             None => {
+                let rigid = self.rigid(y)?;
                 let mut h = vec![0.0; d * d];
-                for (j, row) in h.chunks_exact_mut(d).enumerate() {
-                    let mut unit = vec![0.0; d];
-                    unit[j] = 1.0;
-                    row.copy_from_slice(&self.product(y, &unit)?);
+                for v in beside(&rigid, d) {
+                    let mut image = self.product(y, &v)?;
+                    for b in &rigid {
+                        let along = dot(b, &image);
+                        image.iter_mut().zip(b).for_each(|(i, b)| *i -= along * b);
+                    }
+                    for (row, image) in h.chunks_exact_mut(d).zip(&image) {
+                        row.iter_mut().zip(&v).for_each(|(h, v)| *h += image * v);
+                    }
                 }
                 h
             }
@@ -449,16 +526,76 @@ impl<P: Pes> Walker<'_, P> {
         Ok(station)
     }
 
+    /// Measures the modes across the path at `point`, if they are not known.
+    fn measure(&mut self, point: &mut Waypoint) -> Result<(), SiError> {
+        let Some(place) = &mut point.place else {
+            return Ok(());
+        };
+        let hessian = self.hessian(&place.y)?;
+        let (y, tangent) = (&place.y, &place.tangent);
+        let found = self.across(y, &hessian, tangent, &mut place.pair, place.former)?;
+        point.station = Station {
+            s: point.station.s,
+            energy: point.station.energy,
+            slope: point.station.slope,
+            ..found
+        };
+        point.place = None;
+        Ok(())
+    }
+
+    /// Measures the modes across the path at the ends and beside each point where the
+    /// others do not predict them.
+    fn measure_where_needed(&mut self, path: &mut [Waypoint], beta: f64) -> Result<(), SiError> {
+        let mut wanted = vec![0, path.len() - 1];
+        let tolerance = PREDICTED / beta;
+        loop {
+            for &at in &wanted {
+                self.measure(&mut path[at])?;
+            }
+            let known: Vec<usize> = (0..path.len())
+                .filter(|&at| path[at].place.is_none())
+                .collect();
+            wanted.clear();
+            for k in 1..known.len().saturating_sub(1) {
+                let (before, at, after) = (known[k - 1], known[k], known[k + 1]);
+                if after - before == 2 {
+                    continue;
+                }
+                let others = known.iter().filter(|&&other| other != at);
+                let others: Vec<Station> = others.map(|&other| path[other].station).collect();
+                let here = &path[at].station;
+                // Two points predict nothing.
+                let off = if others.len() < 3 {
+                    f64::INFINITY
+                } else {
+                    let predicted = read_off(&others, here)?;
+                    (predicted.others - here.others).abs()
+                        + (lowest_state(&predicted) - lowest_state(here)).abs()
+                };
+                if off > tolerance {
+                    wanted.extend([(before + at) / 2, (at + after).div_ceil(2)]);
+                }
+            }
+            wanted.retain(|&at| path[at].place.is_some());
+            if wanted.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// One side of the path, without the saddle. `slope` is the force and `s` the
     /// distance from the saddle.
     fn descend(
         &mut self,
         saddle: &[f64],
+        at_saddle: &[f64],
         mode: &[f64],
         sign: f64,
         pair: Pair,
-        bend: f64,
-    ) -> Result<(Vec<Station>, Vec<f64>), SiError> {
+        (bend, beta): (f64, f64),
+    ) -> Result<(Vec<Waypoint>, Vec<f64>), SiError> {
         let mut y: Vec<f64> = (saddle.iter().zip(mode))
             .map(|(y, v)| y + sign * FIRST_STATION * v)
             .collect();
@@ -466,12 +603,16 @@ impl<P: Pes> Walker<'_, P> {
         let mut next = STATION - FIRST_STATION;
         let mut pair = Some(pair);
         let mut former = bend;
-        let mut side: Vec<Station> = Vec::new();
+        let mut side: Vec<Waypoint> = Vec::new();
         let mut shape = Vec::new();
+        let mut since = 0;
+        let mut model = at_saddle.to_vec();
+        let mut last = (saddle.to_vec(), vec![0.0; saddle.len()]);
         let mut tangent: Vec<f64> = mode.iter().map(|v| -sign * v).collect();
         let (mut stopped, mut flat) = (false, false);
         loop {
             let (mut energy, mut gradient) = self.force(&y)?;
+            let change = follow(&mut model, &last, &y, &gradient);
             let mut hessian = None;
             if flat {
                 // The valley can have turned since the last point.
@@ -486,14 +627,11 @@ impl<P: Pes> Walker<'_, P> {
             }
             if side
                 .last()
-                .is_some_and(|former| energy > former.energy + RISE)
+                .is_some_and(|former| energy > former.station.energy + RISE)
             {
                 break;
             }
-            let hessian = match hessian {
-                Some(hessian) => hessian,
-                None => self.hessian(&y)?,
-            };
+            last = (y.clone(), gradient.clone());
             let mut held = self.rigid(&y)?;
             // On the path the bend is at rest. Without this a path along a ridge
             // falls off it.
@@ -508,36 +646,63 @@ impl<P: Pes> Walker<'_, P> {
                     .for_each(|(g, v)| *g -= along * v);
             }
             let mut force = dot(&gradient, &gradient).sqrt();
-            let mut direction = tangent.clone();
-            if force >= VANISHING_FORCE {
-                direction = downhill(&y, &gradient, &hessian, &held, AHEAD)?.force;
-                let size = dot(&direction, &direction).sqrt();
-                direction.iter_mut().for_each(|g| *g /= size);
-                force = dot(&gradient, &direction);
-            }
             // The quadratic surface also has a minimum on a potential that levels
             // off, and there the force goes on.
             let left = dot(&gradient, &tangent);
             let ended = stopped
                 && side
                     .last()
-                    .is_some_and(|former| left < AT_MINIMUM * former.slope);
+                    .is_some_and(|former| left < AT_MINIMUM * former.station.slope);
+            since += 1;
+            let measured = hessian.is_some()
+                || ended
+                || force < VANISHING_FORCE
+                || since >= MEASURED
+                || change / (2.0 * bend) * beta > PREDICTED;
+            if measured {
+                model = match hessian {
+                    Some(hessian) => hessian,
+                    None => self.hessian(&y)?,
+                };
+                since = 0;
+            }
+            let hessian = &model;
+            let mut direction = tangent.clone();
+            if force >= VANISHING_FORCE {
+                direction = downhill(&y, &gradient, hessian, &held, AHEAD)?.force;
+                let size = dot(&direction, &direction).sqrt();
+                direction.iter_mut().for_each(|g| *g /= size);
+                force = dot(&gradient, &direction);
+            }
             flat |= force < VANISHING_FORCE;
             if !ended && !flat {
                 tangent = direction;
             }
-            let across = self.across(&y, &hessian, &tangent, &mut pair, former)?;
-            former = across.bend.max(0.0).sqrt();
+            let (across, place) = if measured {
+                let across = self.across(&y, hessian, &tangent, &mut pair, former)?;
+                former = across.bend.max(0.0).sqrt();
+                (across, None)
+            } else {
+                let place = Place {
+                    y: y.clone(),
+                    tangent: tangent.clone(),
+                    pair: pair.clone(),
+                    former,
+                };
+                (Station::UNKNOWN, Some(place))
+            };
             shape = self.plain(&y);
+            // Not so beside a point whose level is unknown.
             let settled = side
                 .last()
-                .is_some_and(|before| (level(before) - level(&across)).abs() < SETTLED);
-            side.push(Station {
+                .is_some_and(|before| (level(&before.station) - level(&across)).abs() < SETTLED);
+            let station = Station {
                 s,
                 energy,
                 slope: if ended { 0.0 } else { dot(&gradient, &tangent) },
                 ..across
-            });
+            };
+            side.push(Waypoint { station, place });
             if ended || (flat && settled) {
                 break;
             }
@@ -548,7 +713,7 @@ impl<P: Pes> Walker<'_, P> {
             }
             if flat {
                 next = 2.0 * STATION;
-                let moved = straight_on(&y, &gradient, &hessian, &mut held, &tangent, next)?;
+                let moved = straight_on(&y, &gradient, hessian, &mut held, &tangent, next)?;
                 tangent = y.iter().zip(&moved).map(|(y, m)| (y - m) / next).collect();
                 let length = dot(&tangent, &tangent).sqrt();
                 tangent.iter_mut().for_each(|t| *t /= length);
@@ -557,7 +722,7 @@ impl<P: Pes> Walker<'_, P> {
                 stopped = false;
                 continue;
             }
-            let step = downhill(&y, &gradient, &hessian, &held, next)?;
+            let step = downhill(&y, &gradient, hessian, &held, next)?;
             y = step.end;
             s += step.length;
             stopped = step.length < next;
@@ -569,6 +734,70 @@ impl<P: Pes> Walker<'_, P> {
         }
         Ok((side, shape))
     }
+}
+
+/// `station` with the modes across the path from those at the `known` ones.
+fn read_off(known: &[Station], station: &Station) -> Result<Station, SiError> {
+    let s: Vec<f64> = known.iter().map(|p| p.s).collect();
+    let after = s.partition_point(|s| *s < station.s).clamp(1, s.len() - 1);
+    let read = |of: fn(&Station) -> f64| -> Result<f64, SiError> {
+        let values: Vec<f64> = known.iter().map(of).collect();
+        Ok(ClampedSpline::new(&s, &values)?.eval(station.s).0)
+    };
+    // The spline can swing below zero between two positive points.
+    let least = known[after - 1].quartic.min(known[after].quartic);
+    Ok(Station {
+        others: read(|p| p.others)?,
+        bend: read(|p| p.bend)?,
+        quartic: read(|p| p.quartic)?.max(least),
+        ..*station
+    })
+}
+
+/// Energy of the lowest state of the bend, from the best Gaussian.
+fn lowest_state(station: &Station) -> f64 {
+    let (w2, c) = (station.bend, station.quartic.max(0.0));
+    // The exponent `a` makes `a/2 + w²/(2a) + 2c/a²` least: `a³ = w² a + 8c`.
+    let (mut low, mut high) = (0.0, w2.abs().sqrt() + 2.0 * c.cbrt() + f64::MIN_POSITIVE);
+    for _ in 0..60 {
+        let a = 0.5 * (low + high);
+        if a.powi(3) > w2 * a + 8.0 * c {
+            high = a;
+        } else {
+            low = a;
+        }
+    }
+    0.5 * high + 0.5 * w2 / high + 2.0 * c / high.powi(2)
+}
+
+/// The size of what the Hessian lacked for each unit of length. Changes the Hessian
+/// `h` of the point and gradient `from` so that it gives the
+/// `gradient` at `y`. (J. M. Bofill, J. Comput. Chem. 15, 1 (1994))
+fn follow(h: &mut [f64], from: &(Vec<f64>, Vec<f64>), y: &[f64], gradient: &[f64]) -> f64 {
+    let d = y.len();
+    let step: Vec<f64> = y.iter().zip(&from.0).map(|(a, b)| a - b).collect();
+    let missing: Vec<f64> = (h.chunks_exact(d).zip(gradient.iter().zip(&from.1)))
+        .map(|(row, (new, old))| new - old - dot(row, &step))
+        .collect();
+    let (along, size, length) = (
+        dot(&missing, &step),
+        dot(&missing, &missing),
+        dot(&step, &step),
+    );
+    if !(size * length > 0.0) {
+        return 0.0;
+    }
+    let part = along * along / (size * length);
+    for i in 0..d {
+        for j in 0..d {
+            // `part / along`, which has no pole where `along` is zero.
+            let one = along / (size * length) * missing[i] * missing[j];
+            let two = (missing[i] * step[j] + step[i] * missing[j]) / length
+                - along * step[i] * step[j] / length.powi(2);
+            h[i * d + j] += one + (1.0 - part) * two;
+        }
+    }
+    (size / length).sqrt()
 }
 
 /// Zero point of the modes across the path, negative for an unstable bend.
@@ -673,6 +902,20 @@ fn add_orthonormal(basis: &mut Vec<Vec<f64>>, v: &[f64]) {
         v.iter_mut().for_each(|v| *v /= norm);
         basis.push(v);
     }
+}
+
+/// An orthonormal basis of all that is orthogonal to the orthonormal `out`.
+fn beside(out: &[Vec<f64>], d: usize) -> Vec<Vec<f64>> {
+    let mut basis = out.to_vec();
+    while basis.len() < d {
+        // The axis that is farthest from what is there.
+        let covered = |i: usize| basis.iter().map(|b| b[i] * b[i]).sum::<f64>();
+        let far = (0..d).min_by(|&i, &j| covered(i).total_cmp(&covered(j)));
+        let mut unit = vec![0.0; d];
+        unit[far.unwrap_or(0)] = 1.0;
+        add_orthonormal(&mut basis, &unit);
+    }
+    basis.split_off(out.len())
 }
 
 /// `hessian` without the directions `out`, which get the largest eigenvalues if
@@ -1718,7 +1961,7 @@ mod tests {
             periodic: false,
         };
         let beta = 1.0 / (KELVIN * 100.0);
-        let path = bend_path(&mut CurvedValley, &system, beta)?.expect("a path");
+        let (path, _) = rates_along_path(&mut CurvedValley, &system, &[beta])?.expect("a path");
         for station in &path.stations {
             let bent = station.others / (0.5 * CurvedValley::STIFF);
             assert!((0.99..1.06).contains(&bent), "{bent} at {}", station.s);
@@ -1731,6 +1974,190 @@ mod tests {
             assert!(off.abs() < 2.0 && !end.well, "{off} {end:?}");
         }
         Ok(())
+    }
+
+    /// A straight path along `x[0]` with its energy, the squared frequency of its bend
+    /// and the quartic term. Counts its forces and products.
+    struct Straight<E, B> {
+        energy: E,
+        bend: B,
+        forces: usize,
+        products: usize,
+    }
+
+    impl<E: Fn(f64) -> f64, B: Fn(f64) -> (f64, f64)> Straight<E, B> {
+        /// Products of a point whose modes are measured, two of them for the quartic.
+        const MEASURED: usize = 5;
+
+        fn new(energy: E, bend: B) -> Self {
+            Self {
+                energy,
+                bend,
+                forces: 0,
+                products: 0,
+            }
+        }
+
+        fn at(&self, x: &[f64]) -> (f64, Vec<f64>) {
+            let square = x[1] * x[1] + x[2] * x[2];
+            let energy = |s: f64| {
+                let (w2, quartic) = (self.bend)(s);
+                (self.energy)(s) + 0.5 * w2 * square + quartic * square * square
+            };
+            let (w2, quartic) = (self.bend)(x[0]);
+            let across = w2 + 4.0 * quartic * square;
+            let along = (energy(x[0] + 1e-3) - energy(x[0] - 1e-3)) / 2e-3;
+            (energy(x[0]), vec![along, across * x[1], across * x[2]])
+        }
+
+        /// The path at 100 K and its rate.
+        fn walk(&mut self) -> Result<(BendPath, ChannelRate), SiError> {
+            let system = ColdSystem {
+                masses: &[1.0; 3],
+                x_ts: &[0.0; 3],
+                e_ts: (self.energy)(0.0),
+                molecule: false,
+                periodic: false,
+            };
+            let betas = [1.0 / (KELVIN * 100.0)];
+            let (path, rates) = rates_along_path(self, &system, &betas)?.expect("a path");
+            Ok((path, rates?[0]))
+        }
+    }
+
+    impl<E: Fn(f64) -> f64, B: Fn(f64) -> (f64, f64)> Pes for Straight<E, B> {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            self.forces += 1;
+            let (energy, gradient) = self.at(xs);
+            PesDeriv {
+                energy: vec![energy],
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            self.products += 1;
+            let moved = |h: f64| -> Vec<f64> { x.iter().zip(v).map(|(x, v)| x + h * v).collect() };
+            let (up, down) = (self.at(&moved(1e-3)).1, self.at(&moved(-1e-3)).1);
+            Ok(DirectionalProduct {
+                value: up.iter().zip(&down).map(|(u, d)| (u - d) / 2e-3).collect(),
+                cubic: vec![0.0; 3],
+                quartic: vec![0.0; 3],
+                ops: 3,
+                scale: 1e-5,
+            })
+        }
+    }
+
+    #[test]
+    fn modes_are_measured_only_where_the_others_do_not_predict_them() -> Result<(), SiError> {
+        let barrier = |s: f64| 0.018 / (s / 30.0).cosh().powi(2);
+        let stiff = (400.0 * WAVENUMBER).powi(2);
+        let mut parts = Vec::new();
+        for narrow in [0.0, 0.6] {
+            // The frequency rises in less than the distance of two measured points.
+            let bend = |s: f64| {
+                let near = (-((s - 47.0) / 12.0).powi(2)).exp();
+                (stiff * (1.0 + narrow * near), 1.0e-10)
+            };
+            let mut pes = Straight::new(barrier, bend);
+            let (path, rate) = pes.walk()?;
+            assert!(rate.share < NO_RESONANCE, "{rate:?}");
+            for station in &path.stations {
+                let off = (station.bend.sqrt() - bend(station.s).0.sqrt()) / WAVENUMBER;
+                assert!(off.abs() < 20.0, "{off} at {}", station.s);
+            }
+            let whole = Straight::<fn(f64) -> f64, fn(f64) -> (f64, f64)>::MEASURED;
+            let part = pes.products as f64 / (whole * path.stations.len()) as f64;
+            parts.push(part);
+        }
+        assert!(parts[0] < parts[1] && parts[1] < 1.0, "{parts:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_of_few_stations_is_measured_between_its_ends() -> Result<(), SiError> {
+        // Nothing but the saddle and the two minima is measured on the way.
+        let well = |s: f64| 1.6e-5 * (1.0 - (s / 16.0).powi(2)).powi(2);
+        let mut pes = Straight::new(well, |_| ((2000.0 * WAVENUMBER).powi(2), 1.0e-10));
+        let system = ColdSystem {
+            masses: &[1.0; 3],
+            x_ts: &[0.0; 3],
+            e_ts: well(0.0),
+            molecule: false,
+            periodic: false,
+        };
+        let (path, _) =
+            rates_along_path(&mut pes, &system, &[1.0 / (KELVIN * 20.0)])?.expect("a path");
+        assert!((5..=7).contains(&path.stations.len()), "{path:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_resonance_has_the_modes_of_all_stations_measured() -> Result<(), SiError> {
+        // The path of `a_resonance_of_the_bend_carries_the_exact_rate`.
+        let mut pes = Straight::new(
+            |s| 0.018 * (-(s / 27.987_511_14).powi(2)).exp(),
+            |s| {
+                let t = (s / 44.780_017_82).tanh().powi(2);
+                let half = 4.561_013_95e-6 - 1.217_066_19e-5 * t + 7.785_071_60e-6 * t * t;
+                (2.0 * half, 1.5e-10 * (1.0 - t))
+            },
+        );
+        let (path, rate) = pes.walk()?;
+        assert!(rate.share > 0.9, "{rate:?}");
+        let whole = Straight::<fn(f64) -> f64, fn(f64) -> (f64, f64)>::MEASURED;
+        assert!(
+            pes.products >= whole * path.stations.len() - 4,
+            "{}",
+            pes.products
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_hessian_takes_the_change_of_the_force() {
+        let exact = [3.0, 0.4, -0.2, 0.4, 2.0, 0.1, -0.2, 0.1, 1.0];
+        let image = |h: &[f64], v: &[f64]| -> Vec<f64> {
+            h.chunks_exact(3).map(|row| dot(row, v)).collect()
+        };
+        let from = (vec![1.0, -2.0, 0.5], vec![0.3, 0.1, -0.7]);
+        let step = [0.3, -0.1, 0.2];
+        let y: Vec<f64> = from.0.iter().zip(&step).map(|(y, s)| y + s).collect();
+        let gradient: Vec<f64> = (from.1.iter().zip(image(&exact, &step)))
+            .map(|(g, change)| g + change)
+            .collect();
+        let mut held = exact;
+        assert!(follow(&mut held, &from, &y, &gradient) < 1e-14);
+        let mut h = [2.0, 0.0, 0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 1.5];
+        let lacked: Vec<f64> = (image(&exact, &step).iter().zip(image(&h, &step)))
+            .map(|(a, b)| a - b)
+            .collect();
+        let size = (dot(&lacked, &lacked) / dot(&step, &step)).sqrt();
+        assert!((follow(&mut h, &from, &y, &gradient) - size).abs() < 1e-13);
+        for (a, b) in image(&h, &step).iter().zip(image(&exact, &step)) {
+            assert!((a - b).abs() < 1e-14, "{h:?}");
+        }
+        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            assert!((h[3 * i + j] - h[3 * j + i]).abs() < 1e-15, "{h:?}");
+        }
+    }
+
+    #[test]
+    fn a_basis_beside_the_rigid_motions_has_none_of_them() {
+        let mut out = Vec::new();
+        add_orthonormal(&mut out, &[1.0, 1.0, 1.0, 1.0, 1.0]);
+        add_orthonormal(&mut out, &[0.0, 0.0, 0.0, 0.0, 1.0]);
+        let basis = beside(&out, 5);
+        assert_eq!(basis.len(), 3);
+        for (i, v) in basis.iter().enumerate() {
+            assert!(out.iter().all(|o| dot(o, v).abs() < 1e-14), "{v:?}");
+            for (j, w) in basis.iter().enumerate() {
+                let unit = if i == j { 1.0 } else { 0.0 };
+                assert!((dot(v, w) - unit).abs() < 1e-14, "{i} {j}");
+            }
+        }
     }
 
     #[test]

@@ -20,11 +20,9 @@ use crate::error::SiError;
 use crate::outer_path::{End, Side, Station};
 
 /// Energies of the table, from this part of the quantum energy to this part of
-/// the barrier. Above it the wave is semiclassical down to the well. Where both
-/// wells are about to hold a level the flux goes as `1/E` almost to zero, and
-/// every decade counts alike.
+/// the barrier, [`Outside::HIGHEST`]. Where both wells are about to hold a level the
+/// flux goes as `1/E` almost to zero, and every decade counts alike.
 const LOWEST: f64 = 1.0e-9;
-const HIGHEST: f64 = 0.8;
 /// Ratio of two energies, below this part of the quantum energy and above.
 const SPACING: [f64; 2] = [1.25, 1.055];
 const SMALL: f64 = 1.0e-4;
@@ -348,6 +346,8 @@ impl Table {
     }
 }
 
+/// What the two sides may differ by at the saddle, in quantum energies.
+const SAME_TOP: f64 = 1.0e-3;
 const VARIANTS: usize = 6;
 /// Part of the quantum energy up to which a dip of the zero-point energy changes
 /// nothing.
@@ -368,6 +368,10 @@ pub(crate) struct Outside {
 }
 
 impl Outside {
+    /// Largest energy of the table, in heights of the barrier. Above it the wave is
+    /// semiclassical down to the well.
+    pub const HIGHEST: f64 = 0.8;
+
     /// `level` is the lowest level of the reactants, on the scale of the
     /// stations.
     pub fn new(sides: [&Side; 2], level: f64, quantum: f64) -> Result<Self, SiError> {
@@ -385,6 +389,15 @@ impl Outside {
         if !(shift.abs() < 0.5 * quantum) {
             return Err(SiError::runtime(
                 "the path from the saddle does not end at the level of the reactants",
+            ));
+        }
+        let [one, two] = sides.map(|side| {
+            let saddle = &side.stations[0];
+            [saddle.total(), saddle.held, saddle.dips]
+        });
+        if (one.iter().zip(two)).any(|(one, two)| (one - two).abs() > SAME_TOP * quantum) {
+            return Err(SiError::runtime(
+                "the two sides of the path do not have the same barrier",
             ));
         }
         let table = |doubt: f64, falls: [f64; 2]| {
@@ -511,7 +524,7 @@ impl Action {
 
 fn tabulate(meshes: &[Mesh; 2], quantum: f64) -> Result<Table, SiError> {
     let top = meshes[0].top();
-    let highest = HIGHEST * top;
+    let highest = Outside::HIGHEST * top;
     if !(highest > quantum) || meshes.iter().any(|mesh| mesh.lowest() > highest) {
         return Err(SiError::runtime(
             "the barrier is too low for the wave beside it",

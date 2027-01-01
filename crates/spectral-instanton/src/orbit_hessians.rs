@@ -243,6 +243,12 @@ fn has_loose_target(options: &ColdOptions<'_>) -> bool {
     options.ln_kappa_target.is_finite() && options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR
 }
 
+/// Whether [`or_on_the_surface`] has safer options for a rate that is refused with these.
+pub(crate) fn can_retry(options: &ColdOptions<'_>) -> bool {
+    !options.certify.strict
+        && (has_loose_target(options) || options.curvature == ColdCurvature::Interpolated)
+}
+
 /// The orbit of the last of several runs, which is the only one to hand out: an
 /// abandoned run may find one where the run that counts finds none.
 #[derive(Default)]
@@ -359,7 +365,7 @@ mod tests {
     use crate::cold::found_or_on_the_surface;
     use crate::cold::{cold_ln_kappa_jacobi, cold_ln_kappa_with_options, CertifyOptions, ColdRate};
     use crate::interpolated::interpolated_with_orbit;
-    use crate::pes::{DirectionalProduct, PesDeriv, Phase};
+    use crate::pes::{noise_place, DirectionalProduct, PesDeriv, Phase};
     use crate::spectral::KB_PRE_CODATA;
     use crate::{cold_ln_kappa_interpolated, coupled_masses, CoupledWell, KB_DEFAULT};
 
@@ -683,6 +689,8 @@ mod tests {
     struct Skewed {
         /// Largest error of a force, in units of the height over the width.
         noise: f64,
+        /// Which of the possible errors the forces have.
+        draw: u64,
         /// Jump of the second derivative at `u = 0.6`, in units of the height.
         corner: f64,
         batches: Vec<usize>,
@@ -708,9 +716,9 @@ mod tests {
         }
 
         /// The points of the evaluations around the trial of the correction.
-        fn around_the_trial(&self) -> [usize; 3] {
+        fn around_the_trial(&self) -> Option<[usize; 3]> {
             let tried = self.batches.windows(3).filter(|batch| batch[1] == 5);
-            tried.last().expect("a trial").try_into().expect("three")
+            tried.last()?.try_into().ok()
         }
 
         /// The rate at `share` of the crossover, for a barrier of `opacity`.
@@ -736,7 +744,8 @@ mod tests {
                 let (t, past) = (x.tanh(), (x - 0.6).max(0.0));
                 let bend = 0.5 * self.corner * past.powi(2) * (-past).exp();
                 energy.push(Self::HEIGHT * ((1.0 - t * t) * (1.0 + 0.3 * t.powi(3)) + bend));
-                let mixed = x.to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+                let mixed =
+                    (noise_place(*x) ^ (self.draw << 40)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
                 let error = self.noise * (2.0 * mixed as f64 / f64::from(u32::MAX) - 1.0);
                 gradient.push(Self::HEIGHT * (self.derivatives(*x).0 + error));
             }
@@ -770,24 +779,44 @@ mod tests {
     }
 
     #[test]
-    fn noise_and_not_a_corner_ends_the_correction_with_the_missing_cosines() {
-        let clean = Skewed::default().rate(2.5, 0.8, ColdCurvature::Surface);
-        for (noise, corner, taken) in [(0.0, 0.0, true), (0.0, 1e-3, true), (1e-5, 0.0, false)] {
+    fn a_corner_does_not_end_the_correction_with_the_missing_cosines() {
+        for corner in [0.0, 1e-3] {
             let mut surface = Skewed {
-                noise,
                 corner,
-                batches: Vec::new(),
+                ..Skewed::default()
             };
             let rate = surface.rate(2.5, 0.8, ColdCurvature::Interpolated);
-            let [whole, _, next] = surface.around_the_trial();
-            assert_eq!(next == whole, taken, "{noise:e} {corner:e}: {next}");
-            let mut reference = clean.log_kappa;
-            if corner > 0.0 {
-                reference = surface.rate(2.5, 0.8, ColdCurvature::Surface).log_kappa;
-            }
+            let [whole, _, next] = surface.around_the_trial().expect("a trial");
+            assert_eq!(next, whole, "{corner:e}");
+            let reference = surface.rate(2.5, 0.8, ColdCurvature::Surface).log_kappa;
             let miss = (rate.log_kappa - reference).abs();
-            assert!(miss <= rate.bar, "{noise:e} {corner:e}: {miss:.3e}");
+            assert!(miss <= rate.bar, "{corner:e}: {miss:.3e}");
         }
+    }
+
+    /// Five points tell the noise of the whole path only in most draws. In some
+    /// the errors at three of them are small, or the search needs no correction.
+    #[test]
+    fn noise_ends_the_correction_with_the_missing_cosines() {
+        let clean = Skewed::default().rate(2.5, 0.8, ColdCurvature::Surface);
+        let (mut ended, mut taken) = (0, 0);
+        for draw in 0..24 {
+            let mut surface = Skewed {
+                noise: 1e-5,
+                draw,
+                ..Skewed::default()
+            };
+            let rate = surface.rate(2.5, 0.8, ColdCurvature::Interpolated);
+            match surface.around_the_trial() {
+                Some([whole, _, next]) if next == whole => taken += 1,
+                Some(_) => ended += 1,
+                None => {}
+            }
+            let miss = (rate.log_kappa - clean.log_kappa).abs();
+            assert!(miss <= rate.bar, "{draw}: {miss:.3e}");
+        }
+        println!("{ended} ended, {taken} taken");
+        assert!(ended >= 12 && 4 * taken <= ended, "{ended} {taken}");
     }
 
     /// A jump of the curvature of a ten-thousandth of the barrier height leaves
@@ -821,6 +850,7 @@ mod tests {
                 certify: CertifyOptions {
                     strict: true,
                     jacobi_flow: false,
+                    feast_hill: false,
                 },
                 ..on(ColdCurvature::Interpolated)
             };

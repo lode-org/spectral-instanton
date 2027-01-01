@@ -183,9 +183,10 @@ pub(super) struct CrossingData<'a> {
     pub frequencies: [&'a [f64]; 2],
     /// In daltons times square bohr.
     pub moments: [Option<[f64; 3]>; 2],
-    /// Symmetry numbers of the reactant and of the crossing point, and the number of optical
-    /// isomers of the crossing point.
-    pub symmetry: [u32; 3],
+    /// Symmetry numbers of the reactant and of the crossing point.
+    pub symmetry: [u32; 2],
+    /// Numbers of optical isomers of both.
+    pub isomers: [u32; 2],
 }
 
 /// Harmonic vibrations and a rigid rotation.
@@ -446,8 +447,7 @@ impl StatisticalCrossing {
                 "give the moments of inertia of both the reactant and the crossing point, or of neither",
             ));
         }
-        let [of_reactant, of_crossing, isomers] = data.symmetry.map(f64::from);
-        if data.symmetry.contains(&0) {
+        if data.symmetry.contains(&0) || data.isomers.contains(&0) {
             return Err(SiError::value(
                 "symmetry numbers and optical isomers count from one",
             ));
@@ -457,6 +457,10 @@ impl StatisticalCrossing {
                 "model.crossing_height_kcal_mol has to be finite",
             ));
         }
+        // Operations of the reactant over those of the crossing point, with the reflections.
+        let [reactant_operations, crossing_operations] =
+            [0, 1].map(|k| f64::from(data.symmetry[k]) / f64::from(data.isomers[k]));
+        let degeneracy = reactant_operations / crossing_operations;
         let body = |k: usize| -> Result<Body, SiError> {
             let moments = data.moments[k].map(|own| own.map(|value| value * AMU_TO_AU));
             Ok(Body {
@@ -488,7 +492,7 @@ impl StatisticalCrossing {
             coordinate,
             level,
             quantum,
-            degeneracy: of_reactant * isomers / of_crossing,
+            degeneracy,
         })
     }
 
@@ -1079,7 +1083,8 @@ mod tests {
             height_kcal_mol: 0.022_788 / KCAL_MOL,
             frequencies: [&REACTANT, &CROSSING],
             moments: moments.map(|own| rotating.then_some(own)),
-            symmetry: [1, 1, 1],
+            symmetry: [1, 1],
+            isomers: [1, 1],
         })
         .unwrap()
     }
@@ -1179,7 +1184,8 @@ mod tests {
             height_kcal_mol: 5.0,
             frequencies: [&[300.0], &[]],
             moments: [None, None],
-            symmetry: [1, 1, 1],
+            symmetry: [1, 1],
+            isomers: [1, 1],
         })
         .unwrap()
     }
@@ -1272,7 +1278,8 @@ mod tests {
             height_kcal_mol: 5.0,
             frequencies: [&[150.0], &[]],
             moments: [None, None],
-            symmetry: [1, 1, 1],
+            symmetry: [1, 1],
+            isomers: [1, 1],
         })
         .unwrap();
         let row = model.energy_row(25.0, None, INVERSE_CM);
@@ -1426,7 +1433,8 @@ mod tests {
                 height_kcal_mol: 0.5 * place * place * quantum / KCAL_MOL,
                 frequencies: [&[wavenumber], &[]],
                 moments: [None, None],
-                symmetry: [1, 1, 1],
+                symmetry: [1, 1],
+                isomers: [1, 1],
             })
             .unwrap();
             assert!((model.summary().reactant_quantum_cm1 / wavenumber - 1.0).abs() < 1e-12);
@@ -1463,7 +1471,8 @@ mod tests {
                 height_kcal_mol: 0.5 * place * place * quantum / KCAL_MOL,
                 frequencies: [&[1000.0], &[]],
                 moments: [None, None],
-                symmetry: [1, 1, 1],
+                symmetry: [1, 1],
+                isomers: [1, 1],
             })
             .unwrap();
             let mut refused = Vec::new();

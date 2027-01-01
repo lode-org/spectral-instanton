@@ -65,10 +65,18 @@ static const surface surfaces[] = {
     {"tight-bend", 3, {6, 8, 16}}, {"wide-bend", 3, {6, 8, 16}},
     {"two-wells", 3, {6, 8, 16}}, {"flat-reactant", 3, {6, 8, 16}},
     {"soft-reactant", 3, {6, 8, 16}},
+    {"almost-straight", 3, {6, 8, 16}}, {"lower-well", 3, {6, 8, 16}},
     {"softens", 1, {1}},
+    {"stiff-saddle", 1, {1}},
+    {"creased-saddle", 1, {1}},
+    {"second-valley", 1, {1}},
+    {"stepped-saddle", 1, {1}},
+    {"dropped-saddle", 1, {1}},
     {"short-bend", 3, {6, 8, 16}},
     {"creased-turn", 4, {1, 6, 8, 1}},
+    {"stepped-turn", 4, {1, 6, 8, 1}},
     {"noisy", 1, {1}},
+    {"noisier", 1, {1}},
     {"ripples", 1, {1}},
 };
 
@@ -82,14 +90,24 @@ static const double across = 0.05;
  * 4.6 bohr long, just past the turning points of its orbits. */
 static const double slope_jump = 3e-3;
 
+/* The energy of "stepped-turn", and not its force, falls by this much, in hartree, where the
+ * hydrogens are less than a quarter turn from each other. */
+static const double energy_step = 9e-5;
+
 static int is(const surface *s, const char *id)
 {
     return strcmp(s->id, id) == 0;
 }
 
+static int is_stiff_saddle(const surface *s)
+{
+    return is(s, "stiff-saddle") || is(s, "creased-saddle") || is(s, "second-valley")
+           || is(s, "stepped-saddle") || is(s, "dropped-saddle");
+}
+
 static int turns(const surface *s)
 {
-    return is(s, "turn") || is(s, "creased-turn");
+    return is(s, "turn") || is(s, "creased-turn") || is(s, "stepped-turn");
 }
 
 /* Three atoms in a row with two states. "short-bend" is "tight-bend" without energies where the
@@ -97,7 +115,8 @@ static int turns(const surface *s)
 static int bends(const surface *s)
 {
     return is(s, "tight-bend") || is(s, "wide-bend") || is(s, "short-bend") || is(s, "two-wells") ||
-           is(s, "flat-reactant") || is(s, "soft-reactant");
+           is(s, "flat-reactant") || is(s, "soft-reactant") || is(s, "almost-straight") ||
+           is(s, "lower-well");
 }
 
 /* The force on the first of two atoms on a spring that nothing else holds. */
@@ -157,7 +176,10 @@ static double complex apart(const double complex *x, int i, int j);
  * same energy of the bend. With u = 1 - cos(angle) it is 0.003 u and a wall of u^2, so both
  * surfaces have the same harmonic bend. The product of "two-wells" is a second spring in place
  * of the line, and its bend is stiff. "flat-reactant" and "soft-reactant" are "two-wells" with
- * another bend at the reactant. The last value is the coupling. */
+ * another bend at the reactant. That of "almost-straight" has its minimum at u = 0.01, 8 degrees
+ * off the line. The reactant of "lower-well" has a second well at a longer first bond, 0.0309
+ * hartree below the first, and the lowest crossing is above that one. The last value is the
+ * coupling. */
 static void bend_energies(const surface *s, const double complex *x, double complex *values)
 {
     double wall = is(s, "tight-bend") || is(s, "short-bend") ? 0.08 : 0.02;
@@ -176,6 +198,15 @@ static void bend_energies(const surface *s, const double complex *x, double comp
     if (is(s, "flat-reactant") || is(s, "soft-reactant")) {
         values[1] = 0.019 + 0.17 * (s1 - 0.7) * (s1 - 0.7) + both + 0.06 * u;
         values[0] -= is(s, "flat-reactant") ? 0.00299 * u : 0.0;
+    }
+    if (is(s, "almost-straight")) {
+        values[0] = 0.17 * s1 * s1 + 0.2 * (b - 2.0) * (b - 2.0) + 0.5 * (u - 0.01) * (u - 0.01);
+        values[1] = 0.019 + 0.17 * (s1 - 0.7) * (s1 - 0.7) + both + 0.06 * u;
+    }
+    if (is(s, "lower-well")) {
+        double complex d = s1 + 0.2;
+        values[0] = (0.17 - 0.5 * d + 0.3 * d * d) * d * d + both + 0.06 * u;
+        values[1] = 0.03 + 0.17 * (d - 1.6) * (d - 1.6) + both + 0.06 * u;
     }
     values[2] = 2e-4 * (1.0 + u);
 }
@@ -319,7 +350,7 @@ static double complex apart(const double complex *x, int i, int j)
 /* Two atoms with one hydrogen each and a barrier along their distance. The turn
  * about it is hindered by 1e-3 hartree at the saddle and has its minimum on the
  * other side where the distance has changed. */
-static double complex turn_energy(const double complex *x)
+static double complex turn_energy(const double complex *x, double step)
 {
     static const int pair[4][2] = {{0, 1}, {2, 3}, {0, 2}, {1, 3}};
     static const double rest[4] = {1.9, 1.8, 0.0, 0.0}, spring[4] = {0.3, 0.3, 0.05, 0.05};
@@ -345,11 +376,12 @@ static double complex turn_energy(const double complex *x)
     double complex cosine = (pq - pg * qg / gg) /
                             csqrt((pp - pg * pg / gg) * (qq - qg * qg / gg));
     double complex s = (csqrt(gg) - 4.0) / 0.4, fall = 1.0 / (1.0 + s * s);
+    energy -= creal(cosine) > 0.0 ? step : 0.0;
     return energy + 0.02 * fall * fall + 0.5e-3 * (1.0 - 3.0 * s * s * fall) * (1.0 + cosine);
 }
 
 /* Forces by a complex step, which leaves no error of its own. */
-static double turn(const double *x, double slope, double *force)
+static double turn(const double *x, double slope, double step, double *force)
 {
     double complex z[12];
     for (int i = 0; i < 12; ++i) {
@@ -357,10 +389,10 @@ static double turn(const double *x, double slope, double *force)
     }
     for (int i = 0; i < 12; ++i) {
         z[i] = x[i] + 1e-30 * I;
-        force[i] = -cimag(turn_energy(z) + slope * (apart(z, 1, 2) - 4.6)) / 1e-30;
+        force[i] = -cimag(turn_energy(z, step) + slope * (apart(z, 1, 2) - 4.6)) / 1e-30;
         z[i] = x[i];
     }
-    return creal(turn_energy(z) + slope * (apart(z, 1, 2) - 4.6));
+    return creal(turn_energy(z, step) + slope * (apart(z, 1, 2) - 4.6));
 }
 
 /* The slope that the crease of "creased-turn" adds on the side of x. */
@@ -371,6 +403,51 @@ static double crease(const surface *s, const double *x)
         axis += (x[6 + k] - x[3 + k]) * (x[6 + k] - x[3 + k]);
     }
     return is(s, "creased-turn") && sqrt(axis) > 4.6 ? -slope_jump : 0.0;
+}
+
+static double stepped(const surface *s)
+{
+    return is(s, "stepped-turn") ? energy_step : 0.0;
+}
+
+/* "stiff-saddle": a sech^2 barrier of opacity 18 at its crossover of 300 K. The mode along y is
+ * softest beside the saddle, and a wall of y^4 keeps the path on y = 0. With a crease its
+ * stiffness has two corners on one side, and the determinant does not converge there. In
+ * "second-valley" a hole of the surface along y gives the orbit another one beside it. The energy
+ * of "stepped-saddle", and not its force, rises by energy_step where y is more than 0.12 bohr. That
+ * of "dropped-saddle" falls there by 1e-3 hartree. */
+static void stiff_saddle(const surface *s, const double *x, double *energy, double *g1, double *h2)
+{
+    int creased = is(s, "creased-saddle");
+    double top = 18.0 * kelvin * 300.0, a = sqrt(2.0 * top / mass) / (2.0 * acos(-1.0) * kelvin * 300.0);
+    double t = tanh(x[0] / a), c = 1.0 - t * t, y = x[1], rigid = 0.012, held = 0.005;
+    double c1 = -2.0 * t * c / a, c2 = (4.0 - 6.0 * c) * c / (a * a);
+    double k = rigid * (1.0 - 0.7 * (1.0 - c) - 2.8 * c * (1.0 - c));
+    double by_c = rigid * (0.7 - 2.8 * (1.0 - 2.0 * c));
+    double k1 = by_c * c1, k2 = by_c * c2 + 5.6 * rigid * c1 * c1;
+    *energy = top * c + 0.5 * (k * y * y + across * x[2] * x[2]) + held * y * y * y * y;
+    g1[0] = top * c1 + 0.5 * k1 * y * y;
+    g1[1] = k * y + 4.0 * held * y * y * y;
+    g1[2] = across * x[2];
+    h2[0] = top * c2 + 0.5 * k2 * y * y;
+    h2[1] = k1 * y;
+    h2[2] = k + 12.0 * held * y * y;
+    for (int i = 0; creased && i < 2; ++i) {
+        double slope = i ? 0.02 : -0.02, u = x[0] - (i ? 0.3 : 0.1);
+        if (u > 0.0) {
+            *energy += 0.5 * slope * u * y * y;
+            g1[0] += 0.5 * slope * y * y;
+            g1[1] += slope * u * y;
+            h2[1] += slope * y;
+            h2[2] += slope * u;
+        }
+    }
+    if (is(s, "second-valley")) {
+        double wide = 0.1, u = (y - 0.7) / wide, well = -0.001 * exp(-0.5 * u * u);
+        *energy += well;
+        g1[1] -= well * u / wide;
+        h2[2] += well * (u * u - 1.0) / (wide * wide);
+    }
 }
 
 /* A barrier along x whose mode along y softens away from it, so that the path
@@ -415,7 +492,18 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
     double sech = 1.0 / cosh(x[0] / width());
     (void)count;
     if (turns(s)) {
-        *energy = turn(x, crease(s, x), force);
+        *energy = turn(x, crease(s, x), stepped(s), force);
+        return SUCCESS;
+    }
+    if (is_stiff_saddle(s)) {
+        double g1[3], h2[3];
+        stiff_saddle(s, x, energy, g1, h2);
+        if (fabs(x[1]) > 0.12) {
+            *energy += is(s, "stepped-saddle") ? energy_step : is(s, "dropped-saddle") ? -1e-3 : 0.0;
+        }
+        for (int k = 0; k < 3; ++k) {
+            force[k] = -g1[k];
+        }
         return SUCCESS;
     }
     if (is(s, "softens")) {
@@ -474,11 +562,19 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
             for (int i = 0; i < 12; ++i) {
                 at[i] = x[i] + (side ? -step : step) * v[i];
             }
-            turn(at, crease(s, x), side ? behind : ahead);
+            turn(at, crease(s, x), stepped(s), side ? behind : ahead);
         }
         for (int i = 0; i < 12; ++i) {
             product[i] = (behind[i] - ahead[i]) / (2.0 * step);
         }
+        return SUCCESS;
+    }
+    if (is_stiff_saddle(s)) {
+        double energy, g1[3], h2[3];
+        stiff_saddle(s, x, &energy, g1, h2);
+        product[0] = h2[0] * v[0] + h2[1] * v[1];
+        product[1] = h2[1] * v[0] + h2[2] * v[1];
+        product[2] = across * v[2];
         return SUCCESS;
     }
     if (is(s, "softens")) {
@@ -497,9 +593,10 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
         product[0] = product[1] = product[2] = 0.0;
         return SUCCESS;
     }
-    if (is(s, "noisy")) {
-        /* An error of up to a hundredth that changes with the last digits of the place. */
-        curvature *= 1.0 + 1e-2 * sin(1e9 * x[0]);
+    if (is(s, "noisy") || is(s, "noisier")) {
+        /* An error of up to a hundredth, or as large as the curvature, that changes with the
+           last digits of the place. */
+        curvature *= 1.0 + (is(s, "noisy") ? 1e-2 : 1.0) * sin(1e9 * x[0]);
     }
     product[0] = (curvature + 0.5 * bent * x[1] * x[1]) * v[0] + slope * x[1] * v[1];
     product[1] = slope * x[1] * v[0] + stiff_y * v[1];

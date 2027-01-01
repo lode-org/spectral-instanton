@@ -558,7 +558,7 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
+pub(in crate::workflow) fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
     WorkflowReport {
         schema_version: 1,
         command: WorkflowCommand::Rate,
@@ -1455,14 +1455,21 @@ fn the_rate_constants_count_the_orbits_of_each_saddle() {
     assert!((counted - given).abs() < 1.0e-12);
     check(&chain_row(&mut planar, 0.0, 180.0, 1.0), Some(2.0));
 
-    // The mode out of the plane is soft, and the bar says what that does.
+    // The mode out of the plane is soft. Nothing measures the error of this rate, so
+    // its constants have no bar that could hold what that does. Another bar holds it.
     let k = shared.rate_constant.as_ref().unwrap();
     let excess = k.soft_mirror_mode.expect("a soft mode");
-    let bar = shared.recommended.as_ref().unwrap().bar.unwrap();
     assert!((excess - 0.147).abs() < 1.0e-3, "{excess}");
     for k in [k.recommended.unwrap(), k.plain_instanton.unwrap()] {
-        assert!(k.bar.unwrap() >= bar + excess);
+        assert_eq!(k.bar, None);
     }
+    let known = Estimate {
+        ln_kappa: 1.0,
+        bar: Some(0.25),
+        numerical: None,
+    };
+    let known = RateConstant::from_kappa(0.0, 0.0, known, None, excess).unwrap();
+    assert!(known.bar.unwrap() >= 0.25 + excess);
 }
 
 mod cbe {

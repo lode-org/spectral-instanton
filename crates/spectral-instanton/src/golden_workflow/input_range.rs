@@ -1,10 +1,11 @@
-//! Values of a `golden-rule` configuration that are too large or too small to work with.
+//! Values of a `golden-rule` or `any-coupling` configuration that are too large or too small to
+//! work with.
 //!
 //! The limits are far from every system. Outside them a rate overflows or is zero, or the
 //! path needs more memory than a computer has.
 
 use super::molecule::SurfacesConfig;
-use super::{GoldenConfig, Model, ModelConfig, INVERSE_CM};
+use super::{Model, ModelConfig, INVERSE_CM};
 use crate::error::SiError;
 use crate::linalg;
 use crate::nonadiabatic_lobatto::{mass_weighted, row_major};
@@ -73,11 +74,11 @@ fn require_height(value: f64) -> Result<(), SiError> {
 }
 
 /// Refuses a value of the configuration that is out of range by itself.
-pub(super) fn require(config: &GoldenConfig) -> Result<(), SiError> {
-    for temperature in config.temperatures.iter().flatten() {
+pub(super) fn require(temperatures: &[f64], model: &ModelConfig) -> Result<(), SiError> {
+    for temperature in temperatures {
         require_at_most("temperatures", *temperature, LARGEST_TEMPERATURE_K, "K")?;
     }
-    match &config.model {
+    match model {
         ModelConfig::SpinBoson {
             reorganization_energy_kcal_mol,
             driving_force_kcal_mol,
@@ -238,8 +239,8 @@ fn stiffest_wavenumber(hessian: &[f64], masses: &[f64]) -> Result<f64, SiError> 
     Ok(largest.sqrt() / INVERSE_CM)
 }
 
-/// Refuses a temperature that is too low for the vibrations of the reactant at its minimum or
-/// of either surface at a crossing point.
+/// Refuses a temperature that is too low for the vibrations of the reactant in any of its
+/// wells or of either surface at a crossing point.
 pub(super) fn require_warm(temperatures: &[f64], model: &Model) -> Result<(), SiError> {
     let (mut wavenumbers, crossings): (Vec<f64>, _) = match model {
         Model::SpinBoson(bath) => {

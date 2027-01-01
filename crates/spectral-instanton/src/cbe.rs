@@ -54,7 +54,7 @@ pub(crate) fn cbe_test_guard() -> std::sync::MutexGuard<'static, ()> {
     CBE_TEST_LOCK.lock().expect("CBE test lock")
 }
 
-// Pending rgpot #190/#192: DALTON_IN_ELECTRON_MASSES is not exported by rgpot 3.8.0.
+// Pending rgpot #190/#192: DALTON_IN_ELECTRON_MASSES is not exported by rgpot 4.1.1.
 pub const AMU: f64 = 1822.8885;
 pub const HESS_STEP: f64 = 1e-5;
 
@@ -1937,14 +1937,16 @@ fn uniform_rate_on_orbit<P: Pes>(
         .as_deref()
         .and_then(|gradient| gradient.get(..nodes * d))
         .ok_or_else(energy_fit::no_gradient)?;
-    let mismatch = energy_fit::along(&energies.energy[..nodes], gradient, &velocity)?;
-    let link_forces = energy_fit::from_saddle(
+    let on_orbit = energy_fit::along(&energies.energy[..nodes], gradient, &velocity)?;
+    let (from_saddle, link_forces) = energy_fit::from_saddle(
         pes,
         (x_ts, e_ts),
         &path[..nodes * d],
         &energies.energy[..nodes],
         gradient,
+        energy_fit::SMALLEST_SHARE * tol / beta,
     )?;
+    let mismatch = on_orbit + from_saddle.abs();
     counter.add(link_forces as usize, 0);
     let mut sum = 0.0;
     for energy in &energies.energy {
@@ -2888,9 +2890,16 @@ mod tests {
             .expect("Hessians along the orbit");
             let samples = spectral::mass_weighted_full(&hessians, rate.nodes, &masses);
             let hat = hill::fft_axis0(&samples, rate.nodes, d).expect("harmonics");
-            let (kernel, rank) =
-                hill::analytic_kernel_vectors(&rate.coeff, rate.k_count, &masses, beta, modes, 7)
-                    .expect("kernel vectors");
+            let (kernel, rank) = hill::analytic_kernel_vectors(
+                &rate.coeff,
+                rate.k_count,
+                &masses,
+                beta,
+                modes,
+                7,
+                None,
+            )
+            .expect("kernel vectors");
 
             let start = std::time::Instant::now();
             let core = crate::hill_band::HillCore {
@@ -3455,7 +3464,7 @@ mod tests {
         assert_eq!(reused.k_count, 16);
         assert_eq!(reused.nodes, 128);
         assert_eq!(measured.nodes, reused.nodes);
-        assert_eq!(measured.forces, 711);
+        assert_eq!(measured.forces, 718);
         assert_eq!(measured.forces, reused.forces);
         assert_eq!(measured.orbit_hvps, reused.orbit_hvps);
         // Nine nodes bound what the orbit's residual does to the determinant.

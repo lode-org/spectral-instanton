@@ -8,16 +8,18 @@
 //! Z = sum_n exp(-beta E_n).
 //! ```
 //! The coupling is taken at every geometry and not only at the hop. The levels come from a grid
-//! of sinc functions. The product is integrated from its closed side by the rule of Numerov,
-//! and its amplitude is read where it moves like a classical particle.
+//! of sinc functions, and the small ends of the functions from Numerov steps, because an eigenvector
+//! has them only to rounding. The product is integrated from its closed side by the same rule, and
+//! its amplitude is read where it moves like a classical particle.
 //!
 //! Everything is in atomic units.
 
 use std::f64::consts::PI;
+use std::ops::Range;
 
 use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
 
-use crate::diabatic_states::Polynomial;
+use crate::diabatic_states::Surface;
 use crate::error::SiError;
 use crate::linalg;
 
@@ -36,16 +38,22 @@ const PHASE_STEP: f64 = 0.04;
 const SMOOTH: f64 = 1e-4;
 const MOST_POINTS: usize = 2_000;
 const MOST_STEPS: usize = 20_000_000;
-/// Rounding error of the functions of the reactant, relative to their norm.
+/// Least error of the functions of the reactant, relative to their norm.
 const ROUNDING: f64 = 1e-15;
+/// Probability of a level in a well below which the well does not have it.
+const TAIL: f64 = 0.1;
+/// A function of the reactant is integrated from the wall up to this part of its largest value. An
+/// eigenvector has the same absolute error everywhere, and a rate of deep tunnelling comes from the
+/// parts that are smaller than this error.
+const FROM_THE_WALL: f64 = 0.3;
 /// Largest estimated error of `ln k`.
 const LARGEST_ERROR: f64 = 0.01;
 
 /// The two states, their coupling and the mass.
 pub(super) struct BoundToFree<'a> {
-    pub reactant: &'a Polynomial,
-    pub product: &'a Polynomial,
-    pub coupling: &'a Polynomial,
+    pub reactant: &'a dyn Surface,
+    pub product: &'a dyn Surface,
+    pub coupling: &'a dyn Surface,
     pub mass: f64,
     /// Lowest and highest coordinate of a minimum of the reactant.
     pub minima: [f64; 2],
@@ -64,19 +72,19 @@ pub(super) struct ExactRate {
 }
 
 /// Points `first + i step`.
-struct Grid {
-    first: f64,
-    step: f64,
-    points: usize,
+pub(super) struct Grid {
+    pub first: f64,
+    pub step: f64,
+    pub points: usize,
 }
 
 impl BoundToFree<'_> {
     /// `ln k`, or why there is none: the product is bound or open on both sides, or the rate is
     /// zero to rounding.
     pub fn log_rate(&self, beta: f64) -> Result<ExactRate, SiError> {
-        let (degree, leading) = self.reactant.leading();
         // On a line only the part up to the walls counts, and `wall` checks it.
-        let bound = degree > 0 && degree % 2 == 0 && leading > 0.0;
+        let bound = (self.reactant.leading())
+            .is_some_and(|(degree, leading)| degree > 0 && degree % 2 == 0 && leading > 0.0);
         if self.product_within.is_none() && !bound {
             return Err(SiError::value(
                 "the exact rate needs a reactant that is bound on both sides",
@@ -94,8 +102,7 @@ impl BoundToFree<'_> {
                 -below.signum()
             }
         };
-        let bottoms = self.minima.map(|x| self.reactant.energy(&[x]));
-        let highest = self.crossing.max(bottoms[0]).max(bottoms[1]) + HIGHEST_LEVEL / beta;
+        let highest = self.highest(beta);
         let (coarse, highest) = self.with_width(beta, open, 1.0, highest)?;
         let (fine, _) = self.with_width(beta, open, 1.25, highest)?;
         let error = (fine.log_rate - coarse.log_rate).abs() + fine.error;
@@ -108,9 +115,63 @@ impl BoundToFree<'_> {
         Ok(ExactRate { error, ..fine })
     }
 
+    /// `ln Z` of each part of the reactant between the `tops`, which are in ascending order.
+    ///
+    /// A level counts in a part by the square of its probability there, so that the tail of a low
+    /// level from another part does not count.
+    pub fn log_partitions(&self, tops: &[f64], beta: f64) -> Result<Vec<f64>, SiError> {
+        let highest = self.highest(beta);
+        let grid = self.grid(highest, 1.0)?;
+        let n = grid.points;
+        let (levels, functions) = levels(self.reactant, self.mass, &grid)?;
+        let part: Vec<usize> = (0..n)
+            .map(|i| tops.partition_point(|top| *top < grid.at(i)))
+            .collect();
+        let mut own = vec![Vec::new(); tops.len() + 1];
+        let mut with_tails = own.clone();
+        for (level, energy) in levels.iter().enumerate() {
+            if *energy > highest {
+                break;
+            }
+            let mut within = vec![0.0; tops.len() + 1];
+            for (part, value) in part.iter().zip(functions.iter().skip(level).step_by(n)) {
+                within[*part] += value * value;
+            }
+            let weight = exp_certified(-beta * (energy - levels[0]));
+            let add = |sums: &mut [Vec<f64>], least: f64| {
+                let square = |own: &f64| if *own < least { 0.0 } else { own * own };
+                let squares: Vec<f64> = within.iter().map(square).collect();
+                let all = exact_sum_f64(&squares);
+                for (sum, square) in sums.iter_mut().zip(squares) {
+                    sum.push(weight * square / all);
+                }
+            };
+            add(&mut own, TAIL);
+            add(&mut with_tails, 0.0);
+        }
+        // The tail of a level from a far deeper well is not a level of this one, and its weight can
+        // be larger than those of all that are. A well without any level has only tails.
+        let sums = own.into_iter().zip(with_tails).map(|(own, with_tails)| {
+            let has_levels = own.iter().any(|part| *part > 0.0);
+            if has_levels {
+                own
+            } else {
+                with_tails
+            }
+        });
+        let log = |sum: &Vec<f64>| ln_certified(exact_sum_f64(sum)) - beta * levels[0];
+        Ok(sums.map(|sum| log(&sum)).collect())
+    }
+
+    /// Energy up to which the levels always count.
+    fn highest(&self, beta: f64) -> f64 {
+        let bottoms = self.minima.map(|x| self.reactant.energy(&[x]));
+        self.crossing.max(bottoms[0]).max(bottoms[1]) + HIGHEST_LEVEL / beta
+    }
+
     /// The side on which the polynomial of the product falls for ever.
     fn open_side(&self) -> Result<f64, SiError> {
-        let (degree, leading) = self.product.leading();
+        let (degree, leading) = self.product.leading().unwrap_or_default();
         if degree % 2 == 0 {
             return Err(SiError::value(if degree > 0 && leading > 0.0 {
                 "the product is bound in one coordinate. Its levels are separate, and the golden \
@@ -199,24 +260,61 @@ impl BoundToFree<'_> {
         })
     }
 
-    /// Levels of the reactant, and its functions as the columns of a row-major matrix.
-    fn levels(&self, grid: &Grid) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    /// A function of the reactant with its two tails integrated from the walls, the points between
+    /// them, and the error of the function there: the largest one that the tails had.
+    fn with_tails(
+        &self,
+        grid: &Grid,
+        energy: f64,
+        mut function: Vec<f64>,
+    ) -> (Vec<f64>, Range<usize>, f64) {
         let n = grid.points;
-        let unit = 1.0 / (2.0 * self.mass * grid.step * grid.step);
-        let mut hamiltonian = vec![0.0; n * n];
-        for (i, row) in hamiltonian.chunks_exact_mut(n).enumerate() {
-            for (j, value) in row.iter_mut().enumerate() {
-                let apart = i.abs_diff(j);
-                *value = match apart {
-                    0 => unit * PI * PI / 3.0 + self.reactant.energy(&[grid.at(i)]),
-                    _ => {
-                        let sign = if apart % 2 == 0 { 2.0 } else { -2.0 };
-                        sign * unit / (apart * apart) as f64
-                    }
-                };
+        let largest = function
+            .iter()
+            .fold(0.0, |most: f64, value| most.max(value.abs()));
+        let is_large = |value: &f64| value.abs() > FROM_THE_WALL * largest;
+        let inner = function.iter().position(is_large).unwrap_or(0)
+            ..function
+                .iter()
+                .rposition(is_large)
+                .map_or(n, |last| last + 1);
+        let gap = |x: f64| 2.0 * self.mass * (self.reactant.energy(&[x]) - energy);
+        let last = grid.at(n - 1);
+        let mut error = ROUNDING;
+        for (edge, sign, points) in [(grid.first, 1.0, inner.start), (last, -1.0, n - inner.end)] {
+            let place = |point: f64| edge + sign * point * grid.step;
+            let fastest = (0..=points).map(|i| gap(place(i as f64)).abs().sqrt());
+            let fastest = fastest.fold(0.0, f64::max);
+            let parts = (grid.step * fastest / PHASE_STEP).ceil().max(4.0) as usize;
+            let factor = (grid.step / parts as f64).powi(2) / 12.0;
+            let curve = |i: usize| factor * gap(place(i as f64 / parts as f64));
+            let mut values = vec![0.0; points + 1];
+            let mut wave = [0.0, 1e-200];
+            let mut curves = [curve(0), curve(1)];
+            for i in 1..=points * parts {
+                if i % parts == 0 {
+                    values[i / parts] = wave[1];
+                }
+                let next = curve(i + 1);
+                let value = (2.0 * wave[1] * (1.0 + 5.0 * curves[1]) - wave[0] * (1.0 - curves[0]))
+                    / (1.0 - next);
+                wave = [wave[1], value];
+                curves = [curves[1], next];
+                if value.abs() > 1e200 {
+                    wave = wave.map(|value| value * 1e-200);
+                    values.iter_mut().for_each(|value| *value *= 1e-200);
+                }
+            }
+            let at = |i: usize| if sign > 0.0 { i } else { n - 1 - i };
+            let scale = function[at(points)] / values[points];
+            if points > 0 && scale.is_finite() {
+                for (i, value) in values.iter().enumerate() {
+                    let before = std::mem::replace(&mut function[at(i)], value * scale);
+                    error = error.max((before - value * scale).abs());
+                }
             }
         }
-        linalg::eigh(&hamiltonian, n)
+        (function, inner, error)
     }
 
     /// The product at `energy` on the points of the grid, normalized in energy.
@@ -333,7 +431,7 @@ impl BoundToFree<'_> {
     ) -> Result<(ExactRate, f64), SiError> {
         let grid = self.grid(highest, finer)?;
         let n = grid.points;
-        let (levels, functions) = self.levels(&grid)?;
+        let (levels, functions) = levels(self.reactant, self.mass, &grid)?;
         let couplings: Vec<f64> = (0..n)
             .map(|i| self.coupling.energy(&[grid.at(i)]))
             .collect();
@@ -350,13 +448,15 @@ impl BoundToFree<'_> {
                 .zip(&couplings)
                 .map(|(wave, coupling)| wave * coupling);
             let coupled: Vec<f64> = coupled.map(|value| value * grid.step.sqrt()).collect();
+            let function = functions.iter().skip(level).step_by(n).copied().collect();
+            let (function, inner, error) = self.with_tails(&grid, *energy, function);
             let parts = coupled
                 .iter()
-                .zip(functions.iter().skip(level).step_by(n))
+                .zip(&function)
                 .map(|(wave, function)| wave * function);
             let overlap = exact_sum_f64(&parts.collect::<Vec<_>>());
-            let squares: Vec<f64> = coupled.iter().map(|value| value * value).collect();
-            let noise = ROUNDING * exact_sum_f64(&squares).sqrt();
+            let squares: Vec<f64> = coupled[inner].iter().map(|value| value * value).collect();
+            let noise = error * exact_sum_f64(&squares).sqrt();
             flux.push(weight * overlap * overlap);
             rounding.push(weight * noise * (2.0 * overlap.abs() + noise));
         }
@@ -393,8 +493,32 @@ impl BoundToFree<'_> {
     }
 }
 
+/// Levels of a state, and its functions as the columns of a row-major matrix.
+pub(super) fn levels(
+    state: &dyn Surface,
+    mass: f64,
+    grid: &Grid,
+) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let n = grid.points;
+    let unit = 1.0 / (2.0 * mass * grid.step * grid.step);
+    let mut hamiltonian = vec![0.0; n * n];
+    for (i, row) in hamiltonian.chunks_exact_mut(n).enumerate() {
+        for (j, value) in row.iter_mut().enumerate() {
+            let apart = i.abs_diff(j);
+            *value = match apart {
+                0 => unit * PI * PI / 3.0 + state.energy(&[grid.at(i)]),
+                _ => {
+                    let sign = if apart % 2 == 0 { 2.0 } else { -2.0 };
+                    sign * unit / (apart * apart) as f64
+                }
+            };
+        }
+    }
+    linalg::eigh(&hamiltonian, n)
+}
+
 impl Grid {
-    fn at(&self, i: usize) -> f64 {
+    pub fn at(&self, i: usize) -> f64 {
         self.first + i as f64 * self.step
     }
 }
@@ -402,6 +526,7 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diabatic_states::Polynomial;
 
     fn polynomial(coefficients: &[f64]) -> Polynomial {
         Polynomial::in_one_coordinate(coefficients)
@@ -486,6 +611,71 @@ mod tests {
             };
             let got = model.log_rate(600.001_947_223_142_3).unwrap();
             assert!((got.log_rate - expected).abs() < 1e-3, "{got:?} {expected}");
+        }
+    }
+
+    /// These rates come from parts of the functions of the reactant that are far below the rounding
+    /// error of an eigenvector. The values are from Hermite and Airy functions in 50 digits and, for
+    /// the reactant with several wells, from Numerov steps in 45 digits.
+    #[test]
+    fn a_rate_of_deep_tunnelling_has_its_known_value() {
+        let harmonic = [0.0, 0.0, 0.17];
+        let wells = [
+            0.0,
+            0.023_087_132_750_626_44,
+            0.001_178_496_449_922_119,
+            -0.014_481_364_596_665_288,
+            -0.001_476_791_251_180_198_3,
+            0.003_403_944_515_029_451_7,
+            0.000_797_743_685_634_787_7,
+        ];
+        let line = [0.096_842_499_115_845_87, -0.069_991_799_309_201_26];
+        let hydrogen = 1.007_192_7 * 1822.888_486;
+        let [near, far] = [-0.852_457_721_235_544_4, -3.0];
+        for (reactant, product, coupling, mass, minima, crossing, beta, expected) in [
+            (
+                &harmonic[..],
+                [0.1, -0.02],
+                2e-4,
+                MASS,
+                [0.0; 2],
+                0.0858,
+                1500.0,
+                -107.670_584_38,
+            ),
+            (
+                &wells,
+                line,
+                4e-4,
+                hydrogen,
+                [far, near],
+                0.012_173,
+                1_400.474_344,
+                -65.034_071_7,
+            ),
+            (
+                &wells,
+                line,
+                4e-4,
+                hydrogen,
+                [far, near],
+                0.012_173,
+                1_697.631_910,
+                -71.134_727_6,
+            ),
+        ] {
+            let model = BoundToFree {
+                reactant: &polynomial(reactant),
+                product: &polynomial(&product),
+                coupling: &polynomial(&[coupling]),
+                mass,
+                minima,
+                crossing,
+                product_within: None,
+            };
+            let got = model.log_rate(beta).unwrap();
+            let away = (got.log_rate - expected).abs();
+            assert!(away <= got.error, "{got:?} is not {expected}");
         }
     }
 

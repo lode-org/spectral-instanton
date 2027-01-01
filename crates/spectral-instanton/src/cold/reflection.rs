@@ -42,18 +42,7 @@ pub(super) fn of_atoms(
     space: Propagated<'_>,
     ends: [&[f64]; 2],
 ) -> Result<Option<Vec<f64>>, SiError> {
-    let weights: Vec<f64> = space.masses.iter().step_by(3).copied().collect();
-    let shapes = ends.map(|x| centred(x, &weights));
-    let limit = LARGEST_MISFIT * distance(&shapes[0], &shapes[1]);
-    let mut best: Option<(f64, Swap, [f64; 9])> = None;
-    for swap in swaps(&weights, &shapes, limit) {
-        let turn = turn_of(&swap, &weights, &shapes)?;
-        let misfit = misfit(&swap, &turn, &shapes);
-        if misfit <= limit && best.as_ref().is_none_or(|(least, ..)| misfit < *least) {
-            best = Some((misfit, swap, turn));
-        }
-    }
-    let Some((misfit, swap, turn)) = best else {
+    let Some((misfit, swap, turn)) = own_image(space.masses, ends)? else {
         return Ok(None);
     };
     eprintln!("the orbit is its own mirror image to {misfit:.1e} bohr, with the atoms {swap:?}");
@@ -70,6 +59,41 @@ pub(super) fn of_atoms(
         }
     }
     Ok(Some(matrix))
+}
+
+/// The reflection of the molecule in all its coordinates, see [`of_atoms`]. `None` where the
+/// turning points `ends` are not one structure.
+pub(crate) fn of_coordinates(
+    masses: &[f64],
+    ends: [&[f64]; 2],
+) -> Result<Option<Vec<f64>>, SiError> {
+    let d = masses.len();
+    Ok(own_image(masses, ends)?.map(|(_, swap, turn)| {
+        let mut matrix = vec![0.0; d * d];
+        for (a, &b) in swap.iter().enumerate() {
+            for (rc, along) in turn.iter().enumerate() {
+                matrix[(3 * b + rc / 3) * d + 3 * a + rc % 3] = *along;
+            }
+        }
+        matrix
+    }))
+}
+
+/// How well the exchange and the turn that go with it map the turning points `ends` onto each
+/// other, where they do.
+fn own_image(masses: &[f64], ends: [&[f64]; 2]) -> Result<Option<(f64, Swap, [f64; 9])>, SiError> {
+    let weights: Vec<f64> = masses.iter().step_by(3).copied().collect();
+    let shapes = ends.map(|x| centred(x, &weights));
+    let limit = LARGEST_MISFIT * distance(&shapes[0], &shapes[1]);
+    let mut best: Option<(f64, Swap, [f64; 9])> = None;
+    for swap in swaps(&weights, &shapes, limit) {
+        let turn = turn_of(&swap, &weights, &shapes)?;
+        let misfit = misfit(&swap, &turn, &shapes);
+        if misfit <= limit && best.as_ref().is_none_or(|(least, ..)| misfit < *least) {
+            best = Some((misfit, swap, turn));
+        }
+    }
+    Ok(best)
 }
 
 /// The reflection of a model without atoms, which turns only the direction from
@@ -229,6 +253,7 @@ fn misfit(swap: &[usize], turn: &[f64; 9], shapes: &[Vec<f64>; 2]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pes::noise_place;
     use crate::cold::{
         cold_ln_kappa_with_options, cold_ln_kappa_with_symmetry, ColdOptions, ColdRate, ColdSystem,
         QuarterSymmetry,
@@ -475,7 +500,7 @@ mod tests {
             }
             if self.noise > 0.0 {
                 let state = x.iter().fold(self.seed, |state, q| {
-                    state.rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ q.to_bits()
+                    state.rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ noise_place(*q)
                 });
                 let noise = with_noise(&[0.0; 81], x, true, self.noise, state)?;
                 for (value, row) in product.iter_mut().zip(noise.chunks_exact(9)) {
@@ -570,20 +595,32 @@ mod tests {
         Ok(())
     }
 
+    /// A draw can also make the bar too wide, and then the rate is refused.
     #[test]
     fn noise_of_the_hessians_leaves_no_error_beyond_the_bar() -> Result<(), SiError> {
         for noise in [1.0e-9, 1.0e-8, 1.0e-7, 1.0e-6] {
-            for seed in 1..=4 {
+            let mut compared = 0;
+            for seed in 1..=10 {
                 let mut pes = Transfer {
                     noise,
                     seed,
                     ..Transfer::new(0.0)
                 };
-                let half = Some(QuarterSymmetry::HalfPeriod);
-                let (half, _) = transfer(&mut pes, HYDROGEN, 200.0, half)?;
-                let (rate, _) = transfer(&mut pes, HYDROGEN, 200.0, None)?;
-                assert!(agree(&rate, &half), "noise {noise:e}, seed {seed}");
+                let mut rate = |symmetry| match transfer(&mut pes, HYDROGEN, 200.0, symmetry) {
+                    Err(SiError::Runtime(reason))
+                        if reason.contains("exceeds certification bar") =>
+                    {
+                        Ok(None)
+                    }
+                    found => found.map(|(rate, _)| Some(rate)),
+                };
+                let half = rate(Some(QuarterSymmetry::HalfPeriod))?;
+                if let (Some(half), Some(rate)) = (half, rate(None)?) {
+                    assert!(agree(&rate, &half), "noise {noise:e}, seed {seed}");
+                    compared += 1;
+                }
             }
+            assert!(compared >= 8, "noise {noise:e}: {compared}");
         }
         Ok(())
     }

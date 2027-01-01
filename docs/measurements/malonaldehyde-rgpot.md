@@ -43,7 +43,7 @@ automatic-symmetry line the Newton step count. `--preconditioner saddle|nodal`
 `-` to skip the Hessian comparison. The half-period route calls
 `cold_ln_kappa_with_preconditioner`, and `nodal` is accepted with the `half`
 route only, because the automatic-symmetry entry point takes no
-preconditioner. With neither flag the half route is the saddle-block run at
+preconditioner. With none of these flags the half route is the saddle-block run at
 100 K. The half rate line carries `ln kappa`, its bit pattern and the bar; the
 archived 100 K kappa and referee are compared only when the temperature is
 100 K. A 100 K refusal is printed as `status=refused` and the process still
@@ -51,6 +51,15 @@ returns success. Batch evaluation cannot return an error, so a failed force or
 Hessian is latched and the batch is filled with finite zeros. Each cold solve
 reads that latch. A latched error refuses the route, including when the solver
 returned a finite rate. The nodal comparison is in `docs/measurements/mhz-precond-2.md`.
+
+`--schedule products|powell|bofill` (default `products`) picks the curvature
+schedule. `powell` and `bofill` run `ColdCurvature::Secant` on the `half` route
+with the saddle preconditioner. They take that route when none is given and
+refuse any other. The run prints `cold_force_calls` and `cold_hvps`, then a line
+with `ln_kappa`, `bar`, `hill_tail`, `curvature_spread`, `hill_resolution`,
+`hill_nq`, `hill_modes`, `secant_applied` and `secant_skipped`. A refused rate
+is printed as `status=refused` with the error, and the process still returns
+success.
 
 The H-transfer certificate is the separate `transfer` route. It does not take
 a temperature: the temperatures are 250 K, 200 K and 150 K.

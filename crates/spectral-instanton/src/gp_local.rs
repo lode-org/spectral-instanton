@@ -463,8 +463,16 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
         self.inner.check_orbit(at)
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.inner.lengthen_steps(x, v)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.inner.shorten_a_mixed_step()
+    }
+
+    fn product_step(&self) -> Option<f64> {
+        self.inner.product_step()
     }
 
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -1465,6 +1473,7 @@ fn is_recorded_refusal(error: &SiError) -> bool {
         error,
         SiError::Runtime(_)
             | SiError::Continuation(_)
+            | SiError::ColdContinuation(_)
             | SiError::Coarse(_)
             | SiError::Resumed(_)
             | SiError::Index { .. }
@@ -1541,7 +1550,7 @@ fn validation_pass<O: Pes>(
 mod tests {
     use super::*;
     use crate::doublewell::CoupledWell;
-    use crate::error::SectorRefusal;
+    use crate::error::{ContinuationFailure, SectorRefusal};
 
     #[test]
     fn a_sector_refusal_is_recorded_like_the_runtime_refusal_it_replaced() {
@@ -1566,6 +1575,16 @@ mod tests {
             }
         )));
         assert!(!is_recorded_refusal(&SiError::value("a bad input")));
+    }
+
+    #[test]
+    fn a_cold_branch_refusal_is_recorded() {
+        let failure = ContinuationFailure::StepBelowBranchResolution {
+            step: 1.25e-19,
+            beta: 2.1e3,
+            cosines: 96,
+        };
+        assert!(is_recorded_refusal(&SiError::ColdContinuation(failure)));
     }
 
     fn plane_chart() -> LinearChart {

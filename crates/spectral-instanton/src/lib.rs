@@ -29,6 +29,7 @@ mod anharmonic;
 mod bead_times;
 mod bend;
 mod bend_channels;
+mod product_error;
 mod rotation;
 mod bound;
 mod outer_path;
@@ -40,6 +41,7 @@ pub mod flags;
 mod certified_math;
 mod climb;
 mod crossover_orbits;
+mod force_error;
 mod force_jump;
 mod forcegate;
 mod index;
@@ -99,16 +101,16 @@ mod sector_dtn;
 pub use cold::{
     cold_asymptotic_ladder, cold_ladder, cold_ladder_checkpoint, cold_ladder_resume,
     cold_ladder_with_options, cold_ln_kappa, cold_ln_kappa_from_uniform,
-    cold_ln_kappa_from_uniform_on_map, cold_ln_kappa_jacobi, cold_ln_kappa_step_pair,
-    cold_ln_kappa_with_observer, cold_ln_kappa_with_options, cold_ln_kappa_with_orbit,
-    cold_ln_kappa_with_preconditioner, cold_ln_kappa_with_sector_options,
-    cold_ln_kappa_with_solver, cold_ln_kappa_with_symmetry, cold_ln_kappa_hill,
+    cold_ln_kappa_from_uniform_on_map, cold_ln_kappa_hill, cold_ln_kappa_jacobi,
+    cold_ln_kappa_step_pair, cold_ln_kappa_with_curvature, cold_ln_kappa_with_observer,
+    cold_ln_kappa_with_options, cold_ln_kappa_with_orbit, cold_ln_kappa_with_preconditioner,
+    cold_ln_kappa_with_sector_options, cold_ln_kappa_with_solver, cold_ln_kappa_with_symmetry,
     cold_orbit_from_uniform, jacobi_orbit, read_cold_ladder_checkpoint,
     write_cold_ladder_checkpoint, AmplitudeMode, CarriedFallback, CertifyOptions, ChirpedOrbit,
     ColdCheckpoint, LadderCheckpoint, ColdCurvature, ColdDeterminant, ColdFluctuation, ColdGridMap,
-    ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate, ColdRotors,
-    ColdSystem, ForceNoise, EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer,
-    QuarterSymmetry, StepPairRate,
+    accept_nodal_model_bar, ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner,
+    ColdRate, ColdRotors, ColdSecantRate, ColdSystem, EstimatorOptions, ForceNoise, JacobiOrbit,
+    JacobiRate, NodalUpdate, PeriodTransfer, QuarterSymmetry, StepPairRate,
 };
 pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
 mod trace;
@@ -134,6 +136,7 @@ mod mpfr_sector;
 mod hvp_jet;
 mod next_order;
 mod held;
+mod held_action;
 mod pinned_flux;
 mod reaction_measure;
 mod green_transfer;
@@ -230,11 +233,12 @@ pub use nonadiabatic_lobatto::{
     PathHessians, PathPoint, ReactantCheck, ReactantWell, RpiGoldenRate, SurfaceCalls,
 };
 pub use nonadiabatic_generalized::{
-    bo_instanton_1d, bo_instanton_1d_rate_zr, exact_two_channel_flux_side_rate,
-    exact_two_channel_scattering_rate, eyring_tst_rate_zr, golden_rule_analytic_rate_zr,
-    lobatto_generalized_na_rate, marcus_rate_zr, rpi_generalized_na_rate, ExactFluxSideOptions,
-    ExactFluxSideRate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
-    GeneralizedNaRate, GeneralizedNaRefusal, ZarotiadisDoubleHarmonic,
+    any_coupling_na_rate, bo_instanton_1d, bo_instanton_1d_rate_zr,
+    exact_two_channel_flux_side_rate, exact_two_channel_scattering_rate, eyring_tst_rate_zr,
+    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, marcus_rate_zr,
+    rpi_generalized_na_rate, ExactFluxSideOptions, ExactFluxSideRate, ExactScatteringOptions,
+    GeneralizedLobattoOptions, GeneralizedNaModel, GeneralizedNaRate, GeneralizedNaRefusal,
+    RateWay, ZarotiadisDoubleHarmonic,
 };
 pub use quad::{
     gauss_jacobi_rule, gauss_legendre_rule, gauss_lobatto_rule, legendre_p_and_deriv,
@@ -249,11 +253,13 @@ pub use gamma2::{
     quartic_relative, quartic_relative_second, quartic_two_loop, CumulantCorrection,
     Gamma2Estimate, Gamma2System,
 };
+mod diffusion;
 mod dual;
 #[cfg(feature = "gpridge")]
 mod gp_local;
 #[cfg(feature = "gpridge")]
 mod gpridge;
+mod gpridge_abi;
 mod hill;
 mod hill_band;
 mod prefactor_cert;
@@ -287,7 +293,10 @@ mod rpipc;
 mod shooting;
 mod spectral;
 mod step_error;
+mod stiff_modes;
 mod surface;
+mod surrogate;
+pub use surrogate::{surrogate_ln_kappa, Noise, SurrogateOptions, SurrogateRate, SurrogateStep};
 mod twoloop;
 #[cfg(feature = "thimble")]
 mod thimble;
@@ -378,12 +387,13 @@ pub use forcegate::RgpotGate;
 pub use galerkin::ORBIT_STEPS;
 pub use hill_band::HillSectorWork;
 pub use hill::{
-    action_tolerance, hill_bordered_core_perturbation_bound, hill_log_ratio,
-    hill_log_ratio_bordered, hill_log_ratio_bordered_translation_tail,
-    hill_log_ratio_harmonic_tail, hill_log_ratio_local_harmonic, hill_log_ratio_tol,
-    hill_low_rank_audit, hill_matrix_audit, logdet_tolerance, ln_kappa_target, HillOptions,
-    HarmonicTailHillRatio, HillAudit, HillLowRankAudit, HillOrbit, HillRatio,
-    SignedCorePerturbationBound, LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
+    action_tolerance, hill_bordered_core_perturbation_bound, hill_eigenvalues,
+    hill_eigenvalues_feast, hill_log_ratio, hill_round_off_floor, hill_log_ratio_bordered,
+    hill_log_ratio_bordered_translation_tail, hill_log_ratio_harmonic_tail,
+    hill_log_ratio_local_harmonic, hill_log_ratio_tol, hill_low_rank_audit, hill_matrix_audit,
+    logdet_tolerance, ln_kappa_target, HillOptions, HarmonicTailHillRatio, HillAudit,
+    HillLowRankAudit, HillOrbit, HillRatio, HillWindow, SignedCorePerturbationBound,
+    LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
 };
 pub use ward::{
     ward_complete_from_internal_hvps, ward_hessian_from_pes, ward_project_hessian,

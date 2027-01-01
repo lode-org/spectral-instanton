@@ -13,7 +13,7 @@
 //! never asks, and is the same to the last bit.
 
 use super::{
-    dot, lift, local_at, mass_scaled, residual_unit, Accuracy, ColdOrbit, ColdSystem, Local,
+    dot, lift, local_at, mass_scaled, norm, residual_unit, Accuracy, ColdOrbit, ColdSystem, Local,
     Machine, Point, LARGEST_ORBIT_FACTOR,
 };
 use crate::carried::{path_noise, NOISE_MARGIN};
@@ -43,6 +43,32 @@ const NOISE_SHOWN: f64 = 5.0;
 /// points, so its slow part is larger than the fast one that is measured. With
 /// NWChem it moved the residual of H + H2 by up to 21 of these units.
 const SLOW_PART: f64 = 50.0;
+
+/// Orders of the two differences that [`scatter`] compares. Noise has the same size
+/// in both, and a smooth path far less in the higher one.
+const ORDERS: [usize; 2] = [6, 10];
+
+/// Least share of the lower difference that the higher one has where it is noise.
+const NOISE_STAYS: f64 = 0.1;
+
+/// Fewest points that show noise.
+const FEWEST: usize = 25;
+
+/// Scatter over the largest force that is not taken for noise. The last cosines of
+/// a path that ends just beyond a corner leave up to 5e-10 on model barriers.
+const ROUNDING: f64 = 2e-9;
+
+/// Least share of the differences between every second point that those between
+/// neighbours have where the forces jump. A jump has all of it, and a corner of the
+/// curvature at most 0.69, wherever it is between the points.
+const JUMP_STAYS: f64 = 0.8;
+
+/// Points beside a turning point that [`jumps`] leaves out. A corner just before it
+/// changes the last point alone, and that looks like a jump on every grid.
+const TURNING: usize = 2;
+
+/// Median of the size of a normal variable, in standard deviations.
+const MEDIAN: f64 = 0.6745;
 
 /// Times that noise is found before it refuses a search, which has no larger
 /// target then. The search can still end by itself, but not forever.
@@ -203,11 +229,12 @@ pub(super) fn softest_vibration(curvatures: &[f64]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-/// How far noise in the forces on the path of an orbit moves its atoms away from
-/// the line of a linear molecule. Without noise that is rounding.
+/// How far noise in the forces on the path of an orbit moves its atoms along the
+/// softest vibration, such as away from the line of a linear molecule. Without
+/// noise that is rounding.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Aside {
-    /// Distance of an atom from the line, in bohr.
+    /// Distance of an atom from its place without noise, in bohr.
     pub distance: f64,
     /// The mass-weighted curvature that holds the atoms on it.
     pub bend: f64,
@@ -232,6 +259,158 @@ impl Aside {
             moment: (NOISE_MARGIN * moved).powi(2),
         })
     }
+
+    /// The moment that noise makes where the orbit is about to bend. Its curvature
+    /// against the bend is zero there. What holds it is the quartic part, which gives
+    /// a bend `y` the force `λ y³ / 2L²` when the curvature `λ` ends at the distance
+    /// `L`. That is the bend of the saddle, whose moment is `saddle`, and 1 bohr
+    /// where the saddle is straight.
+    pub(super) fn moment_of_a_soft_bend(&self, saddle: f64, masses: &[f64]) -> f64 {
+        let lightest = masses.iter().copied().fold(f64::INFINITY, f64::min);
+        let moved = self.distance * lightest.sqrt();
+        (2.0 * moved * end_of_a_soft_bend(saddle, masses))
+            .cbrt()
+            .powi(2)
+    }
+
+    /// Whether a straight orbit about to bend can have the moment `found` by noise.
+    pub(super) fn can_make(&self, found: f64, saddle: f64, masses: &[f64]) -> bool {
+        let by_noise = self.moment_of_a_soft_bend(saddle, masses);
+        found <= NOISE_MARGIN.powi(2).cbrt() * by_noise
+    }
+
+    /// Error of `ln κ` by what noise does to the bend of a bent orbit with the moment
+    /// `found`.
+    ///
+    /// A force `f` gives a straight orbit about to bend the distance `y₀` with
+    /// `λ y₀³ / 2L² = f`. An orbit bent by `y` has the curvature `λ y² / L²` there, so
+    /// that `f` moves it by `y₀³ / 2y²`. Its moment goes as `y²`, and `ln κ` as half the
+    /// logarithm of it. Three times a typical error of the forces is enough for the bar.
+    pub(super) fn error_of_a_bend(&self, found: f64, saddle: f64, masses: &[f64]) -> f64 {
+        let by_noise = self.moment_of_a_soft_bend(saddle, masses);
+        0.5 * 3.0 * (by_noise / found).powf(1.5)
+    }
+}
+
+/// Largest [`Aside::error_of_a_bend`] of a rate, as large as that by the noise of the
+/// products where a row has no other rate.
+pub(super) const LARGEST_BEND_ERROR: f64 = 3.0;
+
+/// The moment at which the softness of a bend ends: `saddle` for a bent one, and that of
+/// 1 bohr beside a straight one.
+fn end_of_a_soft_bend(saddle: f64, masses: &[f64]) -> f64 {
+    if saddle > 0.0 {
+        saddle
+    } else {
+        masses.iter().copied().fold(f64::INFINITY, f64::min)
+    }
+}
+
+/// Typical error of one component of the `forces` at evenly spaced phases of an
+/// orbit, or `None` where they are smooth but for a few places.
+///
+/// The last cosines of a path do not tell noise from a corner of the curvature,
+/// which leaves some in all of them. Differences along the path do. Noise is in
+/// those of every point, and a corner only in those of the points next to it,
+/// which do not change the median. The last cosine of a path is a ripple with a
+/// period of four points. The higher difference leaves that period out, and a
+/// ripple beside it is weaker in one half of the path.
+///
+/// Noise that is alike at neighbouring points does not show here, see [`jumps`].
+pub(super) fn scatter(forces: &[f64], d: usize) -> Option<f64> {
+    if forces.len() < FEWEST * d {
+        return None;
+    }
+    // The size of the difference at every point, a list for each component.
+    let sizes = |order: usize, ripple: bool| -> Vec<Vec<f64>> {
+        let mut weights = difference(order);
+        if ripple {
+            weights = convolved(&weights, &[1.0, 0.0, 1.0]);
+        }
+        let gain = norm(&weights);
+        (0..d)
+            .map(|a| {
+                let along: Vec<f64> = forces.iter().skip(a).step_by(d).copied().collect();
+                (along.windows(weights.len()))
+                    .map(|part| dot(part, &weights).abs() / gain)
+                    .collect()
+            })
+            .collect()
+    };
+    let level = |sizes: &mut dyn Iterator<Item = &[f64]>| {
+        let sum: f64 = sizes.map(|part| median(part).powi(2)).sum();
+        (sum / d as f64).sqrt() / MEDIAN
+    };
+    let low = level(&mut sizes(ORDERS[0], false).iter().map(Vec::as_slice));
+    let high = sizes(ORDERS[1], true);
+    let half = high.first()?.len() / 2;
+    let first = level(&mut high.iter().map(|part| &part[..half]));
+    let second = level(&mut high.iter().map(|part| &part[half..]));
+    let found = level(&mut high.iter().map(Vec::as_slice));
+    (found > ROUNDING * largest(forces) && first.min(second) >= NOISE_STAYS * low).then_some(found)
+}
+
+/// Whether the `forces` at evenly spaced phases of half a period, both turning
+/// points included, jump between the turning points.
+///
+/// The error that a self-consistent field leaves is smooth along a path and jumps
+/// where the number of iterations changes, so that [`scatter`] does not see it. A
+/// jump has the same differences whether the points are close or far apart, and a
+/// corner of the curvature has smaller ones between close points. A small jump does
+/// not show beside a corner, and a surface whose force jumps itself is not told
+/// from noise here.
+pub(super) fn jumps(forces: &[f64], d: usize) -> bool {
+    let count = forces.len() / d;
+    if count < FEWEST {
+        return false;
+    }
+    let weights = difference(ORDERS[1]);
+    let gain = norm(&weights);
+    let squares = |stride: usize, starts: std::ops::Range<isize>| -> f64 {
+        let last = count as isize - 1;
+        (starts.flat_map(|start| (0..d).map(move |a| (start, a))))
+            .map(|(start, a)| {
+                let sum: f64 = (weights.iter().enumerate())
+                    .map(|(k, weight)| {
+                        // The path runs back from a turning point.
+                        let at = (start + (stride * k) as isize).abs();
+                        let at = if at > last { 2 * last - at } else { at };
+                        weight * forces[at as usize * d + a]
+                    })
+                    .sum();
+                (sum / gain).powi(2)
+            })
+            .sum()
+    };
+    let (reach, ends) = (ORDERS[1] as isize, TURNING as isize);
+    let near = squares(1, ends..count as isize - ends - reach).sqrt();
+    let far = (squares(2, -reach..count as isize - reach) / 2.0).sqrt();
+    near > ROUNDING * largest(forces) && near >= JUMP_STAYS * far
+}
+
+fn largest(forces: &[f64]) -> f64 {
+    (forces.iter()).fold(0.0, |most, value| most.max(value.abs()))
+}
+
+/// Weights of the difference of this `order` between evenly spaced points.
+fn difference(order: usize) -> Vec<f64> {
+    (0..order).fold(vec![1.0], |weights, _| convolved(&weights, &[-1.0, 1.0]))
+}
+
+fn convolved(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; a.len() + b.len() - 1];
+    for (i, a) in a.iter().enumerate() {
+        for (j, b) in b.iter().enumerate() {
+            out[i + j] += a * b;
+        }
+    }
+    out
+}
+
+fn median(values: &[f64]) -> f64 {
+    let mut values = values.to_vec();
+    values.sort_by(f64::total_cmp);
+    values.get(values.len() / 2).copied().unwrap_or(0.0)
 }
 
 /// Noise that two finer grids show on the path of an orbit.
@@ -248,10 +427,11 @@ fn smallest_target(distance: f64, unit: f64) -> f64 {
 }
 
 /// Two finer grids on the path of `point` tell noise from a path that is not
-/// resolved and from a jump of the surface. `None` where it is not noise. A path
-/// that only the grid of the search does not resolve gets a third one. `first` is
-/// what the grid of the search shows, and `explains` says whether as much on
-/// another grid is still enough for the question.
+/// resolved and from a jump of the surface, and [`scatter`] and [`jumps`] on the
+/// last of them tell it from a corner. `None` where it is not noise. A path that
+/// only the grid of the search does not resolve gets a third one. `first` is what
+/// the grid of the search shows, and `explains` says whether as much on another
+/// grid is still enough for the question.
 fn on_finer_grids<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
@@ -292,7 +472,17 @@ fn on_finer_grids<P: Pes>(
         }
     }
     let last = weighted_noise(&finer[1].eval.gradient, masses)?;
-    if !(NOISE_LEFT * first..=NOISE_SHOWN * first).contains(&last) {
+    let forces = &finer[1].eval.gradient;
+    // Beside a jump of the surface noise leaves less than alone. [`scatter`] does
+    // not see the jump, and [`jumps`] cannot tell it from noise.
+    let least = if scatter(forces, d).is_some() {
+        UNRESOLVED_LEFT
+    } else if jumps(forces, d) {
+        NOISE_LEFT
+    } else {
+        return Ok(None);
+    };
+    if !(least * first..=NOISE_SHOWN * first).contains(&last) {
         return Ok(None);
     }
     // The two grids have the same path, so all that differs in its residual
@@ -302,7 +492,13 @@ fn on_finer_grids<P: Pes>(
         .zip(&finer[1].rq[..count])
         .map(|(a, b)| a - b)
         .collect();
-    let fast = in_the_residual(last, &finer[1].grid) * (point.k_count as f64).sqrt();
+    // Where they disagree about the size of the noise, the larger one counts.
+    let level = if last < NOISE_LEFT * first {
+        first
+    } else {
+        last
+    };
+    let fast = in_the_residual(level, &finer[1].grid) * (point.k_count as f64).sqrt();
     Ok(Some(Shown {
         size: path_noise(&finer[1].eval.gradient, d)? / (d as f64).sqrt(),
         distance: dot(&apart, &apart).sqrt().max(fast),
@@ -495,6 +691,80 @@ pub(crate) mod tests {
             curvature,
             ..ColdOptions::default()
         }
+    }
+
+    fn secant_rate<P: Pes>(pes: &mut P, kelvin: f64) -> Result<ColdRate, SiError> {
+        let x_ts = [0.0, 0.0];
+        let system = ColdSystem {
+            masses: &coupled_masses(),
+            x_ts: &x_ts,
+            e_ts: CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0],
+            molecule: false,
+            periodic: false,
+        };
+        Ok(crate::cold_ln_kappa_with_curvature(
+            pes,
+            &system,
+            1.0 / (KB_DEFAULT * kelvin),
+            ColdOptions::default(),
+            ColdCurvature::Secant(crate::NodalUpdate::Powell),
+        )?
+        .rate)
+    }
+
+    /// The secant schedule uses the same force-noise search as the surface
+    /// route. A rate it publishes has to cover the clean rate, and the orbit
+    /// share has to be the target the noise lifted, not the one that was asked.
+    /// Noise also moves the removed Hill modes, so some draws are refused.
+    #[test]
+    fn a_secant_search_on_noisy_forces_charges_the_lifted_orbit_share() {
+        let kelvin = 150.0;
+        let clean = secant_rate(&mut CoupledWell::new(1.0), kelvin).expect("clean secant rate");
+        assert_eq!(clean.force_noise, None);
+        let mut certified = 0;
+        let mut refusals = Vec::new();
+        for seed in 1..=24 {
+            let mut noisy = NoisyForces::new(1.0e-6, seed);
+            let found = match secant_rate(&mut noisy, kelvin) {
+                Ok(found) => found,
+                Err(error) => {
+                    let text = error.to_string();
+                    assert!(
+                        text.contains("exceeds certification bar")
+                            || text.contains("continuation_failure:"),
+                        "seed {seed}: unexpected refusal of a noisy secant search: {text}"
+                    );
+                    refusals.push(text);
+                    continue;
+                }
+            };
+            let noise = found
+                .force_noise
+                .unwrap_or_else(|| panic!("seed {seed}: the secant rate has no force noise"));
+            assert!(
+                found.measured_noise.is_some(),
+                "seed {seed}: the secant rate dropped the measured force noise"
+            );
+            let error = (found.log_kappa - clean.log_kappa).abs();
+            assert!(
+                error <= found.bar,
+                "seed {seed}: secant ln kappa moved by {error:.6e}, outside the bar {:.6e}",
+                found.bar
+            );
+            let lifted = 0.5 * noise.target;
+            assert!(
+                found.orbit_bar >= lifted,
+                "seed {seed}: secant orbit bar {:.6e} is below the lifted share {lifted:.6e}",
+                found.orbit_bar
+            );
+            certified += 1;
+        }
+        // 18 of these 24 draws certify. Against the asked target 3 do, and
+        // their orbit share is below the lifted one.
+        assert!(
+            certified >= 12,
+            "only {certified} of 24 noisy secant searches certified: {refusals:?}"
+        );
     }
 
     #[test]
@@ -725,6 +995,100 @@ pub(crate) mod tests {
         }
     }
 
+    /// A heavy atom on a barrier that is narrower than 0.02 Å, with two bonds of
+    /// ordinary stiffness beside it. They are soft only next to the barrier.
+    struct NarrowBarrier {
+        noise: f64,
+        seed: u32,
+        gradients: usize,
+    }
+
+    impl NarrowBarrier {
+        const HEIGHT: f64 = 0.0514;
+        const WIDTH: f64 = 0.031;
+        const BONDS: [f64; 2] = [0.206, 0.412];
+
+        fn curvature(x: f64) -> f64 {
+            let (s, t) = ((x / Self::WIDTH).cosh().recip(), (x / Self::WIDTH).tanh());
+            Self::HEIGHT * s * s * (4.0 * t * t - 2.0 * s * s) / Self::WIDTH.powi(2)
+        }
+    }
+
+    impl Pes for NarrowBarrier {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let [a, b] = Self::BONDS;
+            let mut made = PesDeriv {
+                energy: Vec::with_capacity(n),
+                gradient: (deriv > 0).then(Vec::new),
+                hessian: (deriv > 1).then(Vec::new),
+            };
+            for x in xs.chunks_exact(d) {
+                let along = x[0] / Self::WIDTH;
+                let top = Self::HEIGHT / along.cosh().powi(2);
+                made.energy
+                    .push(top + 0.5 * (a * x[1] * x[1] + b * x[2] * x[2]));
+                if let Some(all) = &mut made.gradient {
+                    self.gradients += 1;
+                    let slope = -2.0 * top * along.tanh() / Self::WIDTH;
+                    let mut gradient = [slope, a * x[1], b * x[2]];
+                    add_noise(x, &mut gradient, self.noise, self.seed);
+                    all.extend(gradient);
+                }
+                if let Some(all) = &mut made.hessian {
+                    all.extend([Self::curvature(x[0]), 0.0, 0.0, 0.0, a, 0.0, 0.0, 0.0, b]);
+                }
+            }
+            made
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let [a, b] = Self::BONDS;
+            Ok(DirectionalProduct {
+                value: vec![Self::curvature(x[0]) * v[0], a * v[1], b * v[2]],
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 1,
+                scale: 0.0,
+            })
+        }
+    }
+
+    #[test]
+    fn noise_is_not_followed_along_the_bonds_beside_a_narrow_barrier() {
+        let x_ts = [0.0; 3];
+        let system = ColdSystem {
+            masses: &[3.65e5; 3],
+            x_ts: &x_ts,
+            e_ts: NarrowBarrier::HEIGHT,
+            molecule: false,
+            periodic: false,
+        };
+        let rate = |noise: f64, seed: u32| {
+            let mut barrier = NarrowBarrier {
+                noise,
+                seed,
+                gradients: 0,
+            };
+            let beta = 1.0 / (KB_DEFAULT * 440.0);
+            let found =
+                cold_ln_kappa_with_options(&mut barrier, &system, beta, ColdOptions::default())
+                    .unwrap_or_else(|error| panic!("{noise:e}, draw {seed}: {error}"));
+            (found, barrier.gradients)
+        };
+        let (clean, _) = rate(0.0, 0);
+        for seed in 0..10 {
+            let (found, gradients) = rate(2.0e-6, seed);
+            let error = (found.log_kappa - clean.log_kappa).abs();
+            assert!(found.measured_noise.is_some(), "draw {seed}");
+            assert!(
+                error <= found.bar,
+                "draw {seed}: {error:e}, bar {:e}",
+                found.bar
+            );
+            assert!(gradients < 3000, "draw {seed}: {gradients}");
+        }
+    }
+
     #[test]
     fn noise_that_no_target_allows_is_refused() {
         for curvature in [ColdCurvature::Interpolated, ColdCurvature::Surface] {
@@ -924,6 +1288,20 @@ pub(crate) mod tests {
         assert!(!known(&mut Step(CoupledWell::new(1.0))));
     }
 
+    /// Much noise gives a straight orbit about to bend more than a sixteenth of the moment of
+    /// its bent saddle.
+    #[test]
+    fn much_noise_makes_a_large_bend() {
+        let masses = [21_874.0, 1_837.0, 21_874.0].map(|mass| [mass; 3]).concat();
+        let aside = Aside {
+            distance: 5.8e-3,
+            ..Aside::default()
+        };
+        assert!((30.0..40.0).contains(&aside.moment_of_a_soft_bend(433.0, &masses)));
+        assert!(aside.can_make(40.0, 433.0, &masses));
+        assert!(!aside.can_make(200.0, 433.0, &masses));
+    }
+
     #[test]
     fn a_jump_of_the_surface_is_not_noise() {
         let found = rate(
@@ -935,5 +1313,245 @@ pub(crate) mod tests {
             Ok(rate) => assert_eq!(rate.force_noise, None),
             Err(error) => assert!(!matches!(error, SiError::ForceNoise { .. }), "{error}"),
         }
+    }
+
+    /// Forces at evenly spaced phases of half a period, with a corner of the
+    /// curvature at `corner` and noise of the typical `size` in one of two
+    /// components.
+    fn along_a_corner(points: usize, corner: f64, size: f64) -> Vec<f64> {
+        let mut state = 1_u64;
+        (0..=points)
+            .flat_map(|at| {
+                let x = (PI * at as f64 / points as f64).cos();
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let even = (state >> 11) as f64 / (1_u64 << 53) as f64 - 0.5;
+                let smooth = x * (-x * x).exp() + (x - corner).max(0.0);
+                [smooth + size * 12.0_f64.sqrt() * even, 0.0]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_corner_is_no_scatter_and_noise_is() {
+        for points in [48, 96, 384] {
+            for corner in [0.2, 0.7, 0.99, 0.999, 0.9999] {
+                let what = format!("{points}, {corner}");
+                assert_eq!(
+                    scatter(&along_a_corner(points, corner, 0.0), 2),
+                    None,
+                    "{what}"
+                );
+                let found = scatter(&along_a_corner(points, corner, 1.0e-6), 2).expect(&what);
+                // The mean over both components, of which one has none.
+                let share = found / (1.0e-6 / 2.0_f64.sqrt());
+                assert!((share - 1.0).abs() < 0.5, "{what}: {found:e}");
+            }
+        }
+        assert_eq!(scatter(&along_a_corner(23, 2.0, 1.0e-6), 2), None);
+    }
+
+    #[test]
+    fn a_corner_is_no_jump_and_a_step_is() {
+        for points in [96, 384] {
+            for at in 1..200 {
+                let corner = (at as f64 * PI / 200.0).cos();
+                let forces = along_a_corner(points, corner, 0.0);
+                assert!(!jumps(&forces, 2), "{points}, {corner}");
+            }
+            for past in 1..60 {
+                let phase = past as f64 / 10.0 * PI / points as f64;
+                let forces = along_a_corner(points, phase.cos(), 0.0);
+                assert!(!jumps(&forces, 2), "{points}, {past}");
+            }
+            // An error that is the same at a third of the points, in one piece.
+            let mut forces = along_a_corner(points, 2.0, 0.0);
+            assert!(!jumps(&forces, 2), "{points}");
+            for value in &mut forces[2 * points / 3..4 * points / 3] {
+                *value += 1.0e-7;
+            }
+            assert_eq!(scatter(&forces, 2), None, "{points}");
+            assert!(jumps(&forces, 2), "{points}");
+        }
+    }
+
+    /// The barrier `H exp(-q² - c max(q - a, 0)²)` with `q = x / L`. Its forces
+    /// have no noise, and its curvature jumps at `a`.
+    struct CorneredBarrier {
+        height: f64,
+        length: f64,
+        jump: f64,
+        corner: f64,
+    }
+
+    impl CorneredBarrier {
+        /// Energy, force along `x` with the other sign, and curvature.
+        fn at(&self, x: f64) -> [f64; 3] {
+            let q = x / self.length;
+            let past = (q - self.corner).max(0.0);
+            let energy = self.height * (-q * q - self.jump * past * past).exp();
+            let slope = -2.0 * (q + self.jump * past) / self.length;
+            let bent = if past > 0.0 { 1.0 + self.jump } else { 1.0 };
+            let curvature = slope * slope - 2.0 * bent / (self.length * self.length);
+            [energy, energy * slope, energy * curvature]
+        }
+    }
+
+    impl Pes for CorneredBarrier {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> PesDeriv {
+            let made: Vec<[f64; 3]> = xs.iter().map(|x| self.at(*x)).collect();
+            PesDeriv {
+                energy: made.iter().map(|at| at[0]).collect(),
+                gradient: (deriv > 0).then(|| made.iter().map(|at| at[1]).collect()),
+                hessian: (deriv > 1).then(|| made.iter().map(|at| at[2]).collect()),
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            Ok(DirectionalProduct {
+                value: vec![self.at(x[0])[2] * v[0]],
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 1,
+                scale: 0.0,
+            })
+        }
+    }
+
+    /// The last cosines of the forces do not fall on finer grids where the
+    /// turning point is just past a corner. That was taken for noise, which
+    /// lifted the target of the search.
+    #[test]
+    fn a_corner_of_the_curvature_is_not_noise() -> Result<(), SiError> {
+        for (height, length, jump, corner, beta) in [
+            (
+                0.022992055,
+                0.597482041,
+                1.255170472,
+                0.943922070,
+                1056.300603,
+            ),
+            (
+                0.017154233,
+                0.597562692,
+                -0.376603726,
+                0.706189062,
+                1046.943121,
+            ),
+        ] {
+            let mut barrier = CorneredBarrier {
+                height,
+                length,
+                jump,
+                corner,
+            };
+            let system = ColdSystem {
+                masses: &[1837.4716],
+                x_ts: &[0.0],
+                e_ts: height,
+                molecule: false,
+                periodic: false,
+            };
+            let options = ColdOptions::default();
+            let found = cold_ln_kappa_with_options(&mut barrier, &system, beta, options)?;
+            assert_eq!(found.measured_noise, None, "{jump}");
+            assert_eq!(found.force_noise, None, "{jump}");
+        }
+        Ok(())
+    }
+
+    /// A barrier across one bond that is narrower than 0.02 Å, whose force jumps
+    /// at `AT` and carries noise.
+    struct JumpingBarrier {
+        noise: f64,
+        seed: u32,
+    }
+
+    impl JumpingBarrier {
+        const HEIGHT: f64 = 0.051449;
+        const WIDTH: f64 = 0.026267;
+        const AT: f64 = 0.030992;
+        const JUMP: f64 = 1.6e-5;
+        const BONDS: [f64; 2] = [0.206, 0.412];
+
+        fn curvature(x: f64) -> f64 {
+            let (s, t) = ((x / Self::WIDTH).cosh().recip(), (x / Self::WIDTH).tanh());
+            Self::HEIGHT * s * s * (4.0 * t * t - 2.0 * s * s) / Self::WIDTH.powi(2)
+        }
+    }
+
+    impl Pes for JumpingBarrier {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let [a, b] = Self::BONDS;
+            let mut made = PesDeriv {
+                energy: Vec::with_capacity(n),
+                gradient: (deriv > 0).then(Vec::new),
+                hessian: (deriv > 1).then(Vec::new),
+            };
+            for x in xs.chunks_exact(d) {
+                let along = x[0] / Self::WIDTH;
+                let top = Self::HEIGHT / along.cosh().powi(2);
+                let past = x[0] - Self::AT;
+                let jump = if past > 0.0 { Self::JUMP } else { 0.0 };
+                let bonds = 0.5 * (a * x[1] * x[1] + b * x[2] * x[2]);
+                made.energy.push(top + bonds + jump * past);
+                if let Some(all) = &mut made.gradient {
+                    let slope = -2.0 * top * along.tanh() / Self::WIDTH + jump;
+                    let mut gradient = [slope, a * x[1], b * x[2]];
+                    add_noise(x, &mut gradient, self.noise, self.seed);
+                    all.extend(gradient);
+                }
+                if let Some(all) = &mut made.hessian {
+                    all.extend([Self::curvature(x[0]), 0.0, 0.0, 0.0, a, 0.0, 0.0, 0.0, b]);
+                }
+            }
+            made
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let [a, b] = Self::BONDS;
+            Ok(DirectionalProduct {
+                value: vec![Self::curvature(x[0]) * v[0], a * v[1], b * v[2]],
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 1,
+                scale: 0.0,
+            })
+        }
+    }
+
+    /// The force jumps by 80 times its noise. A finer grid then leaves less of the
+    /// last cosines than noise alone does, and the search did not find the noise.
+    #[test]
+    fn noise_is_found_beside_a_jump_of_the_force() {
+        let x_ts = [0.0; 3];
+        let system = ColdSystem {
+            masses: &[3.645777e5; 3],
+            x_ts: &x_ts,
+            e_ts: JumpingBarrier::HEIGHT,
+            molecule: false,
+            periodic: false,
+        };
+        let rate = |noise: f64, seed: u32| {
+            let mut barrier = JumpingBarrier { noise, seed };
+            let beta = 1.0 / (KB_DEFAULT * 418.7);
+            cold_ln_kappa_with_options(&mut barrier, &system, beta, ColdOptions::default())
+        };
+        let clean = rate(0.0, 0).expect("rate");
+        assert_eq!(clean.measured_noise, None);
+        let mut found_noise = 0;
+        for seed in 0..20 {
+            let found = rate(1.9e-7, seed).unwrap_or_else(|error| panic!("draw {seed}: {error}"));
+            let error = (found.log_kappa - clean.log_kappa).abs();
+            assert!(
+                error <= found.bar,
+                "draw {seed}: {error:e}, bar {:e}",
+                found.bar
+            );
+            found_noise += usize::from(found.measured_noise.is_some());
+        }
+        // Some searches end before noise stops them.
+        assert!(found_noise >= 12, "{found_noise} of 20 draws");
     }
 }

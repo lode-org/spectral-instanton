@@ -317,6 +317,7 @@ mod tests {
             certify: CertifyOptions {
                 strict,
                 jacobi_flow: false,
+                feast_hill: false,
             },
             ..ColdOptions::default()
         }

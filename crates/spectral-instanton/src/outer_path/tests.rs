@@ -137,6 +137,123 @@ fn only_a_mode_that_goes_soft_is_held() {
     hold(&mut [], &[]);
 }
 
+/// The bond that the products make has a frequency there that nothing at the saddle has.
+#[test]
+fn a_bond_of_the_products_does_not_raise_the_saddle() {
+    let station = Station {
+        s: 0.0,
+        energy: 0.0,
+        slope: 0.0,
+        curvature: 0.0,
+        zero_point: 0.0,
+        doubt: 0.0,
+        held: 0.0,
+        dips: 0.0,
+        rotation: 0.0,
+    };
+    let mut stations = vec![station; 3];
+    hold(
+        &mut stations,
+        &[vec![3.0, 2.0], vec![3.2, 1.0], vec![4.4, 3.0]],
+    );
+    let held: Vec<f64> = stations.iter().map(|one| one.held).collect();
+    assert_eq!(held, [0.0, 0.5, 0.0]);
+    assert!(stations.iter().all(|one| one.dips == 0.0));
+}
+
+/// A barrier along a curve that bends next to the saddle, with a stiff mode across it:
+/// `V = f(x) + w² (y - g(x))²/2` with `g = bend·width²·tanh²(x/width)`.
+struct Curve {
+    height: f64,
+    width: f64,
+    stiff: f64,
+    bend: f64,
+}
+
+impl Curve {
+    fn at(&self, x: f64, y: f64) -> (f64, [f64; 2], [f64; 3]) {
+        let z = x / self.width;
+        let (tanh, square) = (z.tanh(), z.cosh().powi(-2));
+        let (scale, k) = (self.bend * self.width, self.stiff * self.stiff);
+        let off = y - scale * self.width * tanh * tanh;
+        let turn = 2.0 * scale * tanh * square;
+        let more = 2.0 * self.bend * square * (square - 2.0 * tanh * tanh);
+        (
+            self.height * square + 0.5 * k * off * off,
+            [
+                -2.0 * self.height * square * tanh / self.width - k * off * turn,
+                k * off,
+            ],
+            [
+                self.height * square * (6.0 * tanh * tanh - 2.0) / (self.width * self.width)
+                    + k * (turn * turn - off * more),
+                -k * turn,
+                k,
+            ],
+        )
+    }
+}
+
+impl Pes for Curve {
+    fn evaluate(&mut self, points: &[f64], _: usize, _: usize, order: u8) -> PesDeriv {
+        let all: Vec<_> = points.chunks(2).map(|q| self.at(q[0], q[1])).collect();
+        PesDeriv {
+            energy: all.iter().map(|one| one.0).collect(),
+            gradient: (order >= 1).then(|| all.iter().flat_map(|one| one.1).collect()),
+            hessian: (order >= 2).then(|| {
+                all.iter()
+                    .flat_map(|one| [one.2[0], one.2[1], one.2[1], one.2[2]])
+                    .collect()
+            }),
+        }
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let h = self.at(x[0], x[1]).2;
+        Ok(vec![h[0] * v[0] + h[1] * v[1], h[1] * v[0] + h[2] * v[1]])
+    }
+}
+
+/// Across the curve the frequency is `w √(1 + g'²)`. A direction beside the curve mixes it
+/// with the motion along the path.
+#[test]
+fn the_first_steps_follow_a_path_that_bends() {
+    let mut pes = Curve {
+        height: 0.018,
+        width: 30.0,
+        stiff: 0.0154,
+        bend: 0.015,
+    };
+    let system = ColdSystem {
+        masses: &[1.0, 1.0],
+        x_ts: &[0.0, 0.0],
+        e_ts: 0.018,
+        molecule: false,
+        periodic: false,
+    };
+    let scale = Scale {
+        level: 0.5 * 0.0154,
+        quantum: 5.0e-4,
+        width: 30.0,
+    };
+    for sign in [1.0, -1.0] {
+        let side =
+            walk(&mut pes, &system, ExternalMotion::None, &[sign, 0.0], scale).expect("path");
+        for station in &side.stations {
+            // The energy along the valley tells where on the curve the station is.
+            let z = (pes.height / station.energy).sqrt().max(1.0).acosh();
+            let turn = 2.0 * pes.bend * pes.width * z.tanh() * z.cosh().powi(-2);
+            let across = pes.stiff * (1.0 + turn * turn).sqrt();
+            let miss = station.zero_point / (0.5 * across) - 1.0;
+            assert!(miss.abs() < 0.01, "{sign} {} {miss}", station.s);
+        }
+    }
+}
+
 /// Rotations that average every polynomial of the fifth degree over the sphere.
 #[test]
 fn the_rotations_of_the_icosahedron_average_over_all_orientations() {

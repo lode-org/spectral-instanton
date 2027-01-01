@@ -116,7 +116,7 @@ pub(super) struct Well {
 /// crossing of the diabatic potentials, where the dividing surface has its centre.
 #[derive(Clone, Copy)]
 pub(super) struct Reduced<'a> {
-    model: &'a dyn GeneralizedNaModel,
+    pub(super) model: &'a dyn GeneralizedNaModel,
     beta: f64,
     /// Length unit in the units of the model.
     pub(super) length: f64,
@@ -249,15 +249,6 @@ impl<'a> Reduced<'a> {
         })
     }
 
-    /// Smallest value of the product potential within twice the distance between the guesses
-    /// for the wells, in steps of a twentieth. A repulsive potential has no minimum.
-    pub(super) fn lowest_product(&self) -> f64 {
-        let step = 0.05 * self.span();
-        (0..=FARTHEST_WELL)
-            .map(|i| self.states(self.wells[1] + i as f64 * step)[1][0])
-            .fold(f64::INFINITY, f64::min)
-    }
-
     /// Frequency of the wells when both are closed, the larger one of the two.
     ///
     /// A well is closed when its potential is above the crossing at the distance between the
@@ -271,6 +262,28 @@ impl<'a> Reduced<'a> {
         }
         let stiffness = self.states(reactant)[0][2].max(self.states(product)[1][2]);
         (stiffness > 0.0).then(|| stiffness.sqrt())
+    }
+
+    /// Energy of the reactant minimum above the product minimum.
+    pub(super) fn bias(&self) -> f64 {
+        let [reactant, product] = self.wells;
+        self.states(reactant)[0][0] - self.states(product)[1][0]
+    }
+
+    /// Smallest value of the product potential within twice the distance between the guesses
+    /// for the wells, in steps of a twentieth. A repulsive potential has no minimum.
+    pub(super) fn lowest_product(&self) -> f64 {
+        let step = 0.05 * self.span();
+        (0..=FARTHEST_WELL)
+            .map(|i| self.states(self.wells[1] + i as f64 * step)[1][0])
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Energy of the crossing of the diabatic potentials above the higher of the two wells.
+    pub(super) fn barrier(&self) -> f64 {
+        let crossing = self.crossing(self.wells[0], self.wells[1]);
+        let [reactant, product] = [0, 1].map(|state| self.states(self.wells[state])[state][0]);
+        self.states(crossing)[0][0] - reactant.max(product)
     }
 
     /// Value, first and second derivative of both diabatic potentials.

@@ -50,6 +50,7 @@ use crate::orbit_hessians::{self, LastOrbit, Missed};
 use crate::pes::{measured_hessians, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
+use crate::sector_det::{self, SectorOptions};
 
 /// Points at first. The even points of a level are the level before.
 const FIRST_POINTS: usize = 9;
@@ -208,14 +209,34 @@ fn converged<P: Pes>(
     // One type for every surface, so that the solver is compiled once for them.
     let mut surface: &mut dyn Pes = pes;
     let session = RefCell::new(Session::new(&mut surface, system.masses));
-    let refused = match on_points(&session, system, beta, options, start, most, &mut observe) {
-        Err(error) if most.is_none() && session.borrow().has_orbit() => error,
-        found => return found,
-    };
+    let (refused, wide) =
+        match on_points(&session, system, beta, options, start, most, &mut observe) {
+            Err(error) if most.is_none() && session.borrow().has_orbit() => (error, None),
+            Err(error) => return Err(error),
+            Ok(found) => {
+                // The bar has room for the scatter of products with different steps, too. One step
+                // leaves less, where a shorter one fits the whole orbit.
+                let quiet = SectorOptions {
+                    noisy_forces: found.rate.force_noise.is_some(),
+                    ..Default::default()
+                };
+                let limit = quiet.noise_limit();
+                match sector_det::within_noise_limit(found.rate.det_levels, found.noise, limit) {
+                    Err(error)
+                        if most.is_some() || session.borrow_mut().shorten_a_mixed_step()? =>
+                    {
+                        return Err(error);
+                    }
+                    // A jump of the curvature passes for noise in the fit, but not on the surface.
+                    Err(error) => (error, Some(found)),
+                    Ok(_) => return Ok(found),
+                }
+            }
+        };
     // Products with different steps scatter in the Hessians, and would in the
     // direct determinant. The row starts again when the step became shorter.
     let scatters = refused.has_no_series() || refused.is_product_noise();
-    if scatters && session.borrow_mut().surface.shorten_a_mixed_step()? {
+    if scatters && session.borrow_mut().shorten_a_mixed_step()? {
         return Err(refused);
     }
     let (nodes, products) = {
@@ -225,7 +246,7 @@ fn converged<P: Pes>(
         (session.fit.points(), session.determinant_products)
     };
     let mut pass = options.reborrow(false);
-    let mut rate = rate_from_or_found(
+    let direct = rate_from_or_found(
         &mut Interpolating(&session),
         system,
         beta,
@@ -236,7 +257,16 @@ fn converged<P: Pes>(
             session.borrow_mut().leave_the_record();
             Ok(())
         },
-    )?;
+    );
+    let mut rate = match (direct, wide) {
+        (Ok(rate), Some(mut found)) if found.rate.bar <= rate.bar => {
+            found.rate.det_hvps += rate.det_hvps;
+            found.rate.hvps += rate.det_hvps;
+            return Ok(found);
+        }
+        (Err(SiError::Sector(_)), Some(found)) => return Ok(found),
+        (direct, _) => direct?,
+    };
     rate.det_hvps += products;
     rate.hvps += products;
     Ok(InterpolatedRate {
@@ -576,7 +606,8 @@ pub(crate) fn chebyshev_lobatto(count: usize) -> Vec<f64> {
 
 /// Equal cells of mass-weighted length along the orbit from one turning point
 /// to the other.
-struct Path {
+#[derive(Clone)]
+pub(crate) struct Path {
     roots: Vec<f64>,
     /// Mass-weighted positions of the cell ends, `(cells + 1) × d`.
     ends: Vec<f64>,
@@ -584,6 +615,20 @@ struct Path {
 }
 
 impl Path {
+    pub(crate) fn of_orbit(
+        roots: &[f64],
+        coeff: &[f64],
+        k_count: usize,
+        map: ChirpMap,
+    ) -> Result<Self, SiError> {
+        Self::new(roots, coeff, k_count, map, LENGTH_SAMPLES, PATH_CELLS)
+    }
+
+    /// Mass-weighted length of the path.
+    pub(crate) fn length(&self) -> f64 {
+        self.cell * self.cells() as f64
+    }
+
     fn new(
         roots: &[f64],
         coeff: &[f64],
@@ -643,7 +688,7 @@ impl Path {
     }
 
     /// The geometry at `u`, which runs over the length of the path as `[-1, 1]`.
-    fn position(&self, u: f64) -> Vec<f64> {
+    pub(crate) fn position(&self, u: f64) -> Vec<f64> {
         let cells = self.cells();
         let along = (0.5 * (u + 1.0) * cells as f64).clamp(0.0, cells as f64);
         let cell = (along as usize).min(cells - 1);
@@ -660,6 +705,25 @@ impl Path {
     /// so a geometry past a turning point has a place beyond `[-1, 1]`. `None`
     /// for a geometry farther from the path than one cell.
     fn locate(&self, x: &[f64]) -> Option<f64> {
+        let cells = self.cells() as f64;
+        let (place, across, squared) = self.project(x)?;
+        let past = place < 0.0 || place > cells;
+        let near = squared <= 4.0 * self.cell * self.cell;
+        if !(across <= self.cell * self.cell && (near || past)) {
+            return None;
+        }
+        Some(2.0 * place / cells - 1.0)
+    }
+
+    /// The place on the path next to `x`, from -1 to 1.
+    pub(crate) fn nearest(&self, x: &[f64]) -> Option<f64> {
+        let (place, _, _) = self.project(x)?;
+        Some((2.0 * place / self.cells() as f64 - 1.0).clamp(-1.0, 1.0))
+    }
+
+    /// The place next to `x` in cells from the start, with the squared distances
+    /// to the path and to its nearest cell end.
+    fn project(&self, x: &[f64]) -> Option<(f64, f64, f64)> {
         let point: Vec<f64> = x
             .iter()
             .zip(&self.roots)
@@ -688,12 +752,7 @@ impl Path {
         }
         let across = squared - along * along / chord;
         let place = nearest as f64 + (high - low) as f64 * along / chord;
-        let past = place < 0.0 || place > cells as f64;
-        let near = squared <= 4.0 * self.cell * self.cell;
-        if !(across <= self.cell * self.cell && (near || past)) {
-            return None;
-        }
-        Some(2.0 * place / cells as f64 - 1.0)
+        Some((place, across, squared))
     }
 }
 
@@ -764,6 +823,75 @@ impl HessianTable {
             .chunks_exact(cardinals.len())
             .map(|entry| dot2(entry, &cardinals))
             .collect())
+    }
+}
+
+/// Degree of the polynomials that [`ScatteredTable`] blends.
+const BLENDED: usize = 3;
+
+/// Places of a [`ScatteredTable`] closer than this are one.
+const SAME_PLACE: f64 = 1e-4;
+
+/// Matrices known at any places of `[-1, 1]`, with the rational interpolant of
+/// Floater and Hormann, Numer. Math. 107, 315 (2007), between them. It is smooth
+/// and has no poles. A polynomial through all places would swing where they are
+/// not Chebyshev points. Beyond the ends the matrices are constant.
+pub(crate) struct ScatteredTable {
+    places: Vec<f64>,
+    weights: Vec<f64>,
+    matrices: Vec<Vec<f64>>,
+}
+
+impl ScatteredTable {
+    pub(crate) fn new(mut known: Vec<(f64, Vec<f64>)>) -> Result<Self, SiError> {
+        if known.is_empty() || known.iter().any(|(place, _)| !place.is_finite()) {
+            return Err(SiError::value("a table needs finite places"));
+        }
+        known.sort_by(|a, b| a.0.total_cmp(&b.0));
+        known.dedup_by(|a, b| a.0 - b.0 < SAME_PLACE);
+        let (places, matrices): (Vec<f64>, Vec<Vec<f64>>) = known.into_iter().unzip();
+        let last = places.len() - 1;
+        let degree = BLENDED.min(last);
+        let weights = (0..=last)
+            .map(|k| {
+                let sum: f64 = (k.saturating_sub(degree)..=k.min(last - degree))
+                    .map(|first| {
+                        (first..=first + degree)
+                            .filter(|&j| j != k)
+                            .map(|j| 1.0 / (places[k] - places[j]).abs())
+                            .product::<f64>()
+                    })
+                    .sum();
+                if k % 2 == 0 {
+                    sum
+                } else {
+                    -sum
+                }
+            })
+            .collect();
+        Ok(Self {
+            places,
+            weights,
+            matrices,
+        })
+    }
+
+    pub(crate) fn at(&self, place: f64) -> Vec<f64> {
+        let place = place.clamp(self.places[0], self.places[self.places.len() - 1]);
+        if let Some(k) = self.places.iter().position(|&known| known == place) {
+            return self.matrices[k].clone();
+        }
+        let shares: Vec<f64> = (self.places.iter().zip(&self.weights))
+            .map(|(known, weight)| weight / (place - known))
+            .collect();
+        let whole: f64 = shares.iter().sum();
+        let mut out = vec![0.0; self.matrices[0].len()];
+        for (share, matrix) in shares.iter().zip(&self.matrices) {
+            for (sum, value) in out.iter_mut().zip(matrix) {
+                *sum += share / whole * value;
+            }
+        }
+        out
     }
 }
 
@@ -1183,6 +1311,16 @@ impl<'p, P: Pes> Session<'p, P> {
         self.path.is_some() && !self.surface_refused
     }
 
+    /// [`Pes::shorten_a_mixed_step`], for which the surface sees the orbit first. A shorter
+    /// step does not help where the surface jumps there.
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        if let Some(path) = &self.path {
+            let at = |angle: f64| path.position(-angle.cos());
+            self.surface.check_orbit(&at)?;
+        }
+        self.surface.shorten_a_mixed_step()
+    }
+
     /// Whether the fit answers for the determinant.
     fn fitted(&self) -> bool {
         self.on_orbit && !self.direct
@@ -1349,6 +1487,15 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         self.0.borrow_mut().surface.check_orbit(at)
     }
 
+    /// Only for the direct determinant. The caller asks for the one from the fit.
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        let session = &mut *self.0.borrow_mut();
+        if !session.asks_directly() {
+            return Ok(false);
+        }
+        session.shorten_a_mixed_step()
+    }
+
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         let asked = question(deriv, [n_geom, n_dof], [xs, &[]]);
         let answer = self.0.borrow_mut().answer(asked, |surface| {
@@ -1441,6 +1588,10 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
             return session.surface.redraw_noise(draw);
         }
         session.on_orbit && session.priced && session.fit.redraw(draw).unwrap_or(false)
+    }
+
+    fn product_step(&self) -> Option<f64> {
+        self.0.borrow().surface.product_step()
     }
 
     fn product_noise(&self) -> Option<f64> {
@@ -1641,6 +1792,33 @@ mod tests {
             periodic: false,
         };
         run(&system, 1.0 / (KB_DEFAULT * 150.0))
+    }
+
+    #[test]
+    fn a_scattered_table_keeps_cubics_and_stays_calm_off_chebyshev_points() {
+        let cubic = |u: f64| 1.0 + u * (0.5 - u * (2.0 - 3.0 * u));
+        let table = ScatteredTable::new(
+            [0.3, -1.0, 0.31, 1.0, -0.4, 0.8, 0.3]
+                .map(|u| (u, vec![cubic(u)]))
+                .to_vec(),
+        )
+        .expect("table");
+        for step in 0..=40 {
+            let u = f64::from(step) / 20.0 - 1.0;
+            assert!((table.at(u)[0] - cubic(u)).abs() < 1e-12, "{u}");
+        }
+        // Equal steps, where the polynomial through all places swings to 60.
+        let runge = |u: f64| 1.0 / (1.0 + 25.0 * u * u);
+        let equal = (0..=20).map(|k| f64::from(k) / 10.0 - 1.0);
+        let table =
+            ScatteredTable::new(equal.map(|u| (u, vec![runge(u)])).collect()).expect("table");
+        for step in 0..=200 {
+            let u = f64::from(step) / 100.0 - 1.0;
+            assert!((table.at(u)[0] - runge(u)).abs() < 5e-3, "{u}");
+        }
+        let single = ScatteredTable::new(vec![(0.2, vec![4.0])]).expect("table");
+        assert_eq!(single.at(-1.0), vec![4.0]);
+        assert!(ScatteredTable::new(Vec::new()).is_err());
     }
 
     #[test]
@@ -1845,17 +2023,22 @@ mod tests {
     }
 
     #[test]
-    fn noise_above_its_limit_is_refused() {
+    fn noise_far_above_the_target_is_in_the_bar() {
         proton(|system, beta| {
-            let mut surface = Noisy {
-                well: CoupledWell::new(1.0),
-                size: 1.0e-3,
-                seed: 1,
+            let rate = |size: f64| {
+                let mut surface = Noisy {
+                    well: CoupledWell::new(1.0),
+                    size,
+                    seed: 1,
+                };
+                cold_ln_kappa_interpolated(&mut surface, system, beta, ColdOptions::default())
+                    .expect("interpolated rate")
+                    .rate
             };
-            let refused =
-                cold_ln_kappa_interpolated(&mut surface, system, beta, ColdOptions::default());
-            let refused = refused.expect_err("too much noise").to_string();
-            assert!(refused.contains("product_noise"), "{refused}");
+            let (quiet, noisy) = (rate(0.0), rate(1.0e-3));
+            let error = (noisy.log_kappa - quiet.log_kappa).abs();
+            assert!(error < noisy.bar, "{error:e} {:e}", noisy.bar);
+            assert!(noisy.bar > 100.0 * quiet.bar, "{:e}", noisy.bar);
         });
     }
 
@@ -1886,6 +2069,7 @@ mod tests {
                 certify: CertifyOptions {
                     strict: true,
                     jacobi_flow: false,
+                    feast_hill: false,
                 },
                 ..ColdOptions::default()
             };
@@ -2195,6 +2379,7 @@ mod tests {
             certify: CertifyOptions {
                 strict: true,
                 jacobi_flow: false,
+                feast_hill: false,
             },
             ..ColdOptions::default()
         };

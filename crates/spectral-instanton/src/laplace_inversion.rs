@@ -197,10 +197,12 @@ impl AtEnergy {
     /// The transform of `F` multiplied by a factor that changes little over the interval.
     /// `log_factors` are its logarithms at [`Self::betas`], without an error.
     pub fn with(&self, log_factors: [f64; INTERVALS + 1]) -> Option<Self> {
-        let samples = std::array::from_fn(|j| ThermalLog {
-            log: self.values[j] + log_factors[j],
-            error: 0.0,
-        });
+        self.of(std::array::from_fn(|j| self.values[j] + log_factors[j]))
+    }
+
+    /// The transform of a function close to `F`, from its logarithms at [`Self::betas`].
+    pub fn of(&self, logs: [f64; INTERVALS + 1]) -> Option<Self> {
+        let samples = logs.map(|log| ThermalLog { log, error: 0.0 });
         let found = descend(self.interval, self.energy, &samples).ok()?;
         found.log.is_finite().then_some(found)
     }

@@ -324,7 +324,7 @@ fn ta_h_gpaw_pw91_serial_ladder() {
     let status = Command::new("rustup")
         .args([
             "run",
-            "1.89.0",
+            "1.91.1",
             "cargo",
             "run",
             "--offline",

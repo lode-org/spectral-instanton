@@ -5,7 +5,7 @@
 Prerequisites for the two analytic examples (Eckart and proton):
 
 - Linux on x86-64, and a Rust toolchain through rustup. The crate pins Rust
-  1.89.0 in `rust-toolchain.toml`; rustup installs it on first use.
+  1.91.1 in `rust-toolchain.toml`; rustup installs it on first use.
 - A system LAPACK and BLAS (`liblapack-dev libblas-dev` on Debian or
   Ubuntu), a C compiler, CMake, and `git`.
 - Network access on the first build, for the dependencies from crates.io.
@@ -112,6 +112,7 @@ standard error. The first command prints this report on standard output
       "ln_kappa": 8.16139185809867,
       "orbit": {
         "cosines": 48,
+        "meeting": null,
         "morse_index": null,
         "newton_steps": 15,
         "rejected_steps": 0,
@@ -197,6 +198,7 @@ standard error. The first command prints this report on standard output
       "ln_kappa": 17.958659304044595,
       "orbit": {
         "cosines": 96,
+        "meeting": null,
         "morse_index": null,
         "newton_steps": 19,
         "rejected_steps": 0,
@@ -412,11 +414,30 @@ the reason.
 Any rgpot engine that implements the registered generic engine ABI can
 replace xtb by changing only `pes.engine` and `pes.config`.
 
+## Optional: a rate from few forces and Hessians
+
+**Needs:** the C library of [gpridge](https://github.com/TheochemUI/gpridge)
+2.0.0 to 2.2.0, and the H + CH4 surface of the section above. Set
+`surrogate.library` in the configuration to the path of the gpridge library.
+It is loaded when the run starts, so the crate needs no feature.
+
+```sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/h-ch4-cbe-surrogate.toml
+```
+
+The orbit and its determinant are solved on a Gaussian process that learns
+forces and Hessians, for surfaces where each of them is expensive. This run
+asks for 27 forces and 10 Hessians. `target` is the largest accepted error of
+`ln κ`. The row is `uncertain` and the run ends with exit status 3, because the
+error of the formula is not in it. The page `docs/orgmode/config.org` describes
+both settings.
+
 ## Optional: gpridge curvature
 
 **Needs:** the crate built with `--features gpridge`, and the gpridge C API
-shared library (`libgpr_optim.so`), which is a separate project and is not
-built or fetched by this repository.
+shared library (`libgpridge.so`) of version 1.0.0 to 2.2.0, which is a
+separate project and is not built or fetched by this repository.
 
 ```sh
 cargo build --release --bin spectral-instanton --features gpridge

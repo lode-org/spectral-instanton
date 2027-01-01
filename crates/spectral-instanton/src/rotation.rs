@@ -47,6 +47,7 @@ use crate::bend::{beside, cosines_of, dot, gram, orthonormal, Ring, Steps, NEAR_
 use crate::cbe_ring::{Factor, Sector};
 use crate::dual::Dual;
 use crate::error::SiError;
+use crate::held_action::{self, Place, Slopes};
 use crate::orbit_file::CosineOrbit;
 use crate::pes::Pes;
 use crate::quad::gauss_jacobi_rule;
@@ -138,7 +139,8 @@ pub enum RotationOrbit {
 
 /// Parts of the error bar of [`RotationRate::log_kappa`].
 ///
-/// `gaussian` is the stopping bar of the Gaussian rate. Every other part is
+/// `gaussian` is the stopping bar of the Gaussian rate, without a jump of the energy
+/// between the saddle and a turned orbit, which `energies` has. Every other part is
 /// an estimate, not a bound.
 #[derive(Clone, Copy, Debug)]
 pub struct RotationBar {
@@ -156,12 +158,15 @@ pub struct RotationBar {
     /// Share of the paths that wind once around the circle in a free turn.
     /// The integral leaves them out.
     pub winding: f64,
+    /// Change when the action at each angle comes from the forces and not from the
+    /// energies. A surface whose energy jumps at some angle has a large one.
+    pub energies: f64,
 }
 
 impl RotationBar {
     /// Sum of the parts.
     pub fn total(&self) -> f64 {
-        self.gaussian + self.beads + self.angle + self.coordinate + self.winding
+        self.gaussian + self.beads + self.angle + self.coordinate + self.winding + self.energies
     }
 }
 
@@ -590,6 +595,8 @@ struct Circle<'r, 'p, P: Pes> {
     /// Share of each bead in the angle.
     share: Vec<f64>,
     held: Vec<Held>,
+    /// Angles where the ring was lost.
+    lost: Vec<f64>,
 }
 
 /// The angle of a ring, its gradient in the distinct beads, and its Hessian,
@@ -623,6 +630,7 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
             turn,
             share,
             held: Vec::new(),
+            lost: Vec::new(),
         };
         let near = turn.direction(&circle.ring.cartesian(&y), circle.ring.d);
         let angle = circle.angle(&y, near).value;
@@ -750,7 +758,7 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
             }
             let shift = -forces[RIGID] / angle.norm;
             multiplier += shift;
-            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest);
+            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest, fresh);
             if largest < 1e-7 || noisy {
                 if self.is_point(&y) {
                     return Err(SiError::runtime(
@@ -904,6 +912,7 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
         let turned = self.rigid(&self.held[0], angle);
         let ceiling = self.lowest() + fall;
         if highest > ceiling && self.ring.gradient(&turned)?.0 > ceiling {
+            self.lost.push(angle);
             return Ok(None);
         }
         Err(SiError::runtime(lost.unwrap_or_default()))
@@ -1003,6 +1012,62 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
         }
         let step = period / angles as f64;
         Ok(log_sum_exp_certified(&logs) + step.ln())
+    }
+
+    /// How much the integral moves when the action at each angle comes from its slope,
+    /// and the misfit of `stable`, the orbit of the Gaussian rate when that is not the
+    /// first ring.
+    fn misfit(&mut self, stable: Option<&[f64]>) -> Result<[f64; 2], SiError> {
+        let period = self.turn.period();
+        let origin = self.origin();
+        let from_origin = |angle: f64| (angle - origin).rem_euclid(period);
+        let slope = 2.0 * self.ring.step;
+        let mut slopes = Vec::with_capacity(3 * self.held.len());
+        for held in &self.held {
+            let at = from_origin(held.angle);
+            for turn in [-1.0, 0.0, 1.0] {
+                slopes.push(Place {
+                    at: at + turn * period,
+                    action: held.action,
+                    slope: slope * held.multiplier,
+                });
+            }
+        }
+        let gaps: Vec<f64> = (self.lost.iter())
+            .flat_map(|angle| [-1.0, 0.0, 1.0].map(|turn| from_origin(*angle) + turn * period))
+            .collect();
+        let slopes = Slopes::new(slopes, &gaps)?;
+        let start = (self.held[0].action, slopes.work(0.0));
+        let misfit = |angle: f64, action: f64| {
+            action - start.0 - (slopes.work(from_origin(angle)) - start.1)
+        };
+        // An angle that a rise of the energy takes out of the integral belongs to the
+        // one that the slopes give. Its other factors were not computed.
+        let factors = (self.held.iter())
+            .filter_map(|held| Some(held.log_weight? + held.action))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let (logs, misfits): (Vec<f64>, Vec<f64>) = self
+            .held
+            .iter()
+            .filter_map(|held| {
+                let log = held.log_weight?;
+                let log = if log.is_finite() {
+                    log
+                } else {
+                    factors - held.action
+                };
+                Some((log, misfit(held.angle, held.action)))
+            })
+            .unzip();
+        let reference = match stable {
+            None => 0.0,
+            Some(y) => {
+                let near = self.turn.direction(&self.ring.cartesian(y), self.ring.d);
+                let angle = self.angle(y, near).value;
+                misfit(angle, self.ring.gradient(y)?.0)
+            }
+        };
+        Ok([held_action::change(&logs, &misfits), reference])
     }
 }
 
@@ -1215,11 +1280,14 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         )));
     }
     let mut circle = Circle::new(&mut ring, &turn, coarse.saddle.clone(), 0.0)?;
+    let stable = coarse.turned.as_ref().map(|(y, _)| y.as_slice());
     let fall = settings.fall;
     let mut angles = 2;
     let mut low = circle.integral(angles, fall)?;
     let (high, change) = loop {
         if 2 * angles > settings.maximum_angles {
+            // No number of angles resolves a step of the energy.
+            held_action::within_limit(circle.misfit(stable)?[0].abs(), beta)?;
             return Err(SiError::runtime(format!(
                 "{angles} angles do not resolve the rotation"
             )));
@@ -1241,6 +1309,8 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
             (least.min(held.action), most.max(held.action))
         });
     let inertia = inertia(&circle);
+    let [moved, of_stable] = circle.misfit(stable)?;
+    held_action::within_limit(moved.abs(), beta)?;
 
     // The end from which the beads count is a matter of how the molecule is
     // written down.
@@ -1297,13 +1367,17 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
     let corrected = gaussian + scale - coarse.log_gaussian + (1.0 + RICHARDSON) * doubling;
     // Action of a free path that turns once around the circle.
     let turning = 2.0 * PI * PI * inertia / beta;
+    let from_saddle = rate.as_ref().map_or(0.0, |rate| rate.from_saddle);
+    let [own_bar, energies] =
+        held_action::beside_orbit(gaussian_bar, from_saddle, &[moved], of_stable, beta)?;
     let bar = RotationBar {
-        gaussian: gaussian_bar,
+        gaussian: own_bar,
         // Two weights of each ring count, each at most `1 + RICHARDSON` times.
         beads: doubling.abs() + 2.0 * (1.0 + RICHARDSON) * noise,
         angle: change,
         coordinate,
         winding: 2.0 * (-turning).exp(),
+        energies,
     };
     let exchange = if turn.symmetry > 1 {
         2.0 * (-turning / (turn.symmetry * turn.symmetry) as f64).exp()

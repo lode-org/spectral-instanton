@@ -6,6 +6,7 @@
 //! rgpot engine has settings for the noise of its forces.
 
 use super::{HvpSource, PesConfig, RateRecord, WorkflowConfig, WorkflowReport};
+use crate::cold::BEND_LEFT_OPEN;
 use crate::error::{DETERMINANT_STALLED, PRODUCT_NOISE};
 use crate::forcegate::WRONG_STATE;
 use crate::SiError;
@@ -75,7 +76,10 @@ impl Remedies {
         let jumps = of(&[JUMPING_ERROR]);
         let bar_only = of(&[THE_DETERMINANT_NEEDS]);
         let advice = [
-            (self.engine && (determinant || of(&[TOO_NOISY])), CONVERGE),
+            (
+                self.engine && (determinant || of(&[TOO_NOISY, BEND_LEFT_OPEN])),
+                CONVERGE,
+            ),
             (self.engine && jumps && !bar_only, CONVERGE_BY),
             (self.engine && jumps && bar_only, CONVERGE_FOR_THE_BAR),
             (self.engine && of(&[WRONG_STATE]), START_AGAIN),
@@ -131,12 +135,15 @@ impl Remedies {
             .chain(&mut bar.above_target)
             .chain(&mut bar.products_failure)
             .chain(&mut bar.force_jump_refusal)
+            .chain(&mut bar.force_error_refusal)
             .chain(row.uniform.iter_mut().flat_map(|part| &mut part.refusal))
             .chain(row.bend.iter_mut().flat_map(|part| &mut part.refusal))
             .chain((row.bend_estimate.iter_mut()).flat_map(|part| &mut part.refusal))
+            .chain((row.soft_direction.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.straightening.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.internal_rotation.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.anharmonic.iter_mut()).flat_map(|part| &mut part.refusal))
+            .chain((row.path_coupling.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.reactant_level.iter_mut()).flat_map(|part| &mut part.refusal));
         for text in texts {
             *text = self.added_to(std::mem::take(text));
@@ -166,13 +173,15 @@ mod tests {
         let noisy = format!("{PRODUCT_NOISE}level=4");
         let stalled = format!("{DETERMINANT_STALLED}level=4");
         let hidden = format!("{TOO_NOISY} to find the saddle");
+        let bent = format!("the orbit is bent, but {BEND_LEFT_OPEN}");
         let accuracy = format!("an error {JUMPING_ERROR}. The accuracy needs less");
         let determinant = format!("an error {JUMPING_ERROR}. {THE_DETERMINANT_NEEDS} less");
         let step = format!("the displacements {STEP_TOO_LONG}");
-        let cases: [(&str, &[&str], &[&str]); 8] = [
+        let cases: [(&str, &[&str], &[&str]); 9] = [
             (&noisy, &[CONVERGE], &[CONVERGE, LARGER_STEP]),
             (&stalled, &[CONVERGE], &[CONVERGE, LARGER_STEP]),
             (&hidden, &[CONVERGE], &[CONVERGE]),
+            (&bent, &[CONVERGE], &[CONVERGE]),
             (&accuracy, &[CONVERGE_BY], &[CONVERGE_BY]),
             (
                 &determinant,

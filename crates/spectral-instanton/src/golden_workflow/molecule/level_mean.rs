@@ -280,9 +280,14 @@ fn mean_with_step(turning: &mut Turning<'_>, beta: f64, step: u32) -> Option<Mea
 
 impl Molecule {
     /// The row of a temperature. Two atoms have the mean over the levels of their bond, with the
-    /// instanton beside it.
+    /// instanton beside it, and a linear molecule from files has [`Self::row_on_bonds`].
     pub fn thermal_row(&self, temperature: f64, coupling: f64) -> GoldenRecord {
-        self.thermal(temperature, coupling).0
+        let other = || self.thermal(temperature, coupling).0;
+        match self.row_on_bonds(temperature, coupling) {
+            Some(Ok(row)) => row,
+            Some(Err(reason)) => other().without_bonds(&reason),
+            None => other(),
+        }
     }
 
     /// The same with the paths of its instanton.

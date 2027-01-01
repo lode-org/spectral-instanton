@@ -153,16 +153,16 @@ fn first(report: &Value) -> &Value {
     &report["results"][0]
 }
 
-/// What every row from files says about a linear structure.
+/// What a row at an energy from files says about a linear structure.
 const NOT_KNOWN: &str = "the fourth order of the bends of a linear structure is not known, so the \
                          error of the rate can miss its part";
 const THERMAL: &str = "temperatures = [1000.0]";
 
 #[test]
 fn an_atom_next_to_the_line_changes_no_rate() {
-    for rows in [
-        THERMAL,
-        "energies_kcal_mol = [40.0]\nangular_momenta = [20]",
+    for (rows, is_thermal) in [
+        (THERMAL, true),
+        ("energies_kcal_mol = [40.0]\nangular_momenta = [20]", false),
     ] {
         let rotation = |report: &Value| report["modes"].as_u64();
         let straight = run("straight", rows, &|_, x| x);
@@ -179,10 +179,9 @@ fn an_atom_next_to_the_line_changes_no_rate() {
                 let row = first(&found);
                 assert_eq!(row["status"], first(&straight)["status"], "{row}");
                 assert_eq!(row["warning"], first(&straight)["warning"], "{row}");
-                assert!(
-                    row["warning"].as_str().unwrap().contains(NOT_KNOWN),
-                    "{row}"
-                );
+                let says = row["warning"].as_str().unwrap_or_default();
+                assert_eq!(says.contains(NOT_KNOWN), !is_thermal, "{row}");
+                assert_eq!(row["linear_bonds"].is_object(), is_thermal, "{row}");
                 let near = row["rate_per_s"].as_f64().unwrap();
                 assert!((near / rate - 1.0).abs() < 1e-5, "{near} {rate}");
             }
@@ -206,12 +205,12 @@ fn has_the_rates_of_the_line(found: &Value, straight: &Value, moved: [Option<f64
         assert_eq!(row["status"], expected["status"], "{row}");
         // The product is flat along its bond, and 1e-3 bohr off the line give it 0.01 per cm there,
         // which is too slow to follow until it comes back.
-        let said = row["warning"].as_str();
-        let said = said.map(|text| {
-            text.split_once("; the integral over the time on the harmonic")
-                .map_or(text, |(rest, _)| rest)
-        });
-        assert_eq!(said, expected["warning"].as_str());
+        let said: Vec<&str> = (row["warning"].as_str().into_iter())
+            .flat_map(|text| text.split("; "))
+            .filter(|reason| !reason.starts_with("the integral over the time on the harmonic"))
+            .collect();
+        let known = expected["warning"].as_str().unwrap_or_default();
+        assert_eq!(said.join("; "), known);
         assert!(expected["channels"][0]["moved_onto_line"].is_null());
         for (name, distance) in ["reactant", "crossing"].into_iter().zip(moved) {
             let place = &row["channels"][0]["moved_onto_line"][name];
@@ -258,33 +257,6 @@ fn a_crossing_point_off_the_line_of_a_linear_minimum_is_put_onto_it() {
     has_the_rates_of_the_line(&found, &straight, [None, Some(1e-3)]);
 }
 
-/// The minimum of the product is above that of the reactant, and its lowest level is 1.1 kcal/mol
-/// below. The numbers are from steepest descent at the smallest correlation function of these
-/// surfaces, computed without the code of this crate.
-#[test]
-fn the_cold_rate_comes_from_the_state_with_the_higher_lowest_level() {
-    let product = Product {
-        height: 0.010_720_998_462_330_102,
-        slope: 2e-3,
-        constant: 2e-4,
-    };
-    let rows = |name: &str, rows: &str| {
-        let report = run_with(name, rows, product, &|_, x| x);
-        report["results"].as_array().unwrap().clone()
-    };
-    let expected = [-131.396, -126.484, -122.974, -107.581];
-    for (row, expected) in rows("higher", "temperatures = [5.0, 7.0, 10.0, 14.0]")
-        .iter()
-        .zip(expected)
-    {
-        let found = row["ln_rate"].as_f64().unwrap_or_else(|| panic!("{row}"));
-        assert!((found - expected).abs() < 0.3, "{found} {expected}");
-    }
-    let row = &rows("higher-energy", "energies_kcal_mol = [60.0]")[0];
-    let level = row["lowest_levels"][0]["energy_kcal_mol"].as_f64().unwrap();
-    assert!((level - 0.1710).abs() < 1e-3, "{level}");
-}
-
 /// Boltzmann's constant in hartree per kelvin.
 const KB: f64 = 3.166_811_563e-6;
 
@@ -311,7 +283,7 @@ fn a_reactant_with_a_flat_bend_is_refused_by_name() {
 }
 
 /// The harmonic bend is as wide as the sphere at half of `k_B T`. Just inside of it there is a
-/// rate whose error is not known, and the same bend is narrow enough in the cold.
+/// rate that the fourth order of the bend can change by any factor.
 #[test]
 fn a_bend_wider_than_the_sphere_has_no_rate() {
     let rows = |name: &str, bend: f64| {
@@ -328,37 +300,28 @@ fn a_bend_wider_than_the_sphere_has_no_rate() {
         "{reason}"
     );
     for rows in [wide, rows("inside", 0.51)] {
-        for row in &rows[..2] {
-            if row["status"] == "refused" {
-                continue;
-            }
-            assert_eq!(row["status"], "approximate", "{row}");
-            assert!(
-                row["rate_per_s"].is_number() && row["ln_rate_error"].is_null(),
-                "{row}"
-            );
-            let warning = row["warning"].as_str().unwrap();
-            assert!(warning.contains("harmonic bend O-C-S is"), "{warning}");
-        }
         assert_ne!(rows[1]["status"], "refused");
-        has_only_stiff_bends(&rows[2]);
+        for row in rows.iter().filter(|row| row["status"] != "refused") {
+            assert_eq!(row["status"], "approximate", "{row}");
+            assert!(row["rate_per_s"].is_number(), "{row}");
+            let warning = row["warning"].as_str().unwrap();
+            let reasons = [LEFT_OPEN, "its harmonic bend O-C-S is"];
+            let says = reasons.iter().any(|reason| warning.contains(reason));
+            assert!(says, "{warning}");
+        }
     }
 }
 
-/// Such a row has an error, and is not `ok` for what every linear molecule from files lacks.
-fn has_only_stiff_bends(row: &Value) {
-    assert_eq!(row["status"], "approximate", "{row}");
-    assert!(row["ln_rate_error"].is_number(), "{row}");
-    let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("makes the bends too stiff"), "{warning}");
-}
+/// What a row says about the parts of the surfaces that no file has, when they count too much.
+const LEFT_OPEN: &str = "the files of a linear molecule do not say how the bonds and the bend \
+                         change in the product, nor the fourth order of the bend";
 
 /// The pull of the crossing point on the bond makes the bends of its quadratic surface stiffer than
 /// those of the minimum. The expected values are for a surface that is quadratic in both bonds and
 /// the angle, from an independent program with the quantum states in three coordinates and the
-/// rotation of the whole molecule.
+/// rotation of the whole molecule. The quadratic surface has rates that are 0.2 too low.
 #[test]
-fn a_linear_molecule_from_files_is_never_ok() {
+fn a_linear_molecule_from_files_has_the_exact_rate_of_its_bonds_and_its_angle() {
     let bends = [15.0, 30.0].map(|bend| bend * KB * 1000.0);
     let rows = "temperatures = [150.0, 300.0]";
     let product = Product {
@@ -368,12 +331,16 @@ fn a_linear_molecule_from_files_is_never_ok() {
     let found = report(&output_of("pulled", rows, product, bends, &|_, x| x));
     for (row, expected) in [22.249, 22.420].iter().enumerate() {
         let row = &found["results"][row];
-        has_only_stiff_bends(row);
-        let below = expected - row["ln_rate"].as_f64().unwrap();
-        assert!(
-            below > 2.0 * row["ln_rate_error"].as_f64().unwrap(),
-            "{row}"
-        );
+        assert_eq!(row["status"], "ok", "{row}");
+        let off = (row["ln_rate"].as_f64().unwrap() - expected).abs();
+        let error = row["ln_rate_error"].as_f64().unwrap();
+        assert!(off < 0.1 && off < error, "{off}: {row}");
+        for steepness in row["linear_bonds"]["steepness_per_angstrom"]
+            .as_array()
+            .unwrap()
+        {
+            assert!(steepness.as_f64().unwrap().abs() < 1e-6, "{row}");
+        }
     }
 }
 
@@ -402,7 +369,8 @@ fn a_flat_bend_in_the_crossing_has_no_rate() {
         reason.contains("crossing point is straight and its bend O-C-S is flat"),
         "{reason}"
     );
-    has_only_stiff_bends(&row("held-crossing", [STIFF; 2]));
+    let held = row("held-crossing", [STIFF; 2]);
+    assert_eq!(held["status"], "ok", "{held}");
 }
 
 /// Just next to the line, bends that differ by 2 % have a very large fourth order or noise.

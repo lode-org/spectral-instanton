@@ -77,7 +77,7 @@ pub use fixed_energy::EnergyRecord;
 pub use lowest_levels::{SharpLevel, SmoothPart};
 use fixed_energy::FixedEnergy;
 pub use molecule::{
-    ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, StatesSource,
+    ChannelRecord, EngineConfig, LevelMeanRecord, LinearBondsRecord, MoleculeSummary, StatesSource,
     StraightLevelsRecord, SurfaceFitRecord, SurfacesConfig,
 };
 pub use fourth_order::FourthOrders;
@@ -783,6 +783,10 @@ pub struct GoldenRecord {
     /// The instanton beside the rate of a straight molecule of three atoms from its levels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub straight_levels: Option<StraightLevelsRecord>,
+    /// For a linear molecule of three atoms from files, the surfaces in its bonds and its angle that
+    /// have the rate, and what the files leave open in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linear_bonds: Option<LinearBondsRecord>,
     /// What the rate leaves out, for the states of a potlibc surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<ReachRecord>,
@@ -1222,6 +1226,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         level_mean: None,
         ln_rate_range: None,
         straight_levels: None,
+        linear_bonds: None,
         target_met: None,
         reach: None,
         state_sum: None,

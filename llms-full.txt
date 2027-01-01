@@ -3205,7 +3205,7 @@ W_2^{\mathrm{dyn}}(E) = \frac{W_2(E)}{1 + \max\bigl(0,\, W_{2,\ddagger} - W_2(E)
 
 * Properties of \(W_2^{\mathrm{dyn}}(E)\)
 1. *Exact through \(O(\hbar^2)\)*: because \(W_{2,\ddagger} - W_2(E) = O(\hbar)\), the denominator only alters \(W_2\) at \(O(\hbar^3)\).
-2. *Zero distortion on parabolic and Eckart barriers*: \(W_2(E)\) is constant (\(0\) on a parabola, \(-\pi^2 / (8\alpha)\) on a symmetric Eckart barrier), so \(W_2^{\mathrm{dyn}}(E) \equiv W_2(E)\) identically at every energy.
+2. *Zero distortion on parabolic and Eckart barriers*: \(W_2(E)\) is constant (\(0\) on a parabola, \(-\pi^2 / (4\alpha)\) on a symmetric Eckart barrier), so \(W_2^{\mathrm{dyn}}(E) \equiv W_2(E)\) identically at every energy.
 3. *Eliminates deep-tunnelling Gaussian overshoot*: on rapidly decaying Gaussian barriers where raw \(W_2(E)\) drifts negative below \(W_{2,\ddagger}\), the conformal/drift Padé denominator cuts deep-tunnelling (\(\rho = 3\)) overshoot by *20.2\(\times\)* at \(\alpha = 12\) (=+11.72%= to =-0.58%=) and *10.9\(\times\)* at \(\alpha = 6\) (=+50.00%= to =+4.57%=).
 
 #+caption: Multisystem Goswami factor accuracy comparing static W_2, linear-Voros damping, and dynamic conformal/drift W_2^dyn across Eckart and Gaussian barriers.

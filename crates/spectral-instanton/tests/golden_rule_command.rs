@@ -958,7 +958,10 @@ fn the_error_at_a_fixed_energy_has_the_exact_rate_at_the_thermal_width() {
         let error = number(row, "ln_error");
         let ratios = values(row, "ratios_to_exact");
         let distance = ratios[0].ln().abs();
-        assert!(distance <= error && error < distance + 0.15, "{row:#}");
+        assert!(
+            error > distance + 0.07 && error < distance + 0.22,
+            "{row:#}"
+        );
         let most = ratios
             .iter()
             .fold(0.0, |most, ratio: &f64| ratio.ln().abs().max(most));
@@ -1063,6 +1066,40 @@ fn a_fixed_energy_can_contain_the_rotation() {
     let states = "reactant_states_per_kcal_mol";
     assert!(number(turning, states) > 100.0 * number(still, states));
     assert!(turning.get("angular_momentum").is_none());
+}
+
+/// Atoms this heavy are classical. The exact rate is the microcanonical integral over the whole
+/// surfaces of the model, from an independent program. The files have their second order only.
+#[test]
+fn the_error_at_a_fixed_energy_holds_what_the_instanton_misses() {
+    let files = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/heavy_triatomic");
+    let config = changed(
+        &format!(
+            r#"
+schema_version = 1
+energies_kcal_mol = [18.455777288065146]
+[system]
+name = "heavy"
+[model]
+kind = "molecule"
+rotation = true
+masses_amu = [1960000.0, 4210000.0, 9473000.0]
+coupling_cm1 = 21.947463136319698
+[model.surfaces]
+kind = "quadratic"
+minimum = "{files}_minimum.json"
+reactant = "{files}_reactant.json"
+product = "{files}_product.json"
+"#
+        ),
+        "heavy-triatomic",
+        &[],
+    );
+    let found = report(&golden_rule(&config, &[]));
+    let row = &found["results"][0];
+    let off = (number(row, "rate_per_s").ln() - 22.923_896).abs();
+    assert_eq!(row["status"], "ok", "{row:#}");
+    assert!(off > 0.03 && off < number(row, "ln_error"), "{row:#}");
 }
 
 /// The exact values are the first pass of the golden rule of these surfaces with the kinetic

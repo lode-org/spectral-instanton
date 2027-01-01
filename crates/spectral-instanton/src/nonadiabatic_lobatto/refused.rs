@@ -5,13 +5,18 @@
 //! something else: every further search that ends on it gives the same refusal. So a search
 //! that meets such a path again is over, and other starts can still lead to other paths.
 //!
+//! On engines a search that finds no path leaves the refusal open, because it can miss one by the
+//! noise or by its few Hessians. On files every step has the exact derivatives. There the search
+//! next to the harmonic path often finds nothing on any mesh, and only another path leaves the
+//! refusal open.
+//!
 //! The memory belongs to one pair of surfaces. A shift of the energy of one of them changes
 //! the paths, and needs a memory of its own.
 
 use rgsafemath_core::blue_norm2;
 
 use super::LobattoGoldenOrbit;
-use crate::error::SiError;
+use crate::error::{GoldenRefusal, SiError};
 
 /// Largest difference of two searches for one path: of its places by the distance between
 /// the hop and the farther turning point, of its split by the period, and of `S / hbar`. Two
@@ -101,6 +106,16 @@ struct Refused {
     elements: usize,
 }
 
+impl Refused {
+    fn of(orbit: &LobattoGoldenOrbit, unstable: [usize; 2], free_cartesian: bool) -> Self {
+        Self {
+            trace: Trace::of(orbit, free_cartesian),
+            unstable,
+            elements: orbit.mesh.shares.iter().map(Vec::len).sum(),
+        }
+    }
+}
+
 /// The paths that were refused so far on one pair of surfaces.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RefusedPaths {
@@ -109,6 +124,8 @@ pub(crate) struct RefusedPaths {
     /// too, and whether any other one failed.
     confirmed: usize,
     open: bool,
+    /// Whether the last failed search ended on such a path.
+    last_confirmed: bool,
     /// Periods at which finer elements do not help, with the refusal.
     settled: Vec<(f64, SiError)>,
 }
@@ -122,11 +139,7 @@ impl RefusedPaths {
         unstable: [usize; 2],
         free_cartesian: bool,
     ) -> bool {
-        self.knows(Refused {
-            trace: Trace::of(orbit, free_cartesian),
-            unstable,
-            elements: orbit.mesh.shares.iter().map(Vec::len).sum(),
-        })
+        self.knows(Refused::of(orbit, unstable, free_cartesian))
     }
 
     fn knows(&mut self, found: Refused) -> bool {
@@ -150,24 +163,60 @@ impl RefusedPaths {
     ) -> Result<T, SiError> {
         let before = self.confirmed;
         let found = search(self);
-        self.open |= found.is_err() && self.confirmed == before;
+        if found.is_err() {
+            self.last_confirmed = self.confirmed > before;
+            self.open |= !self.last_confirmed;
+        }
         found
+    }
+
+    /// The result of one search on files, with the path that it found and why this one has no
+    /// rate. One without a path does not leave the refusal open.
+    pub(super) fn record(
+        &mut self,
+        found: Option<(&LobattoGoldenOrbit, Option<&SiError>)>,
+        free_cartesian: bool,
+    ) {
+        self.ends(found.map(|(orbit, error)| match error {
+            Some(SiError::Golden(GoldenRefusal::OrbitIndex { even, odd })) => {
+                Some(Refused::of(orbit, [*even, *odd], free_cartesian))
+            }
+            _ => None,
+        }));
+    }
+
+    /// [`Self::record`] by the refused path, which is `Some(None)` for a path that is not refused
+    /// for its fluctuations.
+    fn ends(&mut self, found: Option<Option<Refused>>) {
+        let before = self.confirmed;
+        let another = found.is_some();
+        if let Some(refused) = found.flatten() {
+            self.knows(refused);
+        }
+        self.last_confirmed = self.confirmed > before;
+        self.open |= another && !self.last_confirmed;
     }
 
     /// Starts the searches on one mesh.
     pub fn begin(&mut self) {
         self.confirmed = 0;
         self.open = false;
+        self.last_confirmed = false;
     }
 
-    /// Keeps `refusal` for this `period` when every search since [`Self::begin`] confirmed
-    /// that of a coarser mesh. Returns whether it does.
+    /// Keeps `refusal` for this `period` when the last search since [`Self::begin`] confirmed
+    /// that of a coarser mesh and none of them left it open. Returns whether it does.
     pub fn settle(&mut self, period: f64, refusal: &SiError) -> bool {
-        let settles = self.confirmed > 0 && !self.open;
+        let settles = self.last_confirmed && !self.open;
         if settles {
-            self.settled.push((period, refusal.clone()));
+            self.keep(period, refusal);
         }
         settles
+    }
+
+    /// Keeps `refusal` for this `period`, whatever the searches found.
+    pub fn keep(&mut self, period: f64, refusal: &SiError) {
+        self.settled.push((period, refusal.clone()));
     }
 
     /// The refusal at this `period` that finer elements do not change.
@@ -307,5 +356,30 @@ mod tests {
         let failed: Result<(), _> = paths.during(|_| Err(SiError::runtime("no path")));
         assert!(failed.is_err());
         assert!(!paths.settle(PERIOD, &refusal()));
+    }
+
+    #[test]
+    fn on_files_only_another_path_leaves_the_refusal_open() {
+        let [first, second] = [path(2.0, 1.8, 2.1), path(2.0, 1.7, 2.1)];
+        let settles = |searches: &[Option<Option<&Trace>>]| {
+            let mut paths = RefusedPaths::default();
+            paths.begin();
+            paths.ends(Some(Some(refused(&first, 4))));
+            assert!(!paths.settle(PERIOD, &refusal()));
+            paths.begin();
+            for found in searches {
+                paths.ends(found.map(|path| path.map(|path| refused(path, 8))));
+            }
+            paths.settle(PERIOD, &refusal())
+        };
+        let (nothing, known) = (None, Some(Some(&first)));
+        assert!(settles(&[nothing, known]));
+        assert!(settles(&[known, nothing, known]));
+        // The refusal of the row is that of the last search.
+        assert!(!settles(&[known, nothing]));
+        assert!(!settles(&[nothing]));
+        // Another refused path, or one that counts or has another fault.
+        assert!(!settles(&[Some(Some(&second)), known]));
+        assert!(!settles(&[Some(None), known]));
     }
 }

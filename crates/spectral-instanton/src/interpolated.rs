@@ -606,7 +606,8 @@ pub(crate) fn chebyshev_lobatto(count: usize) -> Vec<f64> {
 
 /// Equal cells of mass-weighted length along the orbit from one turning point
 /// to the other.
-struct Path {
+#[derive(Clone)]
+pub(crate) struct Path {
     roots: Vec<f64>,
     /// Mass-weighted positions of the cell ends, `(cells + 1) × d`.
     ends: Vec<f64>,
@@ -614,6 +615,20 @@ struct Path {
 }
 
 impl Path {
+    pub(crate) fn of_orbit(
+        roots: &[f64],
+        coeff: &[f64],
+        k_count: usize,
+        map: ChirpMap,
+    ) -> Result<Self, SiError> {
+        Self::new(roots, coeff, k_count, map, LENGTH_SAMPLES, PATH_CELLS)
+    }
+
+    /// Mass-weighted length of the path.
+    pub(crate) fn length(&self) -> f64 {
+        self.cell * self.cells() as f64
+    }
+
     fn new(
         roots: &[f64],
         coeff: &[f64],
@@ -673,7 +688,7 @@ impl Path {
     }
 
     /// The geometry at `u`, which runs over the length of the path as `[-1, 1]`.
-    fn position(&self, u: f64) -> Vec<f64> {
+    pub(crate) fn position(&self, u: f64) -> Vec<f64> {
         let cells = self.cells();
         let along = (0.5 * (u + 1.0) * cells as f64).clamp(0.0, cells as f64);
         let cell = (along as usize).min(cells - 1);
@@ -690,6 +705,25 @@ impl Path {
     /// so a geometry past a turning point has a place beyond `[-1, 1]`. `None`
     /// for a geometry farther from the path than one cell.
     fn locate(&self, x: &[f64]) -> Option<f64> {
+        let cells = self.cells() as f64;
+        let (place, across, squared) = self.project(x)?;
+        let past = place < 0.0 || place > cells;
+        let near = squared <= 4.0 * self.cell * self.cell;
+        if !(across <= self.cell * self.cell && (near || past)) {
+            return None;
+        }
+        Some(2.0 * place / cells - 1.0)
+    }
+
+    /// The place on the path next to `x`, from -1 to 1.
+    pub(crate) fn nearest(&self, x: &[f64]) -> Option<f64> {
+        let (place, _, _) = self.project(x)?;
+        Some((2.0 * place / self.cells() as f64 - 1.0).clamp(-1.0, 1.0))
+    }
+
+    /// The place next to `x` in cells from the start, with the squared distances
+    /// to the path and to its nearest cell end.
+    fn project(&self, x: &[f64]) -> Option<(f64, f64, f64)> {
         let point: Vec<f64> = x
             .iter()
             .zip(&self.roots)
@@ -718,12 +752,7 @@ impl Path {
         }
         let across = squared - along * along / chord;
         let place = nearest as f64 + (high - low) as f64 * along / chord;
-        let past = place < 0.0 || place > cells as f64;
-        let near = squared <= 4.0 * self.cell * self.cell;
-        if !(across <= self.cell * self.cell && (near || past)) {
-            return None;
-        }
-        Some(2.0 * place / cells as f64 - 1.0)
+        Some((place, across, squared))
     }
 }
 
@@ -794,6 +823,75 @@ impl HessianTable {
             .chunks_exact(cardinals.len())
             .map(|entry| dot2(entry, &cardinals))
             .collect())
+    }
+}
+
+/// Degree of the polynomials that [`ScatteredTable`] blends.
+const BLENDED: usize = 3;
+
+/// Places of a [`ScatteredTable`] closer than this are one.
+const SAME_PLACE: f64 = 1e-4;
+
+/// Matrices known at any places of `[-1, 1]`, with the rational interpolant of
+/// Floater and Hormann, Numer. Math. 107, 315 (2007), between them. It is smooth
+/// and has no poles. A polynomial through all places would swing where they are
+/// not Chebyshev points. Beyond the ends the matrices are constant.
+pub(crate) struct ScatteredTable {
+    places: Vec<f64>,
+    weights: Vec<f64>,
+    matrices: Vec<Vec<f64>>,
+}
+
+impl ScatteredTable {
+    pub(crate) fn new(mut known: Vec<(f64, Vec<f64>)>) -> Result<Self, SiError> {
+        if known.is_empty() || known.iter().any(|(place, _)| !place.is_finite()) {
+            return Err(SiError::value("a table needs finite places"));
+        }
+        known.sort_by(|a, b| a.0.total_cmp(&b.0));
+        known.dedup_by(|a, b| a.0 - b.0 < SAME_PLACE);
+        let (places, matrices): (Vec<f64>, Vec<Vec<f64>>) = known.into_iter().unzip();
+        let last = places.len() - 1;
+        let degree = BLENDED.min(last);
+        let weights = (0..=last)
+            .map(|k| {
+                let sum: f64 = (k.saturating_sub(degree)..=k.min(last - degree))
+                    .map(|first| {
+                        (first..=first + degree)
+                            .filter(|&j| j != k)
+                            .map(|j| 1.0 / (places[k] - places[j]).abs())
+                            .product::<f64>()
+                    })
+                    .sum();
+                if k % 2 == 0 {
+                    sum
+                } else {
+                    -sum
+                }
+            })
+            .collect();
+        Ok(Self {
+            places,
+            weights,
+            matrices,
+        })
+    }
+
+    pub(crate) fn at(&self, place: f64) -> Vec<f64> {
+        let place = place.clamp(self.places[0], self.places[self.places.len() - 1]);
+        if let Some(k) = self.places.iter().position(|&known| known == place) {
+            return self.matrices[k].clone();
+        }
+        let shares: Vec<f64> = (self.places.iter().zip(&self.weights))
+            .map(|(known, weight)| weight / (place - known))
+            .collect();
+        let whole: f64 = shares.iter().sum();
+        let mut out = vec![0.0; self.matrices[0].len()];
+        for (share, matrix) in shares.iter().zip(&self.matrices) {
+            for (sum, value) in out.iter_mut().zip(matrix) {
+                *sum += share / whole * value;
+            }
+        }
+        out
     }
 }
 
@@ -1704,6 +1802,33 @@ mod tests {
             periodic: false,
         };
         run(&system, 1.0 / (KB_DEFAULT * 150.0))
+    }
+
+    #[test]
+    fn a_scattered_table_keeps_cubics_and_stays_calm_off_chebyshev_points() {
+        let cubic = |u: f64| 1.0 + u * (0.5 - u * (2.0 - 3.0 * u));
+        let table = ScatteredTable::new(
+            [0.3, -1.0, 0.31, 1.0, -0.4, 0.8, 0.3]
+                .map(|u| (u, vec![cubic(u)]))
+                .to_vec(),
+        )
+        .expect("table");
+        for step in 0..=40 {
+            let u = f64::from(step) / 20.0 - 1.0;
+            assert!((table.at(u)[0] - cubic(u)).abs() < 1e-12, "{u}");
+        }
+        // Equal steps, where the polynomial through all places swings to 60.
+        let runge = |u: f64| 1.0 / (1.0 + 25.0 * u * u);
+        let equal = (0..=20).map(|k| f64::from(k) / 10.0 - 1.0);
+        let table =
+            ScatteredTable::new(equal.map(|u| (u, vec![runge(u)])).collect()).expect("table");
+        for step in 0..=200 {
+            let u = f64::from(step) / 100.0 - 1.0;
+            assert!((table.at(u)[0] - runge(u)).abs() < 5e-3, "{u}");
+        }
+        let single = ScatteredTable::new(vec![(0.2, vec![4.0])]).expect("table");
+        assert_eq!(single.at(-1.0), vec![4.0]);
+        assert!(ScatteredTable::new(Vec::new()).is_err());
     }
 
     #[test]

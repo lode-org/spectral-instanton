@@ -127,6 +127,12 @@ pub(crate) fn over_bridge_times<P: BridgeTimes>(
             break End::Complete;
         }
         step *= (1.2 / change.abs().max(0.3)).clamp(0.5, 1.6);
+        // `W` can grow without end toward a finite time. A cut there would leave any value.
+        if change > 0.0 && step < SMALLEST_STEP * beta {
+            return Err(SiError::runtime(
+                "the weight of the paths grows without end at a time on the bridge",
+            ));
+        }
     };
     let (longest, last, _) = table.last().expect("the start is there");
     let (longest, last) = (*longest, *last);
@@ -229,6 +235,14 @@ mod tests {
         assert_eq!(found.end, End::Rises);
         assert!(found.left > -COMPLETE, "{found:?}");
         assert!(found.log < 3.0 - 2.0 * GAP.ln(), "{found:?}");
+    }
+
+    #[test]
+    fn a_weight_that_grows_without_end_has_no_integral() {
+        let end = 0.57 * BETA;
+        let mut paths = Decay(|s: f64| (s < end).then(|| 3.0 + BETA / (end - s)));
+        let found = over_bridge_times(&mut paths, BETA, GAP, [16, 4], (3.0, ()));
+        assert!(found.is_err(), "{found:?}");
     }
 
     #[test]

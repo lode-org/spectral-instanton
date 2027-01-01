@@ -25,9 +25,9 @@ use std::time::Instant;
 
 use ndarray::{Array1, Array2, ArrayView2};
 use rginstanton::{
-    fixed_energy_mep_seed, FixedEnergySeed, LineNebConfig, LineNebSession, LineNebStatus,
+    fixed_energy_mep_seed, BandSurface, FixedEnergySeed, LineNebConfig, LineNebSession,
+    LineNebStatus, SaddleError, Spline,
 };
-use rgsaddle::{BandSurface, SaddleError, Spline};
 use spectral_instanton::{
     cbe_masses, coupled_masses, CbePes, CoupledWell, Pes, RgpotGate, SiError,
     AMU_IN_ELECTRON_MASSES, BOHR_PER_ANGSTROM, HARTREE_PER_EV, HESS_STEP, KB_DEFAULT,

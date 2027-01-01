@@ -260,6 +260,7 @@ mod dual;
 mod gp_local;
 #[cfg(feature = "gpridge")]
 mod gpridge;
+mod gpridge_abi;
 mod hill;
 mod hill_band;
 mod prefactor_cert;
@@ -295,6 +296,8 @@ mod spectral;
 mod step_error;
 mod stiff_modes;
 mod surface;
+mod surrogate;
+pub use surrogate::{surrogate_ln_kappa, Noise, SurrogateOptions, SurrogateRate, SurrogateStep};
 mod twoloop;
 #[cfg(feature = "thimble")]
 mod thimble;

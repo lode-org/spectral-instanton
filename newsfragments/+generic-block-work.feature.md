@@ -1,1 +1,1 @@
-`generic-pes-rate` counts the eigenproblems and multiply–adds that a ring costs its caller: `block_work()` and `reset_block_work()`, beside `dense_ring_allocations()`. The validation of the 762 by 64 ring bounds this work instead of the wall time.
+`generic-pes-rate` counts how often a ring of beads is eliminated: `ring_eliminations()` and `reset_ring_eliminations()`, beside `dense_ring_allocations()`. The validation of the 762 by 64 ring bounds this count instead of the wall time.

@@ -20,7 +20,7 @@ const ENERGY_BAR: u8 = 2;
 const FORCE_NOISE: u8 = 3;
 const MEASURED_NOISE: u8 = 4;
 const FROM_SADDLE: u8 = 5;
-const SADDLE_ERROR: u8 = 6;
+const SADDLE_ERROR: u8 = 16;
 const KNOWN: [u8; 6] = [
     PRODUCT_CHANGE,
     ENERGY_BAR,

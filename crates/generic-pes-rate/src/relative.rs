@@ -6,6 +6,8 @@
 //! the columns of `Q` orthonormal to each other and to the mass-weighted
 //! translations. Every `y` has mass one.
 
+use ndarray::Array2;
+
 use crate::logdet::jacobi_sym;
 use crate::pes::{Pes, PesOut};
 use crate::GenericPesError;
@@ -18,6 +20,24 @@ pub(crate) struct Relative<'a, P> {
     dimension: usize,
 }
 
+/// Orthonormal columns that span what is orthogonal to `vectors`, which are
+/// orthonormal themselves.
+pub(crate) fn complement(vectors: &[Vec<f64>], n: usize) -> Result<Array2<f64>, GenericPesError> {
+    let mut projector = vec![0.0; n * n];
+    for a in 0..n {
+        projector[a * n + a] = 1.0;
+        for b in 0..n {
+            projector[a * n + b] -= vectors.iter().map(|t| t[a] * t[b]).sum::<f64>();
+        }
+    }
+    // Its eigenvalues are one and zero.
+    let spectrum = jacobi_sym(&projector, n)?;
+    let kept: Vec<usize> = (0..n).filter(|&i| spectrum.eigenvalues[i] > 0.5).collect();
+    Ok(Array2::from_shape_fn((n, kept.len()), |(a, i)| {
+        spectrum.vectors[a * n + kept[i]]
+    }))
+}
+
 impl<'a, P: Pes> Relative<'a, P> {
     /// `translations` are the orthonormal mass-weighted ones.
     pub(crate) fn new(
@@ -26,35 +46,24 @@ impl<'a, P: Pes> Relative<'a, P> {
         masses: &[f64],
         translations: &[Vec<f64>],
     ) -> Result<Self, GenericPesError> {
-        let full = origin.len();
-        let mut complement = vec![0.0; full * full];
-        for a in 0..full {
-            complement[a * full + a] = 1.0;
-            for b in 0..full {
-                complement[a * full + b] -= translations.iter().map(|t| t[a] * t[b]).sum::<f64>();
-            }
-        }
-        // A projector: its eigenvalues are one and zero.
-        let spectrum = jacobi_sym(&complement, full)?;
-        let kept: Vec<usize> = (0..full)
-            .filter(|&i| spectrum.eigenvalues[i] > 0.5)
-            .collect();
-        if kept.is_empty() {
+        let basis = complement(translations, origin.len())?;
+        let dimension = basis.ncols();
+        if dimension == 0 {
             return Err(GenericPesError::InvalidInput(
                 "a periodic cell with a single atom has no relative coordinate".into(),
             ));
         }
-        let lift = (0..full)
-            .flat_map(|a| {
-                let row = &spectrum.vectors[a * full..(a + 1) * full];
-                kept.iter().map(move |&i| row[i] / masses[a].sqrt())
-            })
+        let lift = basis
+            .rows()
+            .into_iter()
+            .zip(masses)
+            .flat_map(|(row, mass)| row.into_iter().map(move |q| q / mass.sqrt()))
             .collect();
         Ok(Self {
             pes,
             origin: origin.to_vec(),
             lift,
-            dimension: kept.len(),
+            dimension,
         })
     }
 

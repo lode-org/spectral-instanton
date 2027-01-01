@@ -152,6 +152,8 @@ enum Kind {
     Bond([usize; 2]),
     /// The middle atom is the second one.
     Angle([usize; 3]),
+    /// The cosine of an angle, in which the energy is smooth on both sides of a straight line.
+    Cosine([usize; 3]),
     /// The bend of a straight angle along a direction.
     Bend([usize; 3], Vector),
     Torsion([usize; 4]),
@@ -164,7 +166,7 @@ impl Kind {
     fn atoms(&self) -> &[usize] {
         match self {
             Self::Bond(atoms) => atoms,
-            Self::Angle(atoms) | Self::Bend(atoms, _) => atoms,
+            Self::Angle(atoms) | Self::Cosine(atoms) | Self::Bend(atoms, _) => atoms,
             Self::Torsion(atoms) | Self::OutOfPlane(atoms) => atoms,
         }
     }
@@ -172,7 +174,7 @@ impl Kind {
     /// The bonds that hold the coordinate, as places in [`Self::atoms`].
     fn bonds(&self) -> &'static [[usize; 2]] {
         match self {
-            Self::Angle(_) | Self::Bend(..) => &[[0, 1], [2, 1]],
+            Self::Angle(_) | Self::Cosine(_) | Self::Bend(..) => &[[0, 1], [2, 1]],
             Self::OutOfPlane(_) => &[[0, 1], [2, 1], [3, 1]],
             Self::Bond(_) | Self::Torsion(_) => &[],
         }
@@ -193,6 +195,15 @@ impl Kind {
                 let last = times(sub(times(v, cos), u), 1.0 / (b * sin));
                 let middle = times(add(first, last), -1.0);
                 (sin.atan2(cos), vec![first, middle, last])
+            }
+            Self::Cosine(_) => {
+                let (u, a) = unit(sub(x[0], x[1]));
+                let (v, b) = unit(sub(x[2], x[1]));
+                let cos = dot(u, v);
+                let first = times(sub(v, times(u, cos)), 1.0 / a);
+                let last = times(sub(u, times(v, cos)), 1.0 / b);
+                let middle = times(add(first, last), -1.0);
+                (cos, vec![first, middle, last])
             }
             Self::Bend(_, along) => {
                 let (u, a) = unit(sub(x[0], x[1]));
@@ -246,6 +257,8 @@ struct Coordinate {
     /// Its value and the lengths of its bonds there.
     start: f64,
     lengths: Vec<f64>,
+    /// Whether it is used as it is, without what makes the energy closer to a parabola.
+    plain: bool,
 }
 
 impl Coordinate {
@@ -256,6 +269,7 @@ impl Coordinate {
         Self {
             start: kind.value(&places).0,
             lengths: lengths.collect(),
+            plain: false,
             kind,
         }
     }
@@ -267,13 +281,16 @@ impl Coordinate {
         let (value, mut gradient) = self.kind.value(places);
         let change = value - self.start;
         match self.kind {
+            Kind::Bond(_) | Kind::OutOfPlane(_) | Kind::Cosine(_) if self.plain => {
+                (change, gradient)
+            }
             Kind::Bond(_) => {
                 let slope = (-BOND_EXPONENT * change).exp();
                 gradient.iter_mut().for_each(|g| *g = times(*g, slope));
                 ((1.0 - slope) / BOND_EXPONENT, gradient)
             }
             Kind::Torsion(_) => (change - 2.0 * PI * (change / (2.0 * PI)).round(), gradient),
-            Kind::Angle(_) | Kind::Bend(..) | Kind::OutOfPlane(_) => {
+            Kind::Angle(_) | Kind::Cosine(_) | Kind::Bend(..) | Kind::OutOfPlane(_) => {
                 let bonds = self.kind.bonds().iter().zip(&self.lengths);
                 let bonds: Vec<_> = bonds
                     .map(|([i, j], start)| {
@@ -292,6 +309,27 @@ impl Coordinate {
                 }
                 (scaled, gradient)
             }
+        }
+    }
+
+    /// Smallest and largest change that the coordinate can have.
+    fn limits(&self) -> [f64; 2] {
+        match self.kind {
+            Kind::Cosine(_) | Kind::OutOfPlane(_) => [-1.0 - self.start, 1.0 - self.start],
+            Kind::Angle(_) => [-self.start, PI - self.start],
+            Kind::Torsion(_) => [-PI, PI],
+            Kind::Bond(_) => [-self.start, f64::INFINITY],
+            Kind::Bend(..) => [f64::NEG_INFINITY, f64::INFINITY],
+        }
+    }
+
+    /// Change of the angle in radians, or of a length as a part of it, for a change of the
+    /// coordinate.
+    fn turn(&self) -> f64 {
+        match self.kind {
+            Kind::Cosine(_) | Kind::OutOfPlane(_) => 1.0 / (1.0 - self.start * self.start).sqrt(),
+            Kind::Bond(_) => 1.0 / self.start,
+            Kind::Angle(_) | Kind::Torsion(_) | Kind::Bend(..) => 1.0,
         }
     }
 
@@ -356,7 +394,7 @@ pub(crate) fn bonds(elements: &[String], x: &[f64]) -> Vec<(usize, usize)> {
 
 /// The bonds of a molecule, as the neighbours of every atom. Pieces are joined between their
 /// closest atoms.
-fn neighbours(elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
+pub(super) fn neighbours(elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
     let (n, apart) = (elements.len(), stretch(elements, x));
     let mut bound = vec![Vec::new(); n];
     let mut piece: Vec<usize> = (0..n).collect();
@@ -678,8 +716,18 @@ impl<'a> Model<'a> {
         masses: &'a [f64],
         axis: Option<Vector>,
     ) -> Result<Option<Self>, SiError> {
+        Self::with(coordinates(bound, x), x, states, masses, axis)
+    }
+
+    fn with(
+        coordinates: Vec<Coordinate>,
+        x: &[f64],
+        states: &[State],
+        masses: &'a [f64],
+        axis: Option<Vector>,
+    ) -> Result<Option<Self>, SiError> {
         let mut model = Self {
-            coordinates: coordinates(bound, x),
+            coordinates,
             masses,
             spread: Array2::zeros((0, 0)),
             states: Vec::new(),
@@ -739,6 +787,17 @@ impl<'a> Model<'a> {
             coordinate.bend(x, *force, &mut sum);
         }
         sum
+    }
+
+    fn energies(&self, x: &[f64]) -> Vec<f64> {
+        let values = self.coordinates.iter().map(|own| own.at(x).0);
+        let values = Array1::from(values.collect::<Vec<_>>());
+        let inner = self.spread.t().dot(&values);
+        let energy = |state: &Surface| {
+            let half = 0.5 * inner.dot(&state.stiffness.dot(&inner));
+            state.energy + state.slope.dot(&values) + half
+        };
+        self.states.iter().map(energy).collect()
     }
 
     /// The states at a place. Their curvatures are without the ones of the coordinates.
@@ -983,6 +1042,123 @@ pub(super) fn curved_hessians(
     Ok(model.map(|model| model.states.iter().map(stiffness).collect()))
 }
 
+/// The energies of `states`, which belong to the structure `x`, at other places. They are to second
+/// order in the bonds and angles of the structure, so a bond that breaks gets softer on the way.
+/// `None` where these coordinates do not describe the molecule.
+pub(super) fn energies_at(
+    elements: &[String],
+    x: &[f64],
+    states: &[State],
+    masses: &[f64],
+    places: &[Vec<f64>],
+) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    let bound = neighbours(elements, x);
+    let straight = Straight::of(&bound, x, states, masses)?;
+    let (start, bare, axis) = match &straight {
+        Some(line) => (&line.x[..], &line.states[..], Some(line.axis)),
+        None => (x, states, None),
+    };
+    let model = Model::new(&bound, start, bare, masses, axis)?;
+    Ok(model.map(|model| places.iter().map(|place| model.energies(place)).collect()))
+}
+
+/// Two states at their crossing point and the reactant at its minimum, in lengths, cosines of angles
+/// and torsions. A unit of a direction is the mass-weighted step at the crossing point.
+#[derive(Clone, Debug)]
+pub(super) struct Bent {
+    /// Of the reactant and the product at the crossing point.
+    pub slopes: [Array1<f64>; 2],
+    pub curvatures: [Array2<f64>; 2],
+    /// The way from the minimum to the crossing point, and how much the curvature of the reactant
+    /// changes on it.
+    pub way: Array1<f64>,
+    pub change: Array2<f64>,
+    /// How much of the curvature at the minimum the surface of the rate does not have. `None` where
+    /// that surface has no value at the minimum.
+    pub beyond: Option<Array2<f64>>,
+    /// Derivatives of the coordinates, one per row, and the changes that each can have.
+    pub coordinates: Array2<f64>,
+    pub limits: Vec<[f64; 2]>,
+    /// Change of the angle in radians, or of a length as a part of it, for a change of each.
+    pub turns: Vec<f64>,
+}
+
+/// `None` where three bound atoms are on a line in one of the two structures, or where the
+/// coordinates do not describe all motions of both. `surface` has the gradient and the Hessian of
+/// the surface of the rate at the minimum.
+pub(super) fn bent(
+    elements: &[String],
+    (crossing, crossed): (&[f64], &[State; 2]),
+    (minimum, hessian): (&[f64], &[f64]),
+    surface: Option<(&[f64], &[f64])>,
+    masses: &[f64],
+) -> Result<Option<Bent>, SiError> {
+    let bound = neighbours(elements, crossing);
+    let straight = pairs(&bound).any(|[i, middle, j]| {
+        [crossing, minimum]
+            .iter()
+            .any(|x| angle([atom(x, i), atom(x, j)], atom(x, middle)) >= STRAIGHT.to_radians())
+    });
+    if straight {
+        return Ok(None);
+    }
+    let kinds = coordinates(&bound, crossing).into_iter().map(|own| {
+        let kind = match own.kind {
+            Kind::Angle(atoms) => Kind::Cosine(atoms),
+            kind => kind,
+        };
+        Coordinate {
+            plain: true,
+            ..Coordinate::new(kind, crossing)
+        }
+    });
+    let Some(model) = Model::with(kinds.collect(), crossing, crossed, masses, None)? else {
+        return Ok(None);
+    };
+    let there = model.place(crossing)?;
+    let here = model.place(minimum)?;
+    let n = there.along.ncols();
+    if here.along.ncols() != n {
+        return Ok(None);
+    }
+    // A step at the minimum in the directions of the crossing point.
+    let back = here.along.t().dot(&model.spread);
+    let curvature = |hessian: &[f64]| {
+        let own = here.split.reduce(&mass_weighted(hessian, masses)?);
+        let half = linalg::solve_columns(&row_major(&back), n, &row_major(&own), n)?;
+        let half = dense(n, n, half)?.t().to_owned();
+        let own = linalg::solve_columns(&row_major(&back), n, &row_major(&half), n)?;
+        let own = dense(n, n, own)?;
+        Ok::<_, SiError>((&own + &own.t()) * 0.5)
+    };
+    let Ok(own) = curvature(hessian) else {
+        return Ok(None);
+    };
+    let beyond = surface.and_then(|(gradient, hessian)| {
+        let force = Array1::from(per_root_mass(gradient, masses));
+        let force = here.split.internal.t().dot(&force);
+        let slope = linalg::solve(&row_major(&back), n, &force.to_vec()).ok()?;
+        let slope = model.spread.dot(&Array1::from(slope));
+        let rest = dense(minimum.len(), minimum.len(), hessian.to_vec()).ok()?;
+        let rest = rest - model.bends(minimum, &slope);
+        Some(curvature(&row_major(&rest)).ok()? - &own)
+    });
+    let slope = |state: &Surface| there.along.t().dot(&state.slope);
+    let [reactant, product] = &model.states[..] else {
+        return Ok(None);
+    };
+    Ok(Some(Bent {
+        slopes: [slope(reactant), slope(product)],
+        change: &reactant.stiffness - &own,
+        beyond,
+        way: -model.spread.t().dot(&here.values),
+        curvatures: [reactant.stiffness.clone(), product.stiffness.clone()],
+        limits: model.coordinates.iter().map(Coordinate::limits).collect(),
+        turns: model.coordinates.iter().map(Coordinate::turn).collect(),
+        coordinates: there.along,
+    }))
+}
+
 /// Largest way of an atom in bohr along a mass-weighted direction.
 fn way_along(direction: &[f64], length: f64, masses: &[f64]) -> f64 {
     let step = per_root_mass(direction, masses);
@@ -1083,7 +1259,9 @@ mod tests {
     use super::*;
     use crate::dft::AMU_TO_AU;
     use crate::golden_workflow::molecule::{Molecule, SurfacesConfig};
-    use crate::golden_workflow::GoldenRecord;
+    use crate::golden_workflow::turning::{Frame, Turning};
+    use crate::golden_workflow::{GoldenRecord, KCAL_MOL};
+    use crate::pes::Pes;
     use crate::units::KB_HARTREE;
 
     fn elements(symbols: &str) -> Vec<String> {
@@ -1187,6 +1365,58 @@ mod tests {
         log_vibrational_partition(omegas, beta) - 0.5 * beta * exact_sum_f64(omegas)
     }
 
+    /// Close to the structure the energy is the one of its own derivatives, a turn does not change
+    /// it, and far away it is that of the bonds: a hydrogen that goes around its bond keeps it.
+    #[test]
+    fn the_energy_at_another_place_is_that_of_the_bonds_and_angles() {
+        let elements = elements("HOOH");
+        let masses = coordinate_masses(&[1.0, 16.0, 16.0, 1.0]);
+        let x = peroxide([1.9, 2.8, 1.8], [1.8, 1.7], 2.0);
+        let (gradient, hessian) = derivatives(energy, &x);
+        let state = State {
+            energy: energy(&x),
+            gradient,
+            hessian,
+        };
+        let moved = |by: f64| -> Vec<f64> {
+            let steps = x.iter().enumerate();
+            steps
+                .map(|(k, x)| x + by * (1.7 * k as f64).sin())
+                .collect()
+        };
+        let turned = |x: &[f64]| -> Vec<f64> {
+            let (sin, cos) = 1.0_f64.sin_cos();
+            let turn = |place: &[f64]| {
+                [
+                    cos * place[0] - sin * place[1],
+                    sin * place[0] + cos * place[1],
+                    place[2],
+                ]
+            };
+            x.chunks(3).flat_map(turn).collect()
+        };
+        let around = peroxide([1.9, 2.8, 1.8], [1.8, 1.7], 0.7);
+        let places = [
+            x.clone(),
+            moved(0.01),
+            moved(0.02),
+            turned(&moved(0.02)),
+            around,
+        ];
+        let found = energies_at(&elements, &x, &[state], &masses, &places);
+        let found: Vec<f64> = found.unwrap().unwrap().concat();
+        let off = |k: usize| (found[k] - energy(&places[k])).abs();
+        assert!(off(0) < 1e-12, "{}", off(0));
+        assert!(
+            off(1) < 1e-6 && off(1) < off(2) / 6.0,
+            "{} {}",
+            off(1),
+            off(2)
+        );
+        assert!((found[2] - found[3]).abs() < 1e-10, "{found:?}");
+        assert!(off(4) < 0.01, "{}", off(4));
+    }
+
     #[test]
     fn every_coordinate_has_the_gradient_of_its_value() {
         let x = [0.1, 0.0, 0.2, 1.9, 0.3, -0.1, 2.5, 2.1, 0.3, 2.9, -0.8, 1.6];
@@ -1195,6 +1425,7 @@ mod tests {
         for (kind, x) in [
             (Kind::Bond([0, 1]), &x[..]),
             (Kind::Angle([0, 1, 2]), &x[..]),
+            (Kind::Cosine([0, 1, 2]), &x[..]),
             (Kind::Torsion([0, 1, 2, 3]), &x[..]),
             (Kind::OutOfPlane([0, 1, 2, 3]), &x[..]),
             (Kind::Bend([0, 1, 2], along), &line[..]),
@@ -1407,19 +1638,35 @@ mod tests {
 
     /// The rate of a molecule in files with these structures of the minimum and of the crossing.
     fn rate(name: &str, minimum: &[f64], crossing: &[f64]) -> GoldenRecord {
-        let place =
-            std::env::temp_dir().join(format!("spectral-valence-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&place).unwrap();
         let (gradient, hessian) = derivatives(energy, minimum);
         let well = State {
             energy: energy(minimum),
             gradient,
             hessian,
         };
-        let [reactant, product] = crossed(crossing);
+        let molecule = in_files(
+            name,
+            "HOOH",
+            &[1.008, 15.999, 15.999, 1.008],
+            (minimum, well),
+            (crossing, crossed(crossing)),
+        );
+        molecule.thermal_row(600.0, 1e-5)
+    }
+
+    fn in_files(
+        name: &str,
+        symbols: &str,
+        masses_amu: &[f64],
+        (minimum, well): (&[f64], State),
+        (crossing, [reactant, product]): (&[f64], [State; 2]),
+    ) -> Molecule {
+        let place =
+            std::env::temp_dir().join(format!("spectral-valence-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&place).unwrap();
         let write = |file: &str, x: &[f64], state: &State| {
             let point = serde_json::json!({
-                "elements": ["H", "O", "O", "H"],
+                "elements": elements(symbols),
                 "coordinates_bohr": x,
                 "energy_hartree": state.energy,
                 "gradient_hartree_bohr": state.gradient,
@@ -1435,10 +1682,128 @@ mod tests {
             product: write("product.json", crossing, &product),
             crossing_height_kcal_mol: None,
         };
-        let molecule = Molecule::read(&[1.008, 15.999, 15.999, 1.008], &surfaces).unwrap();
-        let row = molecule.thermal_row(600.0, 1e-5);
+        let molecule = Molecule::read(masses_amu, &surfaces).unwrap();
         std::fs::remove_dir_all(&place).unwrap();
-        row
+        molecule
+    }
+
+    /// The seam is four times softer along the bend than the part of the reactant in it. On these
+    /// surfaces, which have a third order of the bend, the rate at 500 K is 0.33 larger in `ln k`
+    /// than on their files.
+    #[test]
+    fn a_flat_seam_makes_no_ok_rate_where_the_molecule_swings_far() {
+        let bent = |[a, b, z]: [f64; 3]| {
+            let across = a * (1.0 - z * z).sqrt();
+            vec![across, 0.0, a * z, 0.0, 0.0, 0.0, 0.0, 0.0, b]
+        };
+        type Constants = [[f64; 2]; 3];
+        let energy = |x: &[f64], [first, second, bend]: Constants, skew: f64| {
+            let stretch = |ends, [k, start]: [f64; 2]| 0.5 * k * (length(x, ends) - start).powi(2);
+            let off = angle([atom(x, 0), atom(x, 2)], atom(x, 1)).cos() - bend[1];
+            let bend = bend[0] * off * off * (1.0 + skew * off);
+            stretch([0, 1], first) + stretch([1, 2], second) + bend
+        };
+        let state = |energy: &dyn Fn(&[f64]) -> f64, x: &[f64]| {
+            let (gradient, hessian) = derivatives(energy, x);
+            State {
+                energy: energy(x),
+                gradient,
+                hessian,
+            }
+        };
+        let reactant = |x: &[f64]| {
+            let constants = [
+                [0.391118727884, 1.961098596796],
+                [0.535400244534, 2.187132698210],
+                [0.032999125840, -0.690187809720],
+            ];
+            energy(x, constants, 0.391127250013)
+        };
+        let product = |x: &[f64]| {
+            let constants = [
+                [0.308417887676, 2.209190086120],
+                [0.434573114136, 2.286044035553],
+                [0.092115904072, -0.719646891101],
+            ];
+            energy(x, constants, -0.190167295457) - 0.023955332498
+        };
+        let minimum = bent([1.961098596796, 2.187132698210, -0.690187809720]);
+        let crossing = bent([1.858145977040, 2.144362355340, -0.492725774971]);
+        let molecule = in_files(
+            "flat",
+            "HCO",
+            &[13.129e6, 1.014e6, 8.358e6],
+            (&minimum, state(&reactant, &minimum)),
+            (
+                &crossing,
+                [state(&reactant, &crossing), state(&product, &crossing)],
+            ),
+        );
+        let cold = molecule.thermal_row(50.0, 1e-4);
+        assert_eq!(cold.status, "ok", "{cold:?}");
+        assert!(cold.ln_rate_error.unwrap() > 0.08, "{cold:?}");
+        let hot = molecule.thermal_row(500.0, 1e-4);
+        assert_eq!(hot.status, "approximate", "{hot:?}");
+        assert!((hot.ln_rate_error.unwrap() - 0.31).abs() < 0.01, "{hot:?}");
+        let warning = hot.warning.unwrap();
+        assert!(warning.contains("swings far along the seam"), "{warning}");
+    }
+
+    /// The reactant is quadratic in the places of the atoms and turns with the molecule. The files of
+    /// its two structures then show no third order, although the angle has one.
+    #[test]
+    fn a_minimum_on_the_surface_of_the_rate_shows_no_third_order() {
+        let names = elements("HCO");
+        let masses = coordinate_masses(&[1.0, 12.0, 16.0]);
+        let crossing = [1.9, 0.0, -0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 2.2];
+        let energy = |x: &[f64], start: [f64; 3]| {
+            let bend = angle([atom(x, 0), atom(x, 2)], atom(x, 1)).cos() - start[2];
+            0.2 * (length(x, [0, 1]) - start[0]).powi(2)
+                + 0.3 * (length(x, [1, 2]) - start[1]).powi(2)
+                + 0.03 * bend * bend
+        };
+        let state = |start| {
+            let (gradient, hessian) = derivatives(|x| energy(x, start), &crossing);
+            State {
+                energy: 0.0,
+                gradient,
+                hessian,
+            }
+        };
+        let states = [[1.98, 2.25, -0.65], [2.2, 2.1, -0.1]].map(state);
+        let split = RigidSplit::new(&crossing, &masses, true).unwrap();
+        let n = split.internal.ncols();
+        let curvature = split.reduce(&mass_weighted(&states[0].hessian, &masses).unwrap());
+        let force = Array1::from(per_root_mass(&states[0].gradient, &masses));
+        let force = split.internal.t().dot(&force);
+        let way = linalg::solve(&row_major(&curvature), n, &force.to_vec()).unwrap();
+        let way = split.internal.dot(&Array1::from(way)).to_vec();
+        let way = per_root_mass(&way, &masses);
+        let minimum: Vec<f64> = crossing
+            .iter()
+            .zip(&way)
+            .map(|(x, step)| x - step)
+            .collect();
+        let frame = Frame::new(&crossing, &masses, 6).unwrap();
+        let mut surface = Turning {
+            frame: &frame,
+            energy: 0.0,
+            gradient: &states[0].gradient,
+            hessian: &states[0].hessian,
+        };
+        let found = surface.evaluate(&minimum, 1, 9, 2);
+        let (gradient, hessian) = (found.gradient.unwrap(), found.hessian.unwrap());
+        assert!(
+            gradient.iter().all(|force| force.abs() < 1e-6),
+            "{gradient:?}"
+        );
+        let given = (&minimum[..], &hessian[..]);
+        let surface = Some((&gradient[..], &hessian[..]));
+        let bent = bent(&names, (&crossing, &states), given, surface, &masses);
+        let bent = bent.unwrap().unwrap();
+        let largest = |change: &Array2<f64>| change.iter().fold(0.0_f64, |a, b| a.max(b.abs()));
+        let known = largest(&bent.change);
+        assert!(largest(&bent.beyond.unwrap()) < 1e-4 * known, "{known}");
     }
 
     #[test]
@@ -1462,6 +1827,39 @@ mod tests {
             );
             assert!(apart < 0.1, "{name} {apart}");
         }
+    }
+
+    /// The farther the crossing is from the structure, the less the files show of it.
+    #[test]
+    fn a_file_far_from_the_crossing_gives_no_error() {
+        let turn = (-0.4_f64).acos();
+        let at = |oo: f64, more: f64| peroxide([1.83, oo, 1.83], [1.75, 1.75], turn + more);
+        let mut with_error = [0, 0];
+        for more in [0.05, 0.1, 0.2, 0.3, 0.4, 0.5] {
+            let row = rate("far", &at(2.74, 0.0), &at(CROSSED.0, more));
+            let warning = row.warning.unwrap_or_default();
+            let is_known = !warning.contains("so the rate has no error");
+            assert_eq!(row.ln_rate_error.is_some(), is_known, "{more} {warning}");
+            assert!(is_known || row.status == "approximate", "{more} {warning}");
+            with_error[usize::from(is_known)] += 1;
+        }
+        assert!(with_error.iter().all(|rows| *rows > 0), "{with_error:?}");
+    }
+
+    /// The way to the lowest crossing is longer than what the second order of a file is good for.
+    #[test]
+    fn a_crossing_far_above_the_lowest_one_makes_no_ok_rate() {
+        let turn = (-0.4_f64).acos();
+        let at = |oo: f64, angles: [f64; 2]| peroxide([1.83, oo, 1.83], angles, turn);
+        let minimum = at(2.74, [1.75; 2]);
+        let lowest = rate("lowest", &minimum, &at(CROSSED.0, [1.75; 2]));
+        assert_eq!(lowest.status, "ok");
+        let high = rate("high", &minimum, &at(CROSSED.0, [1.88, 1.63]));
+        assert_eq!(high.status, "approximate", "{high:?}");
+        let warning = high.warning.unwrap();
+        assert!(warning.contains("and 1.43 kcal/mol lower"), "{warning}");
+        let height = 1.43 * KCAL_MOL / (KB_HARTREE * 600.0);
+        assert!(high.ln_rate_error.unwrap() > height, "{height}");
     }
 
     /// The turn is on top of its barrier, and the stretched bonds hide it from the Hessian.

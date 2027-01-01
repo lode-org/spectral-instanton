@@ -7,9 +7,14 @@
 //! logarithm of the rate settles; the last change is its error bar. Above the
 //! crossover the rate is the integral over a parabolic transmission.
 
+use std::convert::Infallible;
 use std::f64::consts::PI;
 
 use gauss_jacobi_quad::{cc_project, cc_synthesize, half_period_grid, log_stable_trapezoid};
+use ndarray::{ArrayView1, ArrayView2};
+use rgmin::root::bisect;
+use rgmin::vecops::{dot, dot_slice, gemv, nrm2, nrm2_slice};
+use rgmin::{RigidMode, RigidRequest, RigidWorkspace};
 use rgsaddle::eigensolve::relative_zero_tolerance;
 
 use crate::bead_rate::{beta_from_kelvin, crossover_temperature};
@@ -17,10 +22,7 @@ use crate::hill::{cosine_norm, parity_block, primed_log_product, Parity};
 use crate::logdet::jacobi_sym;
 use crate::pes::{Pes, PesOut};
 use crate::relative::Relative;
-use crate::ring::{
-    frame_atoms, global_translations, rigid_mode_count, rigid_translations, solve_linear,
-    RigidFrame, Ring,
-};
+use crate::ring::{frame_atoms, rigid_mode_count, rigid_translations, solve_linear, RigidFrame};
 use crate::GenericPesError;
 
 /// Change of `ln κ` between two levels at which the refinement stops.
@@ -351,45 +353,113 @@ fn mass_weighted(hessian: &[f64], masses: &[f64], scale: f64) -> Vec<f64> {
     out
 }
 
-/// Orthonormal mass-weighted translation basis for a many-atom Cartesian frame.
+/// Rigid motions of a frame in the mass-weighted coordinates `√m x`.
 ///
-/// Single-particle or non-3D model coordinates return an empty basis; frames
-/// with at least two 3D atoms (`d >= 6 && d % 3 == 0`) return the orthonormal
-/// translation generators constructed by [`global_translations`].
-fn rigid_translation_basis(
-    masses: &[f64],
-    x: &[f64],
+/// The translations are projected out of a Hessian. The rotations are not:
+/// they only set the size below which an eigenvalue counts as zero.
+struct RigidMotions {
+    /// One mass per atom, none for [`RigidFrame::Internal`].
+    masses: Vec<f64>,
+    positions: Vec<f64>,
     frame: RigidFrame,
-) -> Result<Vec<Vec<f64>>, RateError> {
-    let d = x.len();
-    global_translations(
-        &Ring {
-            beads: 1,
-            dof: d,
-            beta: 1.0,
-            masses: masses.to_vec(),
-            x: x.to_vec(),
-        },
-        frame,
-    )
 }
 
-/// Project an orthonormal basis `V` out of a symmetric matrix `hw` via `(I - V V^T) hw (I - V V^T)`.
-fn project_out_basis(hw: &mut [f64], d: usize, basis: &[Vec<f64>]) {
-    for v in basis {
-        let mut next = hw.to_vec();
-        for a in 0..d {
-            for b in 0..d {
-                let row: f64 = (0..d).map(|k| v[k] * hw[k * d + b]).sum();
-                let col: f64 = (0..d).map(|k| hw[a * d + k] * v[k]).sum();
-                let both: f64 = (0..d)
-                    .map(|k| v[k] * (0..d).map(|j| hw[k * d + j] * v[j]).sum::<f64>())
-                    .sum();
-                next[a * d + b] = hw[a * d + b] - v[a] * row - col * v[b] + v[a] * v[b] * both;
-            }
+impl RigidMotions {
+    fn new(masses: &[f64], x: &[f64], frame: RigidFrame) -> Result<Self, RateError> {
+        if masses.len() != x.len() {
+            return Err(GenericPesError::InvalidInput(
+                "the masses do not match the coordinates".into(),
+            ));
         }
-        hw.copy_from_slice(&next);
+        checked_min_positive_mass(masses)?;
+        checked_max_abs(x, "the coordinates")?;
+        let atoms = masses.chunks_exact(3).take(frame_atoms(frame, x.len())?);
+        if atoms.clone().any(|m| m[1] != m[0] || m[2] != m[0]) {
+            return Err(GenericPesError::InvalidInput(
+                "the three coordinates of an atom must have the same mass".into(),
+            ));
+        }
+        Ok(Self {
+            masses: atoms.map(|m| m[0]).collect(),
+            positions: x.iter().zip(masses).map(|(x, m)| m.sqrt() * x).collect(),
+            frame,
+        })
     }
+
+    fn request(&self, mode: RigidMode) -> RigidRequest<'_> {
+        RigidRequest {
+            masses: Some(&self.masses),
+            mass_weighted_coords: true,
+            ..RigidRequest::cartesian(&self.positions, mode)
+        }
+    }
+
+    fn translation_count(&self) -> usize {
+        rigid_translations(self.frame, self.masses.len())
+    }
+
+    /// Orthonormal translations.
+    fn translations(&self) -> Result<Vec<Vec<f64>>, RateError> {
+        if self.translation_count() == 0 {
+            return Ok(Vec::new());
+        }
+        self.basis(&self.request(RigidMode::Translation))
+    }
+
+    /// Orthonormal rotations about the centre of mass, which makes them
+    /// orthogonal to the translations: two for a linear molecule, else three.
+    ///
+    /// A geometry that has another number of rotations than its frame is
+    /// refused with [`GenericPesError::DegenerateRotationBasis`].
+    fn rotations(&self) -> Result<Vec<Vec<f64>>, RateError> {
+        let atoms = self.masses.len();
+        let expected = rigid_mode_count(self.frame, atoms) - self.translation_count();
+        if expected == 0 {
+            return Ok(Vec::new());
+        }
+        let found = self.basis(&RigidRequest {
+            broken_translation: [true; 3],
+            ..self.request(RigidMode::TranslationRotation)
+        })?;
+        if found.len() != expected {
+            return Err(GenericPesError::DegenerateRotationBasis(format!(
+                "rotational basis rank {} does not match expected {expected} for {:?} ({atoms} atoms)",
+                found.len(),
+                self.frame
+            )));
+        }
+        Ok(found)
+    }
+
+    fn basis(&self, request: &RigidRequest<'_>) -> Result<Vec<Vec<f64>>, RateError> {
+        let d = self.positions.len();
+        let mut workspace = RigidWorkspace::new();
+        workspace
+            .project(&mut vec![0.0; d], request)
+            .map_err(rigid_error)?;
+        Ok(workspace
+            .basis()
+            .chunks_exact(d)
+            .map(<[f64]>::to_vec)
+            .collect())
+    }
+
+    /// Projects the translations out of a mass-weighted Hessian and returns
+    /// their number.
+    fn project_translations(&self, hessian: &mut [f64]) -> Result<usize, RateError> {
+        if self.translation_count() == 0 {
+            return Ok(0);
+        }
+        let mut workspace = RigidWorkspace::new();
+        workspace
+            .project_hessian(hessian, &self.request(RigidMode::Translation))
+            .map_err(rigid_error)?;
+        Ok(workspace.rank())
+    }
+}
+
+fn rigid_error(error: rgmin::Error) -> RateError {
+    GenericPesError::InvalidInput(format!("the rigid motions cannot be built: {error}"))
 }
 
 fn ensure_finite_eigenvalues(eigenvalues: &[f64], context: &str) -> Result<(), RateError> {
@@ -435,124 +505,6 @@ fn checked_min_positive_mass(masses: &[f64]) -> Result<f64, RateError> {
     Ok(min_mass)
 }
 
-/// Orthonormal mass-weighted infinitesimal rotation basis in the complement of
-/// `trans_basis` for a 3D multi-atom Cartesian frame (`d >= 6 && d % 3 == 0`).
-///
-/// Linear configurations return 2 vectors; non-linear configurations return 3.
-/// A degenerate or mismatched geometry whose rotational rank does not match
-/// `rigid_mode_count(frame, atoms) - rigid_translations(frame, atoms)` is
-/// refused with [`GenericPesError::DegenerateRotationBasis`].
-fn rigid_rotation_basis(
-    masses: &[f64],
-    x: &[f64],
-    trans_basis: &[Vec<f64>],
-    frame: RigidFrame,
-) -> Result<Vec<Vec<f64>>, RateError> {
-    let d = x.len();
-    if masses.len() != d {
-        return Err(GenericPesError::InvalidInput(
-            "mass/coordinate length mismatch in rigid_rotation_basis".into(),
-        ));
-    }
-    for &m in masses {
-        if !(m.is_finite() && m > 0.0) {
-            return Err(GenericPesError::InvalidInput(
-                "non-finite or non-positive mass in rigid_rotation_basis".into(),
-            ));
-        }
-    }
-    for &coord in x {
-        if !coord.is_finite() {
-            return Err(GenericPesError::InvalidInput(
-                "non-finite coordinate in rigid_rotation_basis".into(),
-            ));
-        }
-    }
-    let atoms = frame_atoms(frame, d)?;
-    let expected_rot =
-        rigid_mode_count(frame, atoms).saturating_sub(rigid_translations(frame, atoms));
-    if expected_rot == 0 {
-        return Ok(Vec::new());
-    }
-    let n_atoms = atoms;
-    let total_mass: f64 = (0..n_atoms).map(|a| masses[3 * a]).sum();
-    if !(total_mass > 0.0 && total_mass.is_finite()) {
-        return Err(GenericPesError::InvalidInput(
-            "non-finite total mass in rigid_rotation_basis".into(),
-        ));
-    }
-    let mut com = [0.0_f64; 3];
-    for a in 0..n_atoms {
-        let m = masses[3 * a];
-        for c in 0..3 {
-            com[c] += m * x[3 * a + c];
-        }
-    }
-    for c in &mut com {
-        *c /= total_mass;
-    }
-    let mut raw = vec![vec![0.0_f64; d]; 3];
-    for a in 0..n_atoms {
-        let w = masses[3 * a].sqrt();
-        let dx = x[3 * a] - com[0];
-        let dy = x[3 * a + 1] - com[1];
-        let dz = x[3 * a + 2] - com[2];
-        raw[0][3 * a + 1] = -w * dz;
-        raw[0][3 * a + 2] = w * dy;
-        raw[1][3 * a] = w * dz;
-        raw[1][3 * a + 2] = -w * dx;
-        raw[2][3 * a] = -w * dy;
-        raw[2][3 * a + 1] = w * dx;
-    }
-    let mut max_raw_norm = 0.0_f64;
-    for v in &raw {
-        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if !norm.is_finite() {
-            return Err(GenericPesError::InvalidInput(
-                "non-finite rotation generator norm".into(),
-            ));
-        }
-        if norm > max_raw_norm {
-            max_raw_norm = norm;
-        }
-    }
-    if max_raw_norm == 0.0 {
-        return Err(GenericPesError::DegenerateRotationBasis(format!(
-            "rotation generators vanish: retained 0 rotational modes, expected {expected_rot} for {frame:?}"
-        )));
-    }
-    let mut rot_basis: Vec<Vec<f64>> = Vec::with_capacity(3);
-    for mut cand in raw {
-        for _pass in 0..2 {
-            for u in trans_basis.iter().chain(rot_basis.iter()) {
-                let dot: f64 = cand.iter().zip(u.iter()).map(|(a, b)| a * b).sum();
-                for (c, &u_val) in cand.iter_mut().zip(u.iter()) {
-                    *c -= dot * u_val;
-                }
-            }
-        }
-        let norm = cand.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if !norm.is_finite() {
-            return Err(GenericPesError::InvalidInput(
-                "non-finite orthogonalized rotation generator norm".into(),
-            ));
-        }
-        if norm > relative_zero_tolerance(max_raw_norm, d) {
-            for c in &mut cand {
-                *c /= norm;
-            }
-            rot_basis.push(cand);
-        }
-    }
-    if rot_basis.len() != expected_rot {
-        return Err(GenericPesError::DegenerateRotationBasis(format!(
-            "rotational basis rank {} does not match expected {expected_rot} for {frame:?} ({atoms} atoms)",
-            rot_basis.len()
-        )));
-    }
-    Ok(rot_basis)
-}
-
 /// Choose a derived zero-mode cutoff separating exact or quadratically coupled
 /// rotational zero modes from internal vibrational modes, or refuse with
 /// [`GenericPesError::SpectralExclusion`] when a soft mode in the rotational
@@ -585,26 +537,15 @@ fn certified_zero_floor(
                 "rotational subspace leaves no internal vibrational mode: external {external} + rotational {k_rot} >= dimension {d}"
             )));
         }
+        let hessian = ArrayView2::from_shape((d, d), hw)
+            .map_err(|error| GenericPesError::InvalidInput(format!("the Hessian: {error}")))?;
         let mut rot_residual = 0.0_f64;
         let mut rot_rayleigh = 0.0_f64;
         for u in rot_basis {
-            let mut col_norm_sq = 0.0_f64;
-            let mut rq = 0.0_f64;
-            for a in 0..d {
-                let mut sum = 0.0_f64;
-                for b in 0..d {
-                    sum += hw[a * d + b] * u[b];
-                }
-                col_norm_sq += sum * sum;
-                rq += u[a] * sum;
-            }
-            let col_norm = col_norm_sq.sqrt();
-            if col_norm > rot_residual {
-                rot_residual = col_norm;
-            }
-            if rq.abs() > rot_rayleigh {
-                rot_rayleigh = rq.abs();
-            }
+            let u = ArrayView1::from(u);
+            let image = gemv(hessian, u);
+            rot_residual = rot_residual.max(nrm2(image.view()));
+            rot_rayleigh = rot_rayleigh.max(dot(u, image.view()).abs());
         }
         let rot_ev = eigenvalues[order[external + k_rot - 1]].abs();
         let internal_ev = eigenvalues[order[external + k_rot]].abs();
@@ -637,10 +578,9 @@ fn inertia(
 ) -> Result<(usize, usize), RateError> {
     let d = x.len();
     let mut hw = mass_weighted(hess, masses, 1.0);
-    let rigid_basis = rigid_translation_basis(masses, x, frame)?;
-    project_out_basis(&mut hw, d, &rigid_basis);
-    let external = rigid_basis.len();
-    let rot_basis = rigid_rotation_basis(masses, x, &rigid_basis, frame)?;
+    let rigid = RigidMotions::new(masses, x, frame)?;
+    let external = rigid.project_translations(&mut hw)?;
+    let rot_basis = rigid.rotations()?;
     let spec = jacobi_sym(&hw, d)?;
     ensure_finite_eigenvalues(&spec.eigenvalues, "Hessian inertia")?;
     let mut order: Vec<usize> = (0..d).collect();
@@ -679,10 +619,9 @@ fn stable_saddle_frequencies(
 ) -> Result<Vec<f64>, RateError> {
     let d = x.len();
     let mut hw = mass_weighted(hess, masses, 1.0);
-    let rigid_basis = rigid_translation_basis(masses, x, frame)?;
-    project_out_basis(&mut hw, d, &rigid_basis);
-    let external = rigid_basis.len();
-    let rot_basis = rigid_rotation_basis(masses, x, &rigid_basis, frame)?;
+    let rigid = RigidMotions::new(masses, x, frame)?;
+    let external = rigid.project_translations(&mut hw)?;
+    let rot_basis = rigid.rotations()?;
     let spec = jacobi_sym(&hw, d)?;
     ensure_finite_eigenvalues(&spec.eigenvalues, "saddle frequencies")?;
     let mut order: Vec<usize> = (0..d).collect();
@@ -751,15 +690,12 @@ fn uniform_kappa(omega: f64, height: f64, beta: f64) -> Result<LogRate, RateErro
     };
     let mut lower = -beta * height;
     if log_integrand(lower) < NEGLIGIBLE {
-        let mut inside = 0.0;
-        for _ in 0..50 {
-            let middle = 0.5 * (lower + inside);
-            if log_integrand(middle) < NEGLIGIBLE {
-                lower = middle;
-            } else {
-                inside = middle;
-            }
-        }
+        lower = bisect(
+            |x| Ok::<_, Infallible>(log_integrand(x) - NEGLIGIBLE),
+            lower,
+            0.0,
+        )
+        .map_err(|error| GenericPesError::Numerical(format!("the uniform integral: {error}")))?;
     }
     let log_integral = |panels: usize| -> Result<f64, RateError> {
         let value = log_stable_trapezoid(lower, -NEGLIGIBLE, panels, log_integrand)?;
@@ -796,7 +732,7 @@ fn below_crossover<P: Pes>(
             follow_orbit(pes, x, masses, &barrier.hessian, barrier, temperatures)
         }
         RigidFrame::Periodic => {
-            let translations = rigid_translation_basis(masses, x, frame)?;
+            let translations = RigidMotions::new(masses, x, frame)?.translations()?;
             let mut relative = Relative::new(pes, x, masses, &translations)?;
             let d = relative.dimension();
             let hessian = relative.restrict_hessian(&barrier.hessian);
@@ -1000,10 +936,6 @@ fn dealias_m(k: usize) -> usize {
     ((3 * k - 1) / 2).max(2)
 }
 
-fn norm(vector: &[f64]) -> f64 {
-    vector.iter().map(|v| v * v).sum::<f64>().sqrt()
-}
-
 impl Orbit {
     /// The part of the first cosine along a mass-weighted unit vector.
     fn size(&self, masses: &[f64], mode: &[f64]) -> f64 {
@@ -1195,24 +1127,24 @@ fn newton<P: Pes>(
 ) -> Result<Orbit, RateError> {
     let mut here = Linearised::new(pes, start, masses)?;
     for _ in 0..NEWTON_STEPS {
-        let extent = norm(&here.orbit.lengths(masses)[1..]);
+        let extent = nrm2_slice(&here.orbit.lengths(masses)[1..]);
         if extent == 0.0 {
             return Err(GenericPesError::Solver(
                 "the path came to rest on the saddle".into(),
             ));
         }
         let (step, stretch) = here.step(masses, held)?;
-        let relative = (norm(&step) / extent).max(stretch.abs());
+        let relative = (nrm2_slice(&step) / extent).max(stretch.abs());
         if relative <= STEP_TOL {
             return Ok(here.orbit.moved(masses, &step, stretch, 1.0));
         }
-        let residual = norm(&here.gradient);
+        let residual = nrm2_slice(&here.gradient);
         let mut length = relative.max(1.0).recip();
         let mut halvings = 0;
         here = loop {
             let trial = here.orbit.moved(masses, &step, stretch, length);
             let trial = Linearised::new(pes, trial, masses)?;
-            if norm(&trial.gradient) < residual {
+            if nrm2_slice(&trial.gradient) < residual {
                 break trial;
             }
             if halvings == 7 {
@@ -1314,7 +1246,7 @@ fn score_on<P: Pes>(
         .map(|(i, c)| masses[i % d].sqrt() * (i / d + 1) as f64 * c)
         .collect();
     velocity.resize(window * d, 0.0);
-    let kinetic = 2.0 * PI * PI / beta * velocity.iter().map(|v| v * v).sum::<f64>();
+    let kinetic = 2.0 * PI * PI / beta * dot_slice(&velocity, &velocity);
     let curvature = mass_weighted(&out.hessian, masses, (beta / (2.0 * PI)).powi(2));
     let product = primed_log_product(&curvature, d, window, &velocity)?;
     let phase = 0.5 * checked_log_positive(2.0 * PI * kinetic, "instanton phase norm")?;
@@ -1797,53 +1729,40 @@ mod tests {
             checked_min_positive_mass(&[1.0, 0.0, 2.0]),
             Err(GenericPesError::InvalidInput(_))
         ));
-        assert!(matches!(
-            rigid_rotation_basis(
-                &[1.0; 6],
-                &[0.0, 0.0, 0.0, f64::NAN, 0.0, 0.0],
-                &[],
-                RigidFrame::Molecule { linear: true }
+        let linear = RigidFrame::Molecule { linear: true };
+        for (masses, x, frame) in [
+            (
+                vec![1.0; 6],
+                vec![0.0, 0.0, 0.0, f64::NAN, 0.0, 0.0],
+                linear,
             ),
-            Err(GenericPesError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            rigid_rotation_basis(
-                &[1.0, 1.0, 1.0, f64::NAN, 1.0, 1.0],
-                &[0.0; 6],
-                &[],
-                RigidFrame::Molecule { linear: true }
+            (
+                vec![1.0, 1.0, 1.0, f64::NAN, 1.0, 1.0],
+                vec![0.0; 6],
+                linear,
             ),
-            Err(GenericPesError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            rigid_rotation_basis(
-                &[1.0, f64::INFINITY],
-                &[0.0, 0.0],
-                &[],
-                RigidFrame::Internal
-            ),
-            Err(GenericPesError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            rigid_rotation_basis(
-                &[1.0, f64::INFINITY, 1.0, 1.0, 1.0, 1.0],
-                &[0.0; 6],
-                &[],
-                RigidFrame::Molecule { linear: true }
-            ),
-            Err(GenericPesError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            rigid_rotation_basis(
-                &[1.0e200; 6],
-                &[-1.0e200, 0.0, 0.0, 1.0e200, 0.0, 0.0],
-                &[],
-                RigidFrame::Molecule { linear: true }
-            ),
-            Err(GenericPesError::InvalidInput(_))
-        ));
+            (vec![1.0, f64::INFINITY], vec![0.0; 2], RigidFrame::Internal),
+            (vec![1.0; 3], vec![0.0; 6], linear),
+            (vec![1.0, 1.0, 1.0, 1.0, 2.0, 1.0], vec![0.0; 6], linear),
+        ] {
+            assert!(
+                matches!(
+                    RigidMotions::new(&masses, &x, frame),
+                    Err(GenericPesError::InvalidInput(_))
+                ),
+                "{masses:?} {x:?}"
+            );
+        }
+        // The squares of these coordinates are above the largest number.
+        let far = RigidMotions::new(
+            &[1.0e200; 6],
+            &[-1.0e200, 0.0, 0.0, 1.0e200, 0.0, 0.0],
+            linear,
+        )
+        .expect("finite input");
+        assert_eq!(far.rotations().expect("rotations").len(), 2);
 
-        // Two 3D atoms (d = 6) in a periodic cell: rigid_translation_basis derives 3 translational modes,
+        // Two 3D atoms (d = 6) in a periodic cell have 3 translations,
         // leaving 1 negative and 2 positive relative modes.
         let d = 6usize;
         let masses = [1.0_f64; 6];
@@ -1875,16 +1794,13 @@ mod tests {
 
         // Collinear geometry declared nonlinear (keeps 2 rotations, expected 3).
         let collinear = [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-        let trans =
-            rigid_translation_basis(&masses, &collinear, RigidFrame::Molecule { linear: false })
-                .expect("translations");
-        let err = rigid_rotation_basis(
-            &masses,
-            &collinear,
-            &trans,
-            RigidFrame::Molecule { linear: false },
-        )
-        .expect_err("collinear declared nonlinear must fail");
+        let rotations = |x: &[f64], frame| {
+            RigidMotions::new(&masses, x, frame)
+                .expect("finite input")
+                .rotations()
+        };
+        let err = rotations(&collinear, RigidFrame::Molecule { linear: false })
+            .expect_err("collinear declared nonlinear must fail");
         assert!(matches!(err, GenericPesError::DegenerateRotationBasis(_)));
         assert!(matches!(
             inertia(
@@ -1907,16 +1823,8 @@ mod tests {
 
         // Bent geometry declared linear (keeps 3 rotations, expected 2).
         let bent = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0];
-        let trans_bent =
-            rigid_translation_basis(&masses, &bent, RigidFrame::Molecule { linear: true })
-                .expect("translations");
-        let err_bent = rigid_rotation_basis(
-            &masses,
-            &bent,
-            &trans_bent,
-            RigidFrame::Molecule { linear: true },
-        )
-        .expect_err("bent declared linear must fail");
+        let err_bent = rotations(&bent, RigidFrame::Molecule { linear: true })
+            .expect_err("bent declared linear must fail");
         assert!(matches!(
             err_bent,
             GenericPesError::DegenerateRotationBasis(_)
@@ -1934,10 +1842,7 @@ mod tests {
         let coincident = [1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0];
         for linear in [true, false] {
             let frame = RigidFrame::Molecule { linear };
-            let trans_coinc =
-                rigid_translation_basis(&masses, &coincident, frame).expect("translations");
-            let err_coinc = rigid_rotation_basis(&masses, &coincident, &trans_coinc, frame)
-                .expect_err("coincident atoms must fail");
+            let err_coinc = rotations(&coincident, frame).expect_err("coincident atoms must fail");
             assert!(matches!(
                 err_coinc,
                 GenericPesError::DegenerateRotationBasis(_)
@@ -1950,6 +1855,37 @@ mod tests {
                 stable_saddle_frequencies(&hess, &masses, &coincident, frame),
                 Err(GenericPesError::DegenerateRotationBasis(_))
             ));
+        }
+    }
+
+    /// The rotations are left in the Hessian: only the translations go.
+    #[test]
+    fn rigid_motions_are_orthonormal_and_only_translations_are_projected_out() {
+        let masses = [12.0, 12.0, 12.0, 1.0, 1.0, 1.0, 16.0, 16.0, 16.0];
+        let x = [0.1, -0.4, 0.3, 1.9, 0.2, -0.1, -1.1, 1.8, 0.7];
+        let rigid = RigidMotions::new(&masses, &x, RigidFrame::Molecule { linear: false })
+            .expect("finite input");
+        let translations = rigid.translations().expect("translations");
+        let rotations = rigid.rotations().expect("rotations");
+        assert_eq!((translations.len(), rotations.len()), (3, 3));
+        let all: Vec<&Vec<f64>> = translations.iter().chain(&rotations).collect();
+        for (i, u) in all.iter().enumerate() {
+            for (j, v) in all.iter().enumerate() {
+                let expected = if i == j { 1.0 } else { 0.0 };
+                assert!((dot_slice(u, v) - expected).abs() < 1.0e-14, "{i} {j}");
+            }
+        }
+        // `I` turns into the projector on what is no translation.
+        let mut identity: Vec<f64> = (0..81).map(|i| f64::from(i % 10 == 0)).collect();
+        assert_eq!(rigid.project_translations(&mut identity).expect("count"), 3);
+        for (i, u) in all.iter().enumerate() {
+            let left: f64 = identity
+                .chunks_exact(9)
+                .zip(u.iter())
+                .map(|(row, u_a)| u_a * dot_slice(row, u))
+                .sum();
+            let expected = if i < 3 { 0.0 } else { 1.0 };
+            assert!((left - expected).abs() < 1.0e-14, "{i}: {left}");
         }
     }
 

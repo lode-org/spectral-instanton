@@ -2464,8 +2464,9 @@ mod tests {
             Err(SiError::Checkpoint(CheckpointRefusal::Corrupt)) => {}
             other => return Err(SiError::runtime(format!("overflow returned {other:?}"))),
         }
+        let more = payload.len() as u64;
         let mut exceeds = payload;
-        exceeds[trace].copy_from_slice(&1u64.to_le_bytes());
+        exceeds[trace].copy_from_slice(&more.to_le_bytes());
         fs::write(&path, seal(&exceeds))
             .map_err(|err| SiError::runtime(format!("write: {err}")))?;
         match read_cold_ladder_checkpoint(

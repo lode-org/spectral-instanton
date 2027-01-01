@@ -284,6 +284,14 @@ impl SectorOptions {
     }
 }
 
+/// What [`SectorDet::drawn`] has in the place of the parts of the same name.
+#[derive(Debug, Clone, Copy)]
+pub struct DrawnBar {
+    pub bar: f64,
+    pub continuum_estimate: f64,
+    pub noise: f64,
+}
+
 /// Zero modes of one sector, in the propagated coordinates.
 #[derive(Debug, Clone)]
 pub struct SectorModes {
@@ -403,6 +411,11 @@ pub struct SectorDet {
     /// [`SectorOptions::noisy_forces`]. Zero where the table converged without
     /// it and no stored Hessian carries it.
     pub noise: f64,
+    /// The bar with what draws of the noise do to [`SectorDet::raw`], where the products can
+    /// be drawn again. It is mostly smaller than [`SectorDet::bar`]. The limits of the noise
+    /// and the choice between two determinants are for that one, so a smaller bar here does
+    /// not end a search that finds a better determinant.
+    pub drawn: Option<DrawnBar>,
     pub products: u64,
     pub levels: usize,
     pub coarse_steps: usize,
@@ -1188,6 +1201,8 @@ struct Propagator<'p, 'a, X, P> {
     /// First legs of the levels that [`Self::reflection_error`] takes again,
     /// by the surface generation, the panels and the sector.
     first_legs: HashMap<(u64, usize, bool), LegFrameWithInverse>,
+    /// The level that [`Self::noisy_ratio`] took last.
+    noisy: Option<NoisyLevel>,
 }
 
 /// Equal steps `h` from `start` on. A leg of the half period is one stretch,
@@ -2269,6 +2284,7 @@ where
         order: VecDeque::new(),
         projected: HashMap::new(),
         first_legs: HashMap::new(),
+        noisy: None,
     })
 }
 
@@ -4632,6 +4648,7 @@ where
                 continuum_estimate: 0.5 * gap,
                 step_estimate: 0.5 * gap,
                 noise: 0.0,
+                drawn: None,
                 products: prop.products,
                 levels: level,
                 coarse_steps: coarse,
@@ -8588,6 +8605,96 @@ impl ProductNoise {
 /// table.
 type IndependentChanges = (Vec<f64>, Vec<Vec<f64>>);
 
+/// What noise in stored Hessians does to the extrapolants of a table, in root mean
+/// squares over [`NOISE_DRAWS`] draws. The levels share the noise of the points that
+/// they share, and most of what it does to one of them cancels in the others.
+struct ExtrapolatedNoise {
+    /// Change of the extrapolant of each level.
+    extrapolants: Vec<f64>,
+    /// Change of its distance to the one before.
+    gaps: Vec<f64>,
+}
+
+impl ExtrapolatedNoise {
+    /// `draws` holds the change of `ln D_B + ln D_C` at each level for each draw, and
+    /// `nodes` the squared steps of the levels.
+    fn of(draws: &[Vec<f64>], nodes: &[f64]) -> Self {
+        let changed: Vec<Vec<f64>> = (draws.iter())
+            .map(|changes| {
+                (1..=nodes.len())
+                    .map(|count| {
+                        let weights = extrapolation_weights(&nodes[..count]);
+                        weights.zip(changes).map(|(w, c)| w * c).sum()
+                    })
+                    .collect()
+            })
+            .collect();
+        let levels = 0..nodes.len();
+        Self {
+            extrapolants: (levels.clone())
+                .map(|at| root_mean_square(&changed, |draw| draw[at]))
+                .collect(),
+            gaps: levels
+                .map(|at| {
+                    let before = |draw: &[f64]| at.checked_sub(1).map_or(0.0, |k| draw[k]);
+                    root_mean_square(&changed, |draw| draw[at] - before(draw))
+                })
+                .collect(),
+        }
+    }
+
+    /// The noise of the `measured` first levels in the place of what `self` has for
+    /// them. No level after them is chosen.
+    fn with_first(self, mut measured: Self) -> Self {
+        let count = measured.gaps.len();
+        measured.gaps.extend_from_slice(&self.gaps[count..]);
+        measured.extrapolants.resize(self.gaps.len(), f64::INFINITY);
+        measured
+    }
+
+    /// What the noise adds to the bar of `ln κ` at the level `at`, which has half of
+    /// `ln D_B + ln D_C`.
+    fn charge(&self, at: usize) -> f64 {
+        0.5 * NOISE_ROOM * self.extrapolants[at]
+    }
+}
+
+/// The level of a table that is returned where noise ended its convergence.
+#[derive(Clone, Copy, Debug)]
+struct NoisyLevel {
+    at: usize,
+    bar: f64,
+    /// The part of `bar` from the time step.
+    truncation: f64,
+    /// What the gaps after the level contract by at least.
+    contraction: f64,
+    /// What a jump can do that the gaps do not show.
+    unseen: f64,
+}
+
+impl NoisyLevel {
+    /// The part of the time step and the part of the noise with what the draws do to the
+    /// extrapolants.
+    ///
+    /// [`noisy_level`] takes the noise as if it had the worst signs at every level. The gap
+    /// of a level can also be priced with what the draws do to it, times what the newest gap
+    /// shows beyond the draws. The smaller sum counts.
+    fn with(&self, levels: &[TableLevel], drawn: &ExtrapolatedNoise) -> (f64, f64) {
+        let level = &levels[self.at];
+        let newest = levels.len() - 1;
+        let beyond = (levels[newest].gap / drawn.gaps[newest]).max(1.0);
+        let gap = level.gap + 2.0 * beyond * drawn.gaps[self.at];
+        let truncation = gap * self.contraction / (1.0 - self.contraction);
+        let truncation = truncation.max(level.roundoff).max(self.unseen);
+        let noise = drawn.charge(self.at);
+        if truncation + beyond * noise < self.truncation + noise {
+            (truncation, beyond * noise)
+        } else {
+            (self.truncation, noise)
+        }
+    }
+}
+
 /// What the node sums of the curvature say about each level of a table.
 struct NodeSumErrors {
     /// What a jump in the node sums of the levels up to this one can do, from
@@ -8602,7 +8709,7 @@ struct NodeSumErrors {
 }
 
 /// The level of a table to return where noise in the products ended its
-/// convergence, as `(index, bar, truncation)`.
+/// convergence.
 ///
 /// The extrapolants of level `k` scatter by `F_k = Λ_k σ`, and never less than
 /// the rounding error. Each level is priced as in
@@ -8629,7 +8736,7 @@ fn noisy_level(
     product: ProductNoise,
     room: f64,
     tol: f64,
-) -> Option<(usize, f64, f64)> {
+) -> Option<NoisyLevel> {
     let explained = |level: &TableLevel, defect: f64| {
         let one = sums.margin * level.lebesgue * product.shift;
         defect <= SCATTER_ROOM * one
@@ -8646,7 +8753,7 @@ fn noisy_level(
     }
     let scatter = shown.max(product.scatter);
     let noise = |level: &TableLevel| (level.lebesgue * scatter).max(level.roundoff);
-    let mut best: Option<(usize, f64, f64)> = None;
+    let mut best: Option<NoisyLevel> = None;
     let errors = sums.jumps.iter().zip(&sums.shown);
     for (at, (level, (&jump, &shown))) in levels.iter().zip(errors).enumerate().skip(2) {
         if !explained(level, shown) {
@@ -8676,8 +8783,14 @@ fn noisy_level(
             let apart = (later.extrapolant - level.extrapolant).abs();
             apart <= truncation.max(noise(level)) + noise(later)
         });
-        if agrees && best.is_none_or(|(_, least, _)| bar < least) {
-            best = Some((at, bar, truncation.max(unseen)));
+        if agrees && best.is_none_or(|best| bar < best.bar) {
+            best = Some(NoisyLevel {
+                at,
+                bar,
+                truncation: truncation.max(unseen),
+                contraction: q,
+                unseen,
+            });
         }
     }
     best
@@ -9049,10 +9162,17 @@ where
             product.scatter,
             found.map_or_else(
                 || "which does not explain the table".to_owned(),
-                |(at, bar, _)| format!("bar {bar:.3e} at level {}", at + 1)
+                |found| format!("bar {:.3e} at level {}", found.bar, found.at + 1)
             )
         );
-        let Some((at, bar, truncation)) = found else {
+        self.noisy = found;
+        let Some(NoisyLevel {
+            at,
+            bar,
+            truncation,
+            ..
+        }) = found
+        else {
             return Ok(None);
         };
         let bar = match self.shared_noise(&levels[..=at], bar)? {
@@ -9083,6 +9203,7 @@ where
             continuum_estimate: truncation,
             step_estimate: truncation,
             noise: bar,
+            drawn: None,
             products: self.products,
             levels: at + 1,
             coarse_steps: table.coarse,
@@ -9119,6 +9240,51 @@ where
         det.noise = noise;
         det.reflection_error = self.reflection_error(levels)?;
         det.product_change = self.product_change(levels, tol);
+        if noise > tol {
+            if let Some(measured) = self.measured_noise(used, tol / noise)? {
+                let measured = measured.charge(used.len() - 1);
+                det.drawn = Some(DrawnBar {
+                    bar: det.bar - noise + measured,
+                    continuum_estimate: det.continuum_estimate,
+                    noise: measured,
+                });
+            }
+        }
+        det.products = self.products;
+        Ok(det)
+    }
+
+    /// `det` from [`Self::noisy_ratio`] on `levels` with [`SectorDet::drawn`].
+    ///
+    /// One more measurement pays where the noise is above the tolerance.
+    fn with_draws(
+        &mut self,
+        mut det: SectorDet,
+        levels: &[TableLevel],
+        tol: f64,
+    ) -> Result<SectorDet, SiError> {
+        let Some(found) = self.noisy else {
+            return Ok(det);
+        };
+        let Some(mut drawn) = self.draws_of_noise(levels, 0.0)? else {
+            return Ok(det);
+        };
+        let charge = drawn.charge(found.at);
+        if charge > tol {
+            if let Some(measured) = self.measured_noise(&levels[..=found.at], tol / charge)? {
+                drawn = drawn.with_first(measured);
+            }
+        }
+        let (truncation, noise) = found.with(levels, &drawn);
+        let bar = truncation + noise;
+        eprintln!(
+            "sector determinant: with draws of the noise at every level the bar is {bar:.3e}"
+        );
+        det.drawn = Some(DrawnBar {
+            bar: summed_sector_bar(bar, levels[found.at].column_bar)?,
+            continuum_estimate: truncation,
+            noise: bar,
+        });
         det.products = self.products;
         Ok(det)
     }
@@ -9127,6 +9293,45 @@ where
     /// and their gaps do not show. `levels` are those of the extrapolant that is
     /// returned, and `bar` is its bar without this. Zero for any other surface.
     fn shared_noise(&mut self, levels: &[TableLevel], bar: f64) -> Result<f64, SiError> {
+        let Some(drawn) = self.draws_of_noise(levels, NEGLIGIBLE_NOISE * bar)? else {
+            return Ok(0.0);
+        };
+        let noise = drawn.charge(levels.len() - 1);
+        eprintln!("sector determinant: noise that every level shares adds {noise:.3e} to the bar");
+        Ok(noise)
+    }
+
+    /// What noise in stored Hessians does to the extrapolants of `levels`, where the
+    /// points with more noise than the others and than `share` of the mean have the
+    /// change of their Hessians by a second measurement. `None` without such points,
+    /// and where the measurement fails.
+    fn measured_noise(
+        &mut self,
+        levels: &[TableLevel],
+        share: f64,
+    ) -> Result<Option<ExtrapolatedNoise>, SiError> {
+        let drawn = match self.pes.measure_noisy_points(share) {
+            Ok(true) => self.draws_of_noise(levels, 0.0),
+            Ok(false) => return Ok(None),
+            Err(error) => Err(error),
+        };
+        self.pes.measure_noisy_points(f64::INFINITY)?;
+        Ok(drawn.unwrap_or_else(|error| {
+            eprintln!(
+                "sector determinant: the Hessians with more noise were not measured again: {error}"
+            );
+            None
+        }))
+    }
+
+    /// The same with the noise that the surface draws now. `None` for a surface that
+    /// draws none, and where the first two draws change the newest extrapolant by no
+    /// more than `negligible`.
+    fn draws_of_noise(
+        &mut self,
+        levels: &[TableLevel],
+        negligible: f64,
+    ) -> Result<Option<ExtrapolatedNoise>, SiError> {
         let half = 0.5 * self.problem.beta;
         let nodes: Vec<f64> = levels
             .iter()
@@ -9137,9 +9342,10 @@ where
             .collect();
         let weights: Vec<f64> = extrapolation_weights(&nodes).collect();
         let mut squares = 0.0;
+        let mut draws = Vec::with_capacity(NOISE_DRAWS as usize);
         for draw in 1..=NOISE_DRAWS {
             if !self.pes.redraw_noise(draw) {
-                return Ok(0.0);
+                return Ok(None);
             }
             self.missing = 0;
             let changes = self.changes(levels, &[], &|_| false);
@@ -9148,14 +9354,12 @@ where
             let changes = changes?.0;
             let change: f64 = changes.iter().zip(&weights).map(|(c, w)| c * w).sum();
             squares += change * change;
-            if draw == 2 && squares.sqrt() <= NEGLIGIBLE_NOISE * bar {
-                return Ok(0.0);
+            if draw == 2 && squares.sqrt() <= negligible {
+                return Ok(None);
             }
+            draws.push(changes);
         }
-        // `ln κ` has half of `ln D_B + ln D_C`.
-        let noise = 0.5 * NOISE_ROOM * (squares / NOISE_DRAWS as f64).sqrt();
-        eprintln!("sector determinant: noise that every level shares adds {noise:.3e} to the bar");
-        Ok(noise)
+        Ok(Some(ExtrapolatedNoise::of(&draws, &nodes)))
     }
 }
 
@@ -9731,7 +9935,7 @@ where
                             // More levels can still lower the error of the time step.
                             let best = found.filter(|det| det.continuum_estimate < det.noise);
                             if let Some(det) = best {
-                                return Ok(det);
+                                return prop.with_draws(det, &levels, tol);
                             }
                         }
                         continue;
@@ -9834,6 +10038,7 @@ where
                         continuum_estimate: truncation.max(defect),
                         step_estimate: steps.max(defect),
                         noise: 0.0,
+                        drawn: None,
                         products: prop.products,
                         levels: level,
                         coarse_steps: coarse,
@@ -9878,7 +10083,9 @@ where
                             last: false,
                         };
                         match prop.noisy_ratio(&table, &mut product_noise, tol) {
-                            Ok(Some(det)) if prop.ends_early(&det) => return Ok(det),
+                            Ok(Some(det)) if prop.ends_early(&det) => {
+                                return prop.with_draws(det, &levels, tol);
+                            }
                             // A later level may come below the limit.
                             Ok(_) | Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => {}
                             Err(error) => return Err(error),
@@ -9963,7 +10170,9 @@ where
                                 last: false,
                             };
                             match prop.noisy_ratio(&table, &mut product_noise, tol) {
-                                Ok(Some(det)) if prop.ends_early(&det) => return Ok(det),
+                                Ok(Some(det)) if prop.ends_early(&det) => {
+                                    return prop.with_draws(det, &levels, tol);
+                                }
                                 Ok(_) => {}
                                 // At a first rise the noise may be a jump that only
                                 // finer levels show.
@@ -10068,6 +10277,7 @@ where
                     continuum_estimate: bar,
                     step_estimate: bar,
                     noise: 0.0,
+                    drawn: None,
                     products: prop.products,
                     levels: at,
                     coarse_steps: coarse,
@@ -10125,7 +10335,9 @@ where
             let unclear = of_this_grid && more.is_empty() && !problem.precise && det.bar > tol;
             if unclear || unexplained {
                 match prop.noisy_ratio(&table, &mut product_noise, tol) {
-                    Ok(Some(noisy)) if noisy.bar < det.bar => return Ok(noisy),
+                    Ok(Some(noisy)) if noisy.bar < det.bar => {
+                        return prop.with_draws(noisy, &levels, tol);
+                    }
                     Ok(noisy) => explained = noisy.is_some(),
                     Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => {
                         unexplained = false;
@@ -10134,7 +10346,7 @@ where
                 }
             }
         } else if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
-            return Ok(det);
+            return prop.with_draws(det, &levels, tol);
         }
         if let Some(least) = least.filter(|_| unexplained && !explained) {
             let periodic =
@@ -10215,6 +10427,9 @@ where
                 // The rounding along the columns is no noise.
                 let rounding = own[det.levels - 1].column_bar;
                 det.noise = det.noise.max(det.bar - rounding);
+                if let Some(drawn) = &mut det.drawn {
+                    drawn.noise = drawn.noise.max(drawn.bar - rounding);
+                }
             }
             return Ok(det);
         }
@@ -16994,7 +17209,7 @@ mod tests {
             placed: 0.0,
             margin: 2.0,
         };
-        let (at, bar, _) =
+        let NoisyLevel { at, bar, .. } =
             noisy_level(&levels, &sums(1.0), noise, SCATTER_ROOM, 5.0e-5).expect("a rate");
         assert_eq!(at, 3);
         assert!(bar > 1.2e-3 && bar < 1.3e-3, "{bar:e}");
@@ -17098,6 +17313,31 @@ mod tests {
         assert!(noise_passed, "the noise never looked like a jump");
     }
 
+    /// What a draw does to every level alike stays, and what it does to one of them
+    /// counts with the weight of that level.
+    #[test]
+    fn a_draw_of_the_noise_is_extrapolated_like_the_levels() {
+        let nodes: Vec<f64> = (1..=4).map(|n| 1.0 / f64::from(n * n)).collect();
+        let alike = ExtrapolatedNoise::of(&[vec![3.0e-3; 4], vec![-3.0e-3; 4]], &nodes);
+        for at in 0..4 {
+            assert!((alike.extrapolants[at] - 3.0e-3).abs() < 1.0e-15);
+            assert!(at == 0 || alike.gaps[at] < 1.0e-15);
+        }
+        assert!((alike.charge(3) - 6.0e-3).abs() < 1.0e-15);
+        let last = ExtrapolatedNoise::of(&[vec![0.0, 0.0, 0.0, 1.0]], &nodes);
+        let weight = extrapolation_weights(&nodes).last().expect("four");
+        assert_eq!(last.extrapolants[..3], [0.0; 3]);
+        assert_eq!(last.extrapolants[3], weight.abs());
+        assert_eq!(last.gaps[3], weight.abs());
+        // The worst signs at every level give more.
+        assert!(weight.abs() < lebesgue_constant(&nodes));
+
+        let joined = last.with_first(ExtrapolatedNoise::of(&[vec![1.0; 2]], &nodes[..2]));
+        assert_eq!(joined.gaps[3], weight.abs());
+        assert_eq!(joined.extrapolants[2..], [f64::INFINITY; 2]);
+        assert!((joined.extrapolants[1] - 1.0).abs() < 1.0e-15);
+    }
+
     /// Gaps that noise of the measured size does not make are no noise.
     #[test]
     fn a_table_that_stalls_for_another_reason_is_not_noise() {
@@ -17137,10 +17377,37 @@ mod tests {
         let stalled = table(&[1.0e-1, 1.0e-3, 5.0e-5, 1.0e-4, 5.0e-3]);
         assert!(noisy_level(&stalled, &quiet, noise, SCATTER_ROOM, 5.0e-5).is_none());
         // Forces with noise leave room for it, and the bar then holds it.
-        let (at, bar, _) =
-            noisy_level(&stalled, &quiet, noise, NOISY_SCATTER_ROOM, 5.0e-5).expect("noise");
+        let room = NOISY_SCATTER_ROOM;
+        let NoisyLevel { at, bar, .. } =
+            noisy_level(&stalled, &quiet, noise, room, 5.0e-5).expect("noise");
         let shown = 5.0e-3 / (stalled[4].lebesgue + stalled[5].lebesgue);
         assert!(bar >= stalled[at].lebesgue * shown, "{bar}");
+
+        // What the draws do to the extrapolants is in the bar in the place of the worst
+        // signs, and the newest gap raises it where it is larger than they make it.
+        let drawn = |size: f64| ExtrapolatedNoise {
+            extrapolants: vec![size; 6],
+            gaps: vec![size; 6],
+        };
+        let loud = ProductNoise {
+            scatter: 1.0e-3,
+            ..noise
+        };
+        let found = noisy_level(&noisy, &quiet, loud, room, 5.0e-5).expect("noise");
+        let (truncation, small) = found.with(&noisy, &drawn(1.0e-4));
+        let beyond = noisy[5].gap / 1.0e-4;
+        assert!(beyond > 2.9 && (small - 0.5 * NOISE_ROOM * 1.0e-4 * beyond).abs() < 1e-12);
+        assert!(truncation < found.truncation, "{truncation} {found:?}");
+        // More noise than assumed makes it larger.
+        let (truncation, large) = found.with(&noisy, &drawn(1.0));
+        assert_eq!((truncation, large), (found.truncation, 0.5 * NOISE_ROOM));
+        // A jump that the gaps do not show stays.
+        let jump = NoisyLevel {
+            truncation: 1.0,
+            unseen: 1.0,
+            ..found
+        };
+        assert_eq!(jump.with(&noisy, &drawn(1.0e-4)).0, 1.0);
         let quiet_options = SectorOptions::default();
         let noisy_options = SectorOptions {
             noisy_forces: true,

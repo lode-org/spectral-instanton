@@ -514,6 +514,10 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
         self.inner.measure_again();
     }
 
+    fn measure_noisy_points(&mut self, share: f64) -> Result<bool, SiError> {
+        self.inner.measure_noisy_points(share)
+    }
+
     fn expect_hessians(
         &mut self,
         points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,

@@ -208,6 +208,16 @@ pub trait Pes {
     /// show the error of a difference step, which redrawn noise does not.
     fn measure_again(&mut self) {}
 
+    /// Whether some points of [`Self::expect_hessians`] have Hessians that show more
+    /// noise than the others and more than `share` of the mean noise. The next
+    /// [`Self::independent_product`] at such a point measures its Hessian again, and
+    /// [`Self::redraw_noise`] then draws with what that changed and not with noise of
+    /// the mean size. An infinite `share` goes back to the mean size everywhere.
+    fn measure_noisy_points(&mut self, share: f64) -> Result<bool, SiError> {
+        let _ = share;
+        Ok(false)
+    }
+
     /// Refuse an orbit on which the energy or the gradient jumps.
     ///
     /// `at(φ)` is the geometry at the mapped angle `φ` of the orbit, which goes
@@ -620,6 +630,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).measure_again()
     }
 
+    fn measure_noisy_points(&mut self, share: f64) -> Result<bool, SiError> {
+        (**self).measure_noisy_points(share)
+    }
+
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         (**self).check_orbit(at)
     }
@@ -825,6 +839,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.measure_again();
     }
 
+    fn measure_noisy_points(&mut self, share: f64) -> Result<bool, SiError> {
+        self.surface.measure_noisy_points(share)
+    }
+
     fn expect_hessians(
         &mut self,
         points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
@@ -1026,6 +1044,10 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
 
     fn measure_again(&mut self) {
         self.surface.measure_again();
+    }
+
+    fn measure_noisy_points(&mut self, share: f64) -> Result<bool, SiError> {
+        self.surface.measure_noisy_points(share)
     }
 
     fn expect_hessians(
@@ -2037,6 +2059,11 @@ mod tests {
             self.hear("measure_again");
         }
 
+        fn measure_noisy_points(&mut self, _: f64) -> Result<bool, SiError> {
+            self.hear("measure_noisy_points");
+            Ok(true)
+        }
+
         fn check_orbit(&mut self, _: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
             self.hear("check_orbit");
             Ok(())
@@ -2235,6 +2262,7 @@ mod tests {
         pes.energies_of_product();
         pes.redraw_noise(1);
         pes.measure_again();
+        let _ = pes.measure_noisy_points(1.0);
         let _ = pes.check_orbit(&|_| x.to_vec());
         let _ = pes.whole_hessian(&x);
         let _ = pes.products(&x, &v, 1, 1, 1);
@@ -2272,7 +2300,7 @@ mod tests {
         let mut direct = Listener::default();
         ask_everything(&mut direct as &mut dyn Pes);
         let methods = direct.0.into_inner();
-        assert_eq!(methods.len(), 38);
+        assert_eq!(methods.len(), 39);
 
         let unheard = |surface: Listener| -> Vec<&'static str> {
             let heard = surface.0.into_inner();

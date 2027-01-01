@@ -8677,6 +8677,10 @@ impl Pes for CountedPes<'_> {
         self.inner.measure_again();
     }
 
+    fn measure_noisy_points(&mut self, share: f64) -> Result<bool, SiError> {
+        self.inner.measure_noisy_points(share)
+    }
+
     fn expect_hessians(
         &mut self,
         points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
@@ -15271,6 +15275,8 @@ fn finish_with_hill<P: Pes>(
     let omega_max = onset::grid_frequency(&saddle.values, beta, highest.sqrt());
     let mut product_change = None;
     let mut symmetry_bar = 0.0;
+    // What the decisions take for the noise of the determinant. The bar has what draws of it do.
+    let mut assumed = None;
     let mut coarse = (omega_max * half).ceil() as usize;
     if (quarter || sector_options.integrator != sector_det::SymplecticIntegrator::StormerTwoStep)
         && coarse % 2 == 1
@@ -15624,6 +15630,12 @@ fn finish_with_hill<P: Pes>(
                     det.products = pes.products - asked;
                     product_change = det.product_change.clone();
                     symmetry_bar = det.reflection_error;
+                    if let Some(drawn) = det.drawn {
+                        assumed = Some(det.noise);
+                        det.bar = drawn.bar;
+                        det.continuum_estimate = drawn.continuum_estimate;
+                        det.noise = drawn.noise;
+                    }
                     det
                 }
                 ColdDeterminant::ChirpLogDomain => {
@@ -15674,11 +15686,14 @@ fn finish_with_hill<P: Pes>(
         }
     };
     // The saddle is one more measurement with that noise.
+    let mut assumed = assumed.unwrap_or(noise_bar);
     let (det_bar, noise_bar) = match pes.product_noise() {
         Some(size) => {
             let spread = saddle_spread(&saddle.values, &saddle.vectors, masses, beta)?;
-            let noise = noise_bar.hypot(sector_det::NOISE_ROOM * size * spread);
-            sector_det::within_noise_limit(det_levels, noise, sector_options.noise_limit())?;
+            let of_the_saddle = sector_det::NOISE_ROOM * size * spread;
+            assumed = assumed.hypot(of_the_saddle);
+            sector_det::within_noise_limit(det_levels, assumed, sector_options.noise_limit())?;
+            let noise = noise_bar.hypot(of_the_saddle);
             (det_bar + (noise - noise_bar), noise)
         }
         None => (det_bar, noise_bar),
@@ -15688,6 +15703,7 @@ fn finish_with_hill<P: Pes>(
         _ => 0.0,
     };
     let (det_bar, noise_bar) = (det_bar + of_the_bend, noise_bar + of_the_bend);
+    let assumed = assumed + of_the_bend;
     pes.charge_noise(noise_bar);
     let mut saddle_again = 0;
     let product_change = match product_change {
@@ -15815,10 +15831,10 @@ fn finish_with_hill<P: Pes>(
     // error of the orbit holds it as well. Below it the two cannot be told
     // apart, and moving the orbit would only draw the noise again.
     let products_error = match &product_change {
-        Some(Ok(change)) => noise_bar.max(*change),
+        Some(Ok(change)) => assumed.max(*change),
         // With their error unknown the orbit stays where it is.
         Some(Err(_)) => f64::INFINITY,
-        None => noise_bar,
+        None => assumed,
     };
     // A path with a verified reflection stays. The linear solve for the
     // correction stops before it resolves the shift of the kink, which is an
@@ -34087,6 +34103,7 @@ pub(crate) mod tests {
             continuum_estimate: 0.0,
             step_estimate: 0.0,
             noise: 0.0,
+            drawn: None,
             products: 3,
             levels: 2,
             coarse_steps: 8,
@@ -34145,6 +34162,7 @@ pub(crate) mod tests {
                 continuum_estimate: bar,
                 step_estimate,
                 noise: 0.0,
+                drawn: None,
                 products: 3,
                 levels: 13,
                 coarse_steps: 56,

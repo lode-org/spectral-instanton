@@ -335,19 +335,60 @@ fn place(path: &Path, x: &[f64]) -> Result<f64, SiError> {
 ///
 /// All products add up to one number here, so the noise of the forces can cancel
 /// in it by chance. The result is therefore not less than what errors of the size
-/// `noise` in the entries of the products leave.
+/// `noise` in the entries of the products leave, or errors of the size that the
+/// products at the saddle show, where that is less. An engine whose forces jump can
+/// have most of its noise elsewhere.
 pub(crate) fn saddle_step_error(
     system: &ColdSystem<'_>,
     beta: f64,
     order: i32,
     noise: f64,
-    pairs: impl FnMut(&[Row]) -> Result<Vec<Row>, SiError>,
+    mut pairs: impl FnMut(&[Row]) -> Result<Vec<Row>, SiError>,
 ) -> Result<f64, SiError> {
     let motion = system_motion(system)?;
-    let saddle = measure(system.masses, &[system.x_ts.to_vec()], order, pairs)?.remove(0);
+    let mut rows = Vec::new();
+    let saddle = measure(system.masses, &[system.x_ts.to_vec()], order, |asked| {
+        rows = pairs(asked)?;
+        Ok(rows.clone())
+    })?
+    .remove(0);
     let response = saddle_response(system, beta, motion, &saddle.hessian)?;
     let sampled = dot(&response, &saddle.error).abs();
-    finite(sampled.max(NOISE_ERRORS * noise * spread(&response, system.masses)))
+    let everywhere = NOISE_ERRORS * noise * spread(&response, system.masses);
+    let here = noise_of_rows(&response, system.masses, &rows);
+    finite(sampled.max(everywhere.min(here)))
+}
+
+/// Error of the sum with `response` from the noise that `rows` show, the products
+/// along the axes with a step and with half of it. The sum is above it as rarely as
+/// above [`NOISE_ERRORS`] standard deviations of a known noise.
+///
+/// The noise of a product is independent of that along another axis, so what each
+/// axis adds to the sum is squared. The shorter step has twice the noise, and the
+/// two differ by `√(1 + 2²)` times that of the longer one. A few axes tell the
+/// standard deviation badly. The sum in units of it then has the distribution of
+/// Student with as many degrees of freedom as Satterthwaite counts, and Wallace's
+/// formula takes the limit there.
+fn noise_of_rows(response: &[f64], masses: &[f64], rows: &[Row]) -> f64 {
+    let (mut squares, mut variance, mut fourth) = (0.0, 0.0, 0.0);
+    for ((response, a), (run, half)) in response.chunks_exact(masses.len()).zip(masses).zip(rows) {
+        let (mut along, mut size) = (0.0, 0.0);
+        for ((r, b), (run, half)) in response.iter().zip(masses).zip(run.iter().zip(half)) {
+            let r = r / (a * b).sqrt();
+            along += r * (run - half);
+            size += r * r;
+        }
+        squares += along * along;
+        variance += size;
+        fourth += size * size;
+    }
+    if variance == 0.0 {
+        return 0.0;
+    }
+    let free = variance * variance / fourth;
+    let limit = NOISE_ERRORS * (8.0 * free + 3.0) / (8.0 * free + 1.0);
+    let student = (free * (limit * limit / free).exp_m1()).sqrt();
+    student * (squares / 5.0).sqrt()
 }
 
 /// Standard deviation that independent errors of size 1 in the entries of the
@@ -1116,17 +1157,35 @@ mod tests {
     #[test]
     fn the_step_error_is_not_below_the_noise_of_the_forces() {
         let noise = 1e-7;
-        let vibration = |miss| estimate(miss, 0.0).1 / miss;
-        let (error, saddle, _) = estimate(0.0, noise);
-        assert!(saddle >= NOISE_ERRORS * noise * vibration(1e-9), "{saddle}");
+        let vibration = estimate(1e-9, 0.0).1 / 1e-9;
+        // The two products of the vibration are closer than the noise lets expect.
+        let near = 0.5 * noise;
+        let (error, saddle, _) = estimate(near, noise);
+        let least = NOISE_ERRORS * noise * vibration;
+        assert!((saddle / least - 1.0).abs() < 1e-6, "{saddle}");
         assert!(error >= saddle, "{error} {saddle}");
-        let twice = estimate(0.0, 2.0 * noise).1;
-        assert!((twice / saddle - 2.0).abs() < 1e-12, "{twice}");
+        let twice = estimate(2.0 * near, 2.0 * noise).1;
+        assert!((twice / saddle - 2.0).abs() < 1e-6, "{twice}");
         // An error of the step that is larger stays as it is.
         assert_eq!(estimate(1e-4, noise), estimate(1e-4, 0.0));
         assert!((product_noise(2) - 0.5_f64.sqrt()).abs() < 1e-15);
         assert!((product_noise(4) - (8.125_f64).sqrt() / 3.0).abs() < 1e-15);
         assert!((product_noise(6) - 4214.0_f64.sqrt() / 60.0).abs() < 1e-15);
+    }
+
+    /// Forces that jump have most of their noise at a few geometries. The products
+    /// at the saddle then say how much of it is there, with the limit of Student for
+    /// the one degree of freedom that the vibration gives.
+    #[test]
+    fn noise_elsewhere_is_not_in_the_error_of_the_saddle() {
+        let miss = 1e-9;
+        let (_, sampled, _) = estimate(miss, 0.0);
+        let (_, saddle, _) = estimate(miss, 1e-5);
+        let (_, louder, _) = estimate(miss, 1e-4);
+        assert_eq!(saddle, louder);
+        let ratio = saddle / sampled * 5.0_f64.sqrt() / (1.0 - 1.0 / 16.0);
+        // `P(|t| < 13.97)` is that of two standard deviations.
+        assert!((13.97..20.0).contains(&ratio), "{ratio}");
     }
 
     #[test]

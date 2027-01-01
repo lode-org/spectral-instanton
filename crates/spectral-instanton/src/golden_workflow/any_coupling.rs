@@ -1116,14 +1116,16 @@ impl JoinedRecord {
     }
 
     /// Takes the rate with the coupling to all orders. When its error is too large to say anything,
-    /// the row keeps its own rate, which is `ok` only if its error holds that one.
-    fn take_all_orders(&mut self, found: &Result<WaveRate, SiError>) {
+    /// the row keeps its own rate, which is `ok` only if its error holds that one. Levels of the
+    /// reactant that were not found are in the warning in both cases.
+    pub(super) fn take_all_orders(&mut self, found: &Result<WaveRate, SiError>) {
         let mut record = OutgoingWavesRecord::to_all_orders(found);
         if let Ok(rate) = found {
             let beta = 1.0 / (KB_HARTREE * self.temperature_k);
             let reduced = (rate.log + ln_certified(beta)) / LN_10;
             let error = rate.log_error() / LN_10;
-            let not_found = rate.not_found.map(|levels| levels.to_string());
+            let in_error = |levels| format!("{levels}; the error has all that they can add");
+            let not_found = rate.not_found.map(in_error);
             if error <= LARGEST_ERROR {
                 self.status = "ok";
                 self.rate_method = Some(rate.known().source);
@@ -1143,6 +1145,11 @@ impl JoinedRecord {
                 let reasons = reasons.collect::<Vec<_>>().join("; ");
                 record.refusal = Some(refused(&SiError::value(reasons)));
                 self.compare_with(reduced);
+                if let Some(levels) = rate.not_found {
+                    self.warn(format!(
+                        "the outgoing waves have no rate for this row: {levels}"
+                    ));
+                }
             }
         }
         self.outgoing_waves = Some(record);
@@ -1159,11 +1166,14 @@ impl JoinedRecord {
         }
         self.status = "approximate";
         self.log10_error = None;
-        let apart = format!(
+        self.warn(format!(
             "the outgoing waves have 10^{away:.1} times the rate of this row, which its error does \
              not hold, and their own error is too large to take their rate"
-        );
-        let warnings = self.warning.take().into_iter().chain([apart]);
+        ));
+    }
+
+    fn warn(&mut self, warning: String) {
+        let warnings = self.warning.take().into_iter().chain([warning]);
         self.warning = Some(warnings.collect::<Vec<_>>().join("; "));
     }
 }

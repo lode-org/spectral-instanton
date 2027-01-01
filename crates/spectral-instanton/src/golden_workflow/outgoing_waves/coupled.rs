@@ -15,7 +15,8 @@
 //!
 //! Two solutions can share one level of the reactant, and a level can be split into several ones. So
 //! every solution stays once it is known, also one of the product. What all of them leave of the levels
-//! without the coupling starts the search for the others, until nothing new is found.
+//! without the coupling starts the search for the others, see [`Both::without_known`]. It goes on until
+//! all levels are found or no pass is left.
 //!
 //! A level that empties within one vibration is none any more. It counts with one crossing in a
 //! vibration, and all of that is in the error. So does a level that was not found, see [`lost_level`].
@@ -33,7 +34,9 @@ use super::{
 };
 
 /// Passes of a wave after which the change of its level goes into the error as it is. This is chosen:
-/// in the test models a level settles in 2 to 8 passes, and most of them in 2 to 5.
+/// in the test models a level settles in 2 to 8 passes, and most of them in 2 to 5. A wave that is no
+/// solution by then gives way to what the solutions leave of the levels, and from there a wave has no
+/// limit of its own.
 ///
 /// All searches together have as many for each level of the reactant until they find one more, see
 /// [`Passes`].
@@ -95,8 +98,6 @@ pub(super) struct Found {
     levels: Vec<Decaying>,
     /// Of each level that was lost the part that is in no known solution.
     lost: Vec<f64>,
-    /// The search ended because it had no pass left, and not because nothing new came.
-    ran_out: bool,
 }
 
 /// The levels of the reactant that were not found. All that they can add to the rate is in its error.
@@ -111,19 +112,15 @@ pub struct LevelsNotFound {
 impl LevelsNotFound {
     const RAN_OUT: &'static str =
         "the search has used up its 8 passes for each level without another one";
-    const NOTHING_NEW: &'static str = "the search finds no other solution beside the known ones";
 
-    /// Of the run that says most: one without a pass left, or else the one with most of them.
+    /// Of the run with most of them.
     fn new(runs: &[Found; 3]) -> Option<Self> {
         let all = runs.iter().filter(|run| !run.lost.is_empty());
-        let most = all.max_by_key(|run| (run.ran_out, run.lost.len()))?;
+        let most = all.max_by_key(|run| run.lost.len())?;
         Some(Self {
             count: most.lost.len(),
             largest_part: most.lost.iter().copied().fold(0.0, f64::max).min(1.0),
-            reason: match most.ran_out {
-                true => Self::RAN_OUT,
-                false => Self::NOTHING_NEW,
-            },
+            reason: Self::RAN_OUT,
         })
     }
 }
@@ -135,7 +132,7 @@ impl fmt::Display for LevelsNotFound {
         write!(
             f,
             "{count} of the levels of the reactant were not found, up to {part:.0} % of one of them, \
-             because {reason}; the error has all that they can add"
+             because {reason}"
         )
     }
 }
@@ -224,16 +221,13 @@ fn between(run: &[Decaying], beta: f64) -> f64 {
 ///
 /// The known levels have the flux `f` and the partition function `z`. The others add at most `a` and
 /// `b`. So the rate is between `f / (z + b)` and `(f + a) / z`, and next to `(f + a) / (z + b)` of the
-/// row this is the larger one of `ln((f + a) / f)` and `ln((z + b) / z)`.
+/// row this is the larger one of `ln((f + a) / f)` and `ln((z + b) / z)`. A small part of a lost level
+/// can lie lower than `b` says, so the error is the sum of both.
 fn not_known(run: &[Decaying], beta: f64) -> f64 {
     let lost = weights(run, beta).zip(run).filter(|(_, own)| own.is_lost);
     let lost = lost.map(|own| own.0).sum::<f64>() / weights(run, beta).sum::<f64>();
-    let [flux, levels] =
-        [part(run, beta, |own| own.change), lost].map(|own| -ln_certified(1.0 - own));
-    match levels <= flux {
-        true => flux,
-        false => levels,
-    }
+    let flux = part(run, beta, |own| own.change);
+    -ln_certified(1.0 - flux) - ln_certified(1.0 - lost)
 }
 
 /// `of` the levels over their rate, in the thermal mean.
@@ -309,6 +303,9 @@ struct Start {
     passes: Vec<usize>,
     /// Those that are levels of the reactant.
     levels: Vec<usize>,
+    /// Whether the waves that are no solution yet come from [`Both::without_known`], and not from the
+    /// levels without the coupling.
+    is_further: bool,
 }
 
 /// The waves of one pass, scaled to the size one.
@@ -409,15 +406,12 @@ impl<'a> Both<'a> {
     }
 
     fn search(&self, passes: &mut Passes) -> Result<Found, SiError> {
-        let mut start = self.without_known(&Start::none(self.levels.nrows()))?;
-        let mut known = 0;
+        let mut start = self.without_coupling();
         while passes.left > 0 {
             let mut left = self.left(&start);
             passes.take(&mut left);
             if left.is_empty() {
-                // What is not found beside a new solution may be found beside the next one.
-                let before = std::mem::replace(&mut known, self.known(&start).len());
-                if start.levels.len() == self.bare.len() || known == before {
+                if start.levels.len() == self.bare.len() {
                     break;
                 }
                 start = self.without_known(&start)?;
@@ -434,11 +428,20 @@ impl<'a> Both<'a> {
         }
         let (mut levels, lost) = self.with_lost(&start);
         levels.sort_by(|a, b| a.energy.total_cmp(&b.energy));
-        Ok(Found {
-            levels,
-            lost,
-            ran_out: passes.left == 0,
-        })
+        Ok(Found { levels, lost })
+    }
+
+    /// All levels of the reactant alone.
+    fn without_coupling(&self) -> Start {
+        let m = self.bare.len();
+        Start {
+            energies: self.bare.iter().map(|own| c64::new(*own, 0.0)).collect(),
+            waves: self.levels.clone(),
+            found: vec![None; m],
+            passes: vec![0; m],
+            levels: Vec::new(),
+            is_further: false,
+        }
     }
 
     /// How many levels of the `start` are in the range of the levels without the coupling. The coupling
@@ -457,8 +460,8 @@ impl<'a> Both<'a> {
             _ => true,
         };
         let all = 0..start.energies.len();
-        all.filter(|k| start.passes[*k] < MOST_PASSES && is_left(k))
-            .collect()
+        let may_go_on = |k: &usize| start.is_further || start.passes[*k] < MOST_PASSES;
+        all.filter(|k| may_go_on(k) && is_left(k)).collect()
     }
 
     /// The solutions among the waves of the `start`.
@@ -470,6 +473,10 @@ impl<'a> Both<'a> {
     /// The solutions of the `start`, and for each level that is not among them a wave from what these
     /// solutions leave of the levels without the coupling. A pass cannot go back from there to a
     /// solution that is known.
+    ///
+    /// The overlaps of what is left are `sum s s^T` over the solutions that are not known, with the
+    /// shares `s` of the levels in each. So the largest singular values belong to those with most of
+    /// the lost levels. The small ones are of no use, as rounding decides where a search from there goes.
     fn without_known(&self, start: &Start) -> Result<Start, SiError> {
         let m = self.bare.len();
         let mut start = start.only(self.known(start));
@@ -483,19 +490,23 @@ impl<'a> Both<'a> {
                 false => -known,
             }
         });
-        let combined = combine(&rest, &self.products(&rest, &rest), &energies)?;
-        let shares = self.products(&self.levels, &rest) * &combined.parts;
-        let lost = m - start.levels.len();
-        let kept = combined.most_in(&shares, (0..combined.energies.len()).collect(), lost);
-        let parts = Mat::from_fn(m, kept.len(), |j, k| combined.parts[(j, kept[k])]);
-        let (waves, first) = (&rest * &parts, start.waves.ncols());
-        start.waves = Mat::from_fn(waves.nrows(), first + kept.len(), |i, k| match k < first {
+        let overlaps = self.products(&rest, &rest);
+        let parts = (overlaps.svd())
+            .map_err(|_| no_rate("what is left of the levels with the coupling was not found"))?;
+        let largest = parts.V().subcols(0, m - start.levels.len());
+        let within = |own: &Mat<c64>| largest.transpose() * (own * largest);
+        let waves = &rest * largest;
+        let combined = combine(&waves, &within(&overlaps), &within(&energies))?;
+        let (waves, first) = (&waves * &combined.parts, start.waves.ncols());
+        let all = first + waves.ncols();
+        start.waves = Mat::from_fn(waves.nrows(), all, |i, k| match k < first {
             true => start.waves[(i, k)],
             false => waves[(i, k - first)],
         });
-        (start.energies).extend(kept.iter().map(|k| combined.energies[*k]));
-        start.found.resize(first + kept.len(), None);
-        start.passes.resize(first + kept.len(), 0);
+        start.energies.extend(combined.energies);
+        start.found.resize(all, None);
+        start.passes.resize(all, 0);
+        start.is_further = true;
         Ok(start)
     }
 
@@ -600,9 +611,18 @@ impl<'a> Both<'a> {
         let levels = of_the_reactant(&shares, &known);
         let lost = self.bare.len() - levels.len();
         let first = known.len();
+        let others = match start.is_further {
+            true => {
+                let is_new = |k: &usize| found(*k).is_some_and(|(wave, _)| wave >= m);
+                let new = known.iter().copied().filter(is_new);
+                let shifts = pass.levels.iter().map(|k| start.energies[*k]);
+                combined.nearest(shifts, &others, new)
+            }
+            false => combined.most_in(&shares, others, lost),
+        };
         let levels = (0..first).filter(|k| levels.contains(&known[*k])).collect();
         let mut kept = known;
-        kept.extend(combined.most_in(&shares, others, lost));
+        kept.extend(others);
         let parts = Mat::from_fn(waves.ncols(), kept.len(), |j, k| {
             combined.parts[(j, kept[k])]
         });
@@ -613,6 +633,7 @@ impl<'a> Both<'a> {
             found: vec![None; kept.len()],
             passes: vec![oldest.unwrap_or(0) + 1; kept.len()],
             levels,
+            is_further: start.is_further,
         };
         for (k, own) in kept.iter().enumerate() {
             let Some((nearest, (energy, found))) = found(*own) else {
@@ -739,17 +760,6 @@ impl<'a> Both<'a> {
 }
 
 impl Start {
-    /// No wave, for waves with `places`.
-    fn none(places: usize) -> Self {
-        Self {
-            energies: Vec::new(),
-            waves: Mat::zeros(places, 0),
-            found: Vec::new(),
-            passes: Vec::new(),
-            levels: Vec::new(),
-        }
-    }
-
     /// The waves at `places` without the others.
     fn only(&self, places: Vec<usize>) -> Self {
         let is_level = |k: &usize| self.levels.contains(&places[*k]);
@@ -761,6 +771,7 @@ impl Start {
             found: places.iter().map(|k| self.found[*k]).collect(),
             passes: places.iter().map(|k| self.passes[*k]).collect(),
             levels: (0..places.len()).filter(is_level).collect(),
+            is_further: self.is_further,
         }
     }
 }
@@ -777,6 +788,24 @@ impl Combined {
         of.sort_by(|a, b| within(*b).total_cmp(&within(*a)));
         of.truncate(count);
         of
+    }
+
+    /// Of the `others` the one that comes from each of the `shifts`. A pass makes the solution next to
+    /// its shift larger than all others, so this is the combination with the nearest energy. A wave
+    /// whose nearest one is among the `new` solutions has reached its end.
+    fn nearest(
+        &self,
+        shifts: impl Iterator<Item = c64>,
+        others: &[usize],
+        new: impl Iterator<Item = usize>,
+    ) -> Vec<usize> {
+        let mut of: Vec<usize> = others.iter().copied().chain(new).collect();
+        let nearest = shifts.filter_map(|shift| {
+            let away = |k: &usize| (self.energies[*k] - shift).norm();
+            let own = (0..of.len()).min_by(|a, b| away(&of[*a]).total_cmp(&away(&of[*b])))?;
+            Some(of.swap_remove(own))
+        });
+        nearest.filter(|own| others.contains(own)).collect()
     }
 }
 
@@ -1031,6 +1060,7 @@ mod tests {
     use super::super::{Waves, ALL_ORDERS};
     use super::*;
     use crate::diabatic_states::Polynomial;
+    use crate::golden_workflow::any_coupling::JoinedRecord;
 
     fn rate(levels: [Vec<[f64; 2]>; 3]) -> WaveRate {
         let runs = levels.map(|levels| {
@@ -1046,7 +1076,6 @@ mod tests {
             Found {
                 levels: levels.into_iter().map(level).collect(),
                 lost: Vec::new(),
-                ran_out: false,
             }
         });
         let orders = AllOrders {
@@ -1078,23 +1107,19 @@ mod tests {
         assert!(rate.log_error() > away && rate.passes > 0.8, "{rate:?}");
     }
 
-    /// A row names the run whose search had to end before the one that found nothing new.
+    /// A row names the run that has lost most levels.
     #[test]
     fn levels_that_were_not_found_are_named_with_the_reason() {
-        let run = |lost: &[f64], ran_out: bool| Found {
-            levels: Vec::new(),
-            lost: lost.to_vec(),
-            ran_out,
+        let of = |lost: [&[f64]; 3]| {
+            LevelsNotFound::new(&lost.map(|lost| Found {
+                levels: Vec::new(),
+                lost: lost.to_vec(),
+            }))
         };
-        let of = |runs: [Found; 3]| LevelsNotFound::new(&runs);
-        assert_eq!(of([run(&[], false), run(&[], true), run(&[], false)]), None);
-        let ended = of([run(&[0.9, 0.8], false), run(&[0.3], true), run(&[], false)]).unwrap();
-        assert_eq!((ended.count, ended.largest_part), (1, 0.3));
-        assert_eq!(ended.reason, LevelsNotFound::RAN_OUT);
-        assert!(LevelsNotFound::RAN_OUT.contains(&format!(" {MOST_PASSES} passes")));
-        let searched = of([(); 3].map(|()| run(&[0.2, 0.7], false))).unwrap();
-        assert_eq!((searched.count, searched.largest_part), (2, 0.7));
-        assert_eq!(searched.reason, LevelsNotFound::NOTHING_NEW);
+        assert_eq!(of([&[], &[], &[]]), None);
+        let most = of([&[0.2, 0.7], &[0.9], &[]]).unwrap();
+        assert_eq!((most.count, most.largest_part), (2, 0.7));
+        assert!(most.reason.contains(&format!(" {MOST_PASSES} passes")));
     }
 
     /// Each further level gives all passes again. One that is found for the second time does not, so the
@@ -1128,19 +1153,64 @@ mod tests {
         assert_eq!(used, each * levels * (levels + 1));
     }
 
+    /// A polynomial of two coordinates from its coefficients and their powers.
+    fn surface(terms: &[(f64, [i32; 2])]) -> Polynomial {
+        let own = terms.iter().map(|(own, [x, y])| {
+            let powers = [(0, *x), (1, *y)].into_iter().filter(|own| own.1 > 0);
+            (*own, powers.collect::<Vec<_>>())
+        });
+        Polynomial::of_terms(&own.collect::<Vec<_>>())
+    }
+
+    /// Some of the 30 levels are broad, and narrow ones of the product lie between them. Another rounding
+    /// of the levels without the coupling finds the same ones, in each of the three runs.
+    #[test]
+    fn the_rounding_does_not_decide_which_levels_are_found() {
+        let frequency = 0.005;
+        let mass: f64 = 1_822.888_486;
+        // The coordinates are in units of `1 / sqrt(mass frequency)`, and the energies in `frequency`.
+        let scaled = |terms: &[(f64, [i32; 2])]| {
+            let scale = |power: i32| frequency * (mass * frequency).sqrt().powi(power);
+            let own = terms
+                .iter()
+                .map(|(own, [x, y])| (own * scale(x + y), [*x, *y]));
+            surface(&own.collect::<Vec<_>>())
+        };
+        let waves = Waves {
+            reactant: &scaled(&[(0.5, [2, 0]), (4.5, [0, 2])]),
+            product: &scaled(&[(22.0, [0, 0]), (-3.5, [1, 0]), (4.5, [0, 2])]),
+            coupling: &scaled(&[(2.5, [0, 0]), (3.66, [0, 2])]),
+            masses: &[mass; 2],
+            minimum: &[0.0, 0.0],
+            frequencies: &[frequency, 3.0 * frequency],
+            others: Vec::new(),
+        };
+        let way = waves.way_out().unwrap();
+        let (beta, crossings) = (2.4825 / frequency, crossings(waves.frequencies));
+        let runs = waves.three_runs(&way, beta, ALL_ORDERS, |grid, levels| {
+            let mut logs = Vec::new();
+            for rounding in [0.0, 1e-13] {
+                let mut both = Both::new(grid, levels, 1.0, crossings)?;
+                for k in 0..both.levels.ncols() {
+                    let own = both.levels.col_mut(k).iter_mut().enumerate();
+                    own.for_each(|(i, own)| *own *= 1.0 + rounding * (i % 7) as f64);
+                }
+                let found = both.decaying()?;
+                assert_eq!((both.bare.len(), found.lost.len()), (30, 0));
+                logs.push(mean(&found.levels, beta, 0.0).0);
+            }
+            assert!((logs[1] - logs[0]).abs() < 1e-5, "{logs:?}");
+            Ok(())
+        });
+        runs.unwrap();
+    }
+
     /// Between levels of the product the search does not find all levels with the passes that it has
     /// here. It ends, says so, and the error has what the lost levels can add.
     #[test]
     fn a_search_that_finds_no_further_level_ends_with_the_reason() {
         let masses = [4.433_784_541_059_452, 1.343_805_460_748_359_6].map(|own| own * 1822.888486);
         let [x2, x4, y2, xy] = [0.265_179_546, 0.016_626_852, 0.030_133_576, 0.064_220_191];
-        let surface = |terms: &[(f64, [i32; 2])]| {
-            let own = terms.iter().map(|(own, [x, y])| {
-                let powers = [(0, *x), (1, *y)].into_iter().filter(|own| own.1 > 0);
-                (*own, powers.collect::<Vec<_>>())
-            });
-            Polynomial::of_terms(&own.collect::<Vec<_>>())
-        };
         let reactant = surface(&[(x2, [2, 0]), (x4, [4, 0]), (y2, [0, 2]), (xy, [1, 1])]);
         let product = surface(&[
             (0.035_626_930, [0, 0]),
@@ -1172,7 +1242,7 @@ mod tests {
             let both = Both::new(grid, levels, 1.0, crossings)?;
             let mut passes = Passes::new(1, both.bare.len());
             let found = both.search(&mut passes)?;
-            assert_eq!((passes.left, found.ran_out), (0, true));
+            assert_eq!(passes.left, 0);
             assert!(passes.most < both.bare.len() && !found.lost.is_empty());
             Ok(found)
         });
@@ -1186,6 +1256,28 @@ mod tests {
         // The rate with all levels, from the separate program.
         let away = rate.log - (18.398 + 2.418_884_326_509e-17_f64.ln());
         assert!(away.abs() < rate.log_error(), "{away} {rate:?}");
+
+        // The warning names them, in a row with this rate and in one that keeps its own rate.
+        for (step, method) in [(0.0, Some("outgoing-waves")), (10.0, Some("joined"))] {
+            let small = WaveRate {
+                passes: 0.1,
+                step,
+                ..rate
+            };
+            let own = (small.log + ln_certified(beta)) / std::f64::consts::LN_10;
+            let mut row = JoinedRecord {
+                temperature_k: 200.0,
+                status: "ok",
+                rate_method: Some("joined"),
+                log10_reduced_rate: Some(own),
+                log10_error: Some(0.4),
+                ..JoinedRecord::default()
+            };
+            row.take_all_orders(&Ok(small));
+            assert_eq!((row.status, row.rate_method), ("ok", method));
+            let warning = row.warning.unwrap();
+            assert!(warning.contains("were not found"), "{warning}");
+        }
     }
 
     /// The first wave has used up its passes and is no solution, but one of the combinations is mostly
@@ -1199,6 +1291,7 @@ mod tests {
             found: vec![None; 2],
             passes: vec![MOST_PASSES, 1],
             levels: Vec::new(),
+            is_further: false,
         };
         let pass = Pass {
             levels: vec![1],

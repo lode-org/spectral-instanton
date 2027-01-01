@@ -257,6 +257,20 @@ fn a_crossing_point_off_the_line_of_a_linear_minimum_is_put_onto_it() {
     has_the_rates_of_the_line(&found, &straight, [None, Some(1e-3)]);
 }
 
+/// The minimum of the product is above that of the reactant, and its lowest level is 1.1 kcal/mol
+/// below.
+#[test]
+fn the_lowest_level_of_all_can_be_in_the_state_with_the_higher_minimum() {
+    let product = Product {
+        height: 0.010_720_998_462_330_102,
+        slope: 2e-3,
+        constant: 2e-4,
+    };
+    let report = run_with("higher", "energies_kcal_mol = [60.0]", product, &|_, x| x);
+    let level = first(&report)["lowest_levels"][0]["energy_kcal_mol"].as_f64();
+    assert!((level.unwrap() - 0.1710).abs() < 1e-3, "{level:?}");
+}
+
 /// Boltzmann's constant in hartree per kelvin.
 const KB: f64 = 3.166_811_563e-6;
 

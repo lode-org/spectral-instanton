@@ -95,7 +95,20 @@ jobs:
           workspaces: crates/spectral-instanton
       - name: cargo clippy
         run: cargo clippy --locked --all-targets --features certify_mpfr
+      # The same swap as for the tests of the library in ci.yml.
+      - name: Add swap
+        run: |
+          df -h /
+          free -m
+          if [ "$(df --output=avail -BG / | tail -n 1 | tr -dc 0-9)" -ge 32 ]; then
+            sudo fallocate -l 16G /swapfile-build
+            sudo chmod 600 /swapfile-build
+            sudo mkswap /swapfile-build
+            sudo swapon /swapfile-build
+          fi
+          swapon --show
       - name: Test the certificate
         run: >-
+          /usr/bin/time -f 'largest process: %M KB, time: %E'
           cargo test --release --locked --no-fail-fast --features certify_mpfr
           --lib -- lobatto_cert:: mpfr_ hvp_cheb:: coupled_well

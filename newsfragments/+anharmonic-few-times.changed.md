@@ -1,1 +1,0 @@
-The first-order correction of `[anharmonic]` differentiates the surface at a few times along each path and interpolates, in place of every bead of every ring. On H + CH4 at 300 K the table now adds about 92,000 gradients to a run instead of 2.37 million, and the corrected `ln_kappa` is the same to 2e-5. The change at the last doubling of these times is part of `bar.beads`.

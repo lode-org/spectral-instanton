@@ -1,1 +1,0 @@
-`rate` no longer takes two free translations of the path for a soft bend. For CDH2 + H2 at 100 K on the CBE surface this gave a shift near 0 in `bend_estimate` for some orientations of the molecule and a refusal for others. Its two soft bends differ by 4 %, so there is no degenerate bend to integrate, and the estimate is now refused in every orientation.

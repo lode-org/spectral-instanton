@@ -1,1 +1,0 @@
-`simpson_weights` and `simpson_uniform` come from `rgsafemath-core`: every weight is rounded once, and so is the weighted sum. The integral of `x³` at nine nodes of spacing `0.25` is `4` exactly. An end point, a sample or an integral that is not finite is an error.

@@ -1,1 +1,0 @@
-The `golden-rule` command keeps the integral over the bend of a linear crossing when the potlibc surface has no energies within the thermal width of another vibration. Such a row had the harmonic bend instead, which can make the rate several times too high. The integral also no longer asks for a place beyond its end, where the surface may stop.

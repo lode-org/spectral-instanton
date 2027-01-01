@@ -1,1 +1,0 @@
-In `generic-pes-rate` the ring of beads takes the mass of each coordinate for its springs. `refine_index1` and `continue_beta` used the first mass for all of them and stalled when the masses differ. The new `Ring::projected_gradient` takes the translations out of the gradient with the masses, and `rate_from_well` tests that gradient.

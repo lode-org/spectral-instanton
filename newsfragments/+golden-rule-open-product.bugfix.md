@@ -1,1 +1,0 @@
-A ``golden-rule`` rate of a molecule of three or more atoms with engines is ``approximate`` without an error when its product falls apart next to the lowest levels of the reactant or above them and it is cold. A few separate levels have the rate there, and the instanton could miss it by any factor with the status ``ok``.

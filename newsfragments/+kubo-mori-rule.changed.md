@@ -1,1 +1,0 @@
-`pauli_composition_benchmark` returns a `Result`: the Kubo–Mori composition and `compress_positive_spectrum` take their Gauss–Legendre rules from `gauss_legendre_rule`. The bounds of `compress_positive_spectrum` move in their last digit.

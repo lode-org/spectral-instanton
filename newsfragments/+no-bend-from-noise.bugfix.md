@@ -1,1 +1,0 @@
-Noise in the forces no longer moves the recommended rate of a linear molecule by the integral over a bend that is not there. The rate and its integral over the bend counted the rotations of the orbit in two ways, and only the first knew of the noise. For collinear H + H2 with noise of 1e-6 hartree/bohr `recommended` was lower by ln 2 and had a wider bar or none.

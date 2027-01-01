@@ -1,1 +1,0 @@
-Where the integral over a soft bend or an internal rotation moved the rate by less than the bar, `recommended` kept the rate without it, and nothing said that the two differ. The size of that shift is now added to `recommended.bar`, and `recommended.reason` gives it. `ln_kappa` does not change.

@@ -1,1 +1,0 @@
-A `sector_refusal:stalled` now says what can cause it, a corner in the curvature along the orbit that noise of the forces hides, and what to try: forces that are converged more tightly, or a larger `hvp_step_bohr`.

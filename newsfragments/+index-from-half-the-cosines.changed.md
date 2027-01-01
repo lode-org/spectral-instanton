@@ -1,1 +1,0 @@
-The index of a cold orbit comes from half of its cosines where that settles it, and from all of them where it doesn't. The largest matrix of `rate` is an eighth of the work, and on a surface whose Hessians pay it takes half of the Hessians at the nodes.

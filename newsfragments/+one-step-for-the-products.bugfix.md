@@ -1,1 +1,0 @@
-A barrier that is hardly wider than the displacements of a differenced Hessian-vector product is no longer refused with ``product_noise`` or ``stalled`` where only some of the products needed another step than the rest. The row starts again with a quarter of the step, as it does where a product fails with every step.

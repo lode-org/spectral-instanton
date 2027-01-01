@@ -1,1 +1,0 @@
-`spectral-instanton golden-rule` at an energy ends again for a molecule whose product is a straight line in one direction. Rounding gave this direction a vibration of about 10⁻¹⁰ hartree, and the search for the lowest level began at a temperature of about 10⁻⁵ K. A direction with less than 0.2 cm⁻¹ no longer sets this temperature.

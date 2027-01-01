@@ -1,1 +1,0 @@
-`spectral-instanton any-coupling` takes the key `keep_fast_modes` for models with many coordinates. With it the rate on the lower adiabatic surface has all vibrations, also those faster than the electron, for comparisons with other rates on that surface. Without it nothing changes in the rates. The report now names the vibrations that were left out, as `fast_modes_left_out_cm1`.

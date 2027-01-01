@@ -1,1 +1,0 @@
-A molecule in the `golden-rule` command whose correlation function has a singularity between the path and the integral over the time had the warning that nothing is known about the error of the rate, and beside it the status `ok` and an error of 0.07. Such a row is `approximate` now and has no `ln_rate_error`, and at a fixed energy no `ln_error`.

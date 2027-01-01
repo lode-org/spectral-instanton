@@ -1,1 +1,0 @@
-The orbit solver builds its preconditioner with matrix products in place of plain loops. A rate that needs a thousand or more cosines, on a sharp barrier or with a small `target`, takes about a third of the time. The last digits of a rate can change.

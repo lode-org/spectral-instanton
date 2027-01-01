@@ -1,1 +1,0 @@
-A run with `strictness = "certified"` searches for its orbits at the crossover with the tolerances of `production`. The tighter ones took up to 20 times the calls of the rate itself, and most of the bar of a uniform rate is the next order of its formula.

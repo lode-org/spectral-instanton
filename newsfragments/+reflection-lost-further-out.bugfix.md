@@ -1,1 +1,0 @@
-The search for a tunnelling path needs fewer force calls where a barrier is symmetric around its top and not further out. It kept to symmetric paths when the first small path had shown the symmetry, so it could not reach the temperature, gave up, and left the rate to a second search. It now checks the symmetry on every path and drops it where it ends.

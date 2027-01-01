@@ -1,1 +1,0 @@
-`spectral-instanton golden-rule` no longer takes a finer path for an error that comes from the Hessians between the points where an engine gave them. Finer elements leave this error as it is, and cold rates took more than twice the engine calls. At a fixed energy this error was in `ln_error` twice.

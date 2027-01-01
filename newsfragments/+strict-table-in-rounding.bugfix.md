@@ -1,1 +1,0 @@
-With `strictness = "certified"` a determinant whose changes from grid to grid end in the rounding of the surface keeps the value of the grid where they were inside the tolerance. Its bar has what the later grids move. Before, it went on to finer grids that only show more of the rounding.

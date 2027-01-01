@@ -1,1 +1,0 @@
-The any-coupling solver now tests whether the correlation function of two closed wells decays before it estimates the next order of the integral over time. Such wells could be refused as `time-integral`, and `any-coupling` then still gave a golden-rule rate for them, although a rate is not defined. They are refused as `no-decay` again, without a golden-rule rate.

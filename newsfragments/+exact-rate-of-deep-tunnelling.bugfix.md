@@ -1,1 +1,0 @@
-The command `golden-rule` has an exact rate for deep tunnelling in one coordinate. The rounding errors of the levels hid such a rate, and `exact_rate_per_s` could be 6.6 % off without a word or was missing at low temperature.

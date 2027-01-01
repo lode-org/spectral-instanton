@@ -1,1 +1,0 @@
-`kind = "gpridge"` takes the library of gpridge 2.0.0 to 2.2.0. Every 2.x library was refused before, because the check accepted only C ABI 1. The version is now read before the first force of the oracle, and a refusal names the versions that work.

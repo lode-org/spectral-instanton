@@ -1,1 +1,0 @@
-Surfaces that count, remember or restrict calls now pass every question of the solver on to the surface below them. A refusal of an evaluation, the noise that a surface reports for its products and the places where its curvature jumps were lost behind some of them, so a rate could miss that noise in its bar or stop with a panic in place of an error.

@@ -1,1 +1,0 @@
-A temperature with `strictness = "certified"` whose orbit stops getting better at the error of its forces now has a rate with the status `noise-limited`. It was refused with "the fixed-beta corrections of the orbit stop falling". A `noise-limited` row also keeps its reason in `above_target`, which was sometimes null.

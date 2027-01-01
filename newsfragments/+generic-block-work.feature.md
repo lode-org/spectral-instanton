@@ -1,1 +1,0 @@
-`generic-pes-rate` counts how often a ring of beads is eliminated: `ring_eliminations()` and `reset_ring_eliminations()`, beside `dense_ring_allocations()`. The validation of the 762 by 64 ring bounds this count instead of the wall time.

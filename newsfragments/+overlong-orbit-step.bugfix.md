@@ -1,1 +1,0 @@
-The default orbit search shortens a continuation step that is so long that the path or its energy overflows. It used to end there, and the search was repeated with `orbit = "direct"`, which takes many times the Hessian-vector products. Rounding decides at which temperatures this happens.

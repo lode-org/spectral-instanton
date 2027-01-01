@@ -1,1 +1,0 @@
-A rate whose error nothing measures has no error bar any more where that bar would only reach to the rate without tunnelling, more than 5 away in `ln κ`. The `warning` of the row says so. For H + CH4 at 50 K the bar was larger than `ln κ` itself, which is 88.8.

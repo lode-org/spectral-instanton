@@ -1,1 +1,0 @@
-A ``golden-rule`` rate of two atoms with states from potlibc has the coupling at every length of the bond. The row is ``ok`` with an error where it was ``approximate`` without one, also when the coupling changes its sign next to the crossing.

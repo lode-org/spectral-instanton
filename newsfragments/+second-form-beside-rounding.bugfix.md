@@ -1,1 +1,0 @@
-A cold rate is no longer refused, or given a bar near the limit, because of rounding in its determinant alone. The second form of the determinant, which rounds far less, is now evaluated wherever rounding sets the bar of the first. Before, rounding was counted as an error of the time steps there, and the last digits of the start could decide between a rate and a refusal.

@@ -1,1 +1,0 @@
-``golden-rule`` for a molecule from files ends the search for a path when a finer mesh comes back to one that was refused for an unstable fluctuation. In wells of light atoms with a low barrier such a refusal took up to more than a minute and now takes about a tenth of that. Rates do not change.

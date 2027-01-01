@@ -1,1 +1,0 @@
-The record of the Newton steps of a search with interpolated Hessians, the default search of `rate`, now holds every step that the row counts. The corrections that settle the distance between the two jumps of a cold orbit were counted but not recorded, so the record could end at a residual far above that of the orbit returned. Rates and bars do not change.

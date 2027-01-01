@@ -1,1 +1,0 @@
-`rate` with `strictness = "certified"` certifies rows again that noise of the forces had left `noise-limited`. The first form of the determinant went on through further levels into the noise and was then refused, and the second form, which certifies such a row, was not asked. The first form now stops at its spare levels, and the second one is asked after noise as well.

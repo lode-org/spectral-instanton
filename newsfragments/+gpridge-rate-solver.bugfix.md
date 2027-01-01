@@ -1,1 +1,0 @@
-`spectral-instanton rate` with `kind = "gpridge"` takes seconds in place of minutes for two atoms. It fits all its points again at every step of the orbit, and gpridge's default solver needs about twenty times longer for each fit than the Cholesky one that it now uses. Both give the same curvature.

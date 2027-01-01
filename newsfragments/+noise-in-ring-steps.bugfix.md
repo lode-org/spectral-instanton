@@ -1,1 +1,0 @@
-`[internal_rotation]` and the integral over a soft bend no longer end with "the ring polymer did not become stationary" when the forces carry noise. A relative noise of 1e-8 was enough for that. The search for a ring now also ends when its last steps get nowhere, and what they still change is in the bar. The bar of `[anharmonic]` holds the same part.

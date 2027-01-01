@@ -1,1 +1,0 @@
-Where one of the orbit and the saddle is straight and the other bent, a uniform rate that comes from orbits farther below the crossover temperature no longer loses an excess that these orbits do not have. It was up to 4.2 too low in `ln κ` there.

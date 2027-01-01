@@ -1,1 +1,0 @@
-A rate on noisy forces is no longer refused where the curvature has a corner. The points that follow once the corner is found lie close beside the earlier ones, where an engine often makes the same error, and the noise was read too small from them.

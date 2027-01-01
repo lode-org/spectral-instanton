@@ -1,1 +1,0 @@
-`QuarterSymmetry::Auto` no longer refuses a symmetric barrier in several coordinates because of the rounding of its reflection matrix. The limit of that check counted the matrix products, but not the rounding of the vectors that the matrix is built from.

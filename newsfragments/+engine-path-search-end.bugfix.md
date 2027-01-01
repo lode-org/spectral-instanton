@@ -1,1 +1,0 @@
-`golden-rule` with engines solves the path of a rate at a temperature to a residual of 1e-6 too, or to where noise of the forces ends the way there. Along a soft direction the old end of the search left the path too far from the stationary one. For a pyramid of springs at 28 to 32 K the rates were 0.44 to 0.62 % too low and fell from 30 to 31 K.

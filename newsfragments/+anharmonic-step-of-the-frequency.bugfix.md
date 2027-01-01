@@ -1,1 +1,0 @@
-`anharmonic.bar.step` now also has the change of the frequency at the barrier top when the third and fourth derivatives come from the shorter difference step alone. It had only the change of the sum over the ring there. For collinear H + H2 on the CCI surface it was up to 0.0007 too small between 320 and 500 K.

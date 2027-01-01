@@ -1,1 +1,0 @@
-The check of `rate` for a resonance of the bend takes fewer Hessian-vector products. It takes none along the motions of the whole molecule, and it measures the modes across the path only where the other points do not predict them. Where a resonance could carry the rate, it still measures them at every point.

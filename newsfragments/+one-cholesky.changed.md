@@ -1,1 +1,0 @@
-The chirped covariance, the Green transfer and the RPI+PC inverse take the lower Cholesky factor of a matrix in host memory from `rgsafemath-core`, which works in blocks. A refusal names the pivot and its column. On shifted Hilbert matrices of order 3, 8 and 64 the factor, the inverse and the log-determinant agree with LAPACK within 64 units of rounding.

@@ -1,1 +1,0 @@
-`spectral-instanton golden-rule` no longer refuses or marks a right rate because a well is missing in its check on the line. The check did not find a deep well more than ten times as far away as the hop, and it left out the paths of a listed well without a level below its barrier. The exact rate on the line had the levels of both.

@@ -1,1 +1,0 @@
-``golden-rule`` for a molecule on engines ends the search for a path when a finer mesh comes back to one that was refused for an unstable fluctuation. Such a refusal took hundreds of thousands of engine calls and now takes a few thousand. Other starts can still find another path, and rates do not change.

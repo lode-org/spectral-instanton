@@ -1,1 +1,0 @@
-A single wrong gradient of the engine no longer ends the measurement of the noise in the determinant, which refused the temperature. The measurement also starts after two gaps in a row that rose, not after the last grid.

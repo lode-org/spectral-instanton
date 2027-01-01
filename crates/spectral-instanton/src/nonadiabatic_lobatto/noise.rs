@@ -188,6 +188,6 @@ impl LobattoGoldenRate {
         )?;
         Ok(swept.log_prefactor_ratio
             - self.dtn.log_prefactor_ratio
-            - 0.5 * (time.value / self.tau_curvature).ln())
+            - 0.5 * rgsafemath_core::ln_certified(time.value / self.tau_curvature))
     }
 }

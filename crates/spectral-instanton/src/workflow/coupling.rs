@@ -328,7 +328,7 @@ fn mark(row: &mut RateRecord) {
                      temperature, to first order by {:+.2} in ln kappa for 10 % in temperature \
                      ({change:+.2} for one unit of ln T, and above {FASTEST} the first order is no \
                      measure of the rest)",
-                change * 1.1_f64.ln()
+                change * rgsafemath_core::ln_certified(1.1_f64)
             ),
             (None, Some(why)) => format!(
                 "this rate is uncertain: it leaves out {what}, and how fast that changes with \

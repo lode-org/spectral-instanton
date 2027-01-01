@@ -58,7 +58,7 @@ pub(crate) struct Slow<'a, S> {
 /// Thermal mean of the squared momentum of a vibration with unit mass.
 fn squared_momentum(frequency: f64, beta: f64) -> f64 {
     if frequency > 0.0 {
-        0.5 * frequency / (0.5 * beta * frequency).tanh()
+        0.5 * frequency / rgsafemath_core::tanh_certified(0.5 * beta * frequency)
     } else {
         1.0 / beta
     }
@@ -167,7 +167,7 @@ impl Modes {
                 (1.0 - fast_share(*w, line)) * slope * slope * squared_momentum(*w, beta)
             });
             let speed = exact_sum_f64(&parts.collect::<Vec<_>>()).sqrt();
-            gap.hypot(speed.sqrt())
+            rgsafemath_core::hypot_certified(gap, speed.sqrt())
         };
         // The next line grows with the line, so this ends at the largest one.
         let mut line = next(f64::INFINITY);

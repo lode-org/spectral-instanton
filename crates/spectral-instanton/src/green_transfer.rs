@@ -310,7 +310,7 @@ impl GreenTransfer {
                 .map(|c| {
                     u.iter()
                         .flat_map(|row| (0..d).map(move |a| row[a * rank + c]))
-                        .fold(0_f64, |acc, x| acc.hypot(x))
+                        .fold(0_f64, |acc, x| rgsafemath_core::hypot_certified(acc, x))
                 })
                 .collect();
             if norms.iter().any(|x| !x.is_finite() || *x == 0.) {
@@ -570,8 +570,14 @@ impl GreenTransfer {
                     )));
                 }
                 anchor_conditioning = lo / hi;
-                logabsdet += ev.iter().map(|x| x.abs().ln()).sum::<f64>()
-                    - 2. * scales.iter().map(|x| x.ln()).sum::<f64>();
+                logabsdet += ev
+                    .iter()
+                    .map(|x| rgsafemath_core::ln_certified(x.abs()))
+                    .sum::<f64>()
+                    - 2. * scales
+                        .iter()
+                        .map(|x| rgsafemath_core::ln_certified(*x))
+                        .sum::<f64>();
                 anchor_signs = ev.iter().map(|x| x.signum()).collect();
                 (0..w * w)
                     .map(|i| scales[i / w] * v[i] / ev[i % w].abs().sqrt())
@@ -1105,7 +1111,7 @@ impl GreenTransfer {
             }
             prefix = matmul(&prefix, &self.transfers[i], 1, r, r);
         }
-        let rho = self.transfer_norm_sq.max(1.).powf(1.5);
+        let rho = rgsafemath_core::pow_certified(self.transfer_norm_sq.max(1.), 1.5);
         let mut features = f.into_iter();
         let t = crate::tensor_prefix::cp_sunset(
             n,

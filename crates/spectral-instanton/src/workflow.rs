@@ -436,15 +436,20 @@ impl HvpSource {
     ) -> Result<Self, SiError> {
         let default = match method {
             HvpMethod::FourCall => {
-                let quiet = (FOUR_CALL_NOISE * gradient_noise / (4.0 * FOUR_CALL_MISS)).powf(0.2);
+                let quiet = rgsafemath_core::pow_certified(
+                    FOUR_CALL_NOISE * gradient_noise / (4.0 * FOUR_CALL_MISS),
+                    0.2,
+                );
                 FOUR_CALL_STEP_BOHR.max(quiet)
             }
             HvpMethod::SixCall => {
                 let quiet = SIX_CALL_NOISE * gradient_noise / (6.0 * SIX_CALL_MISS);
-                FOUR_CALL_STEP_BOHR.max(quiet.powf(1.0 / 7.0))
+                FOUR_CALL_STEP_BOHR.max(rgsafemath_core::pow_certified(quiet, 1.0 / 7.0))
             }
             HvpMethod::TwoCall => {
-                let quiet = (TWO_CALL_NOISE * gradient_noise / (2.0 * TWO_CALL_MISS)).cbrt();
+                let quiet = rgsafemath_core::cbrt_certified(
+                    TWO_CALL_NOISE * gradient_noise / (2.0 * TWO_CALL_MISS),
+                );
                 TWO_CALL_STEP_BOHR.max(quiet)
             }
             HvpMethod::Exact if step_bohr.is_some() => {
@@ -666,7 +671,10 @@ const UNCERTAIN: &str = "uncertain";
 fn too_noisy(size: f64, allowed: f64, asked: &str) -> String {
     // To one digit, on the side that is certain to be enough.
     let digit = |value: f64, round: fn(f64) -> f64| {
-        let power = 10.0_f64.powf(value.log10().floor());
+        let power = rgsafemath_core::pow_certified(
+            10.0_f64,
+            rgsafemath_core::log10_certified(value).floor(),
+        );
         round(value / power) * power
     };
     format!(
@@ -1218,7 +1226,9 @@ impl RotationSummary {
                 morse_index: Some(1),
             },
             other_soft_modes: None,
-            integrated_over_gaussian: Some((rate.log_kappa - rate.gaussian).exp()),
+            integrated_over_gaussian: Some(rgsafemath_core::exp_certified(
+                rate.log_kappa - rate.gaussian,
+            )),
             saddle_orbit_morse_index: Some(rate.saddle_orbit_index),
             symmetry_number: Some(rate.symmetry),
             period_degrees: Some(360.0 / rate.symmetry as f64),

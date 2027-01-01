@@ -882,7 +882,8 @@ fn excess_of_period(decay: f64, quanta: f64) -> f64 {
     let step = end / STEPS as f64;
     let value = |i: usize| {
         let s = i as f64 * step;
-        (-decay * (1.0 - s.cos())).exp() * (quanta * (s - s.sin())).cos()
+        rgsafemath_core::exp_certified(-decay * (1.0 - rgsafemath_core::cos_certified(s)))
+            * rgsafemath_core::cos_certified(quanta * (s - rgsafemath_core::sin_certified(s)))
     };
     let inner: f64 = (1..STEPS).map(value).sum();
     let period = 2.0 * step * (inner + 0.5 * (value(0) + value(STEPS)));
@@ -962,7 +963,8 @@ fn energy_ratios(system: &Reduced, surface: &Surface) -> Option<[f64; 2]> {
         .copied()
         .fold(f64::INFINITY, f64::min);
     let [reactant, product] = system.states(turn).map(|state| state[0]);
-    let energy = 0.5 * (reactant + product) - (0.5 * (reactant - product)).hypot(system.coupling);
+    let energy = 0.5 * (reactant + product)
+        - rgsafemath_core::hypot_certified(0.5 * (reactant - product), system.coupling);
     let well = system.reactant_well()?;
     let floors = [well.value, system.lowest_product()];
     Some(floors.map(|floor| 2.0 * (energy - floor) / well.frequency))
@@ -972,7 +974,7 @@ fn energy_ratios(system: &Reduced, surface: &Surface) -> Option<[f64; 2]> {
 /// zero-point energy, half a quantum.
 fn without_energy(energy_ratios: Option<[f64; 2]>) -> f64 {
     energy_ratios.map_or(1.0, |[reactant, product]| {
-        (-0.5 * reactant.max(product)).exp()
+        rgsafemath_core::exp_certified(-0.5 * reactant.max(product))
     })
 }
 
@@ -1036,7 +1038,7 @@ fn report(
     }
     let excess = return_excess(system, &surface);
     if let Some(frequency) = system.closed_frequency() {
-        let remaining = (-2.0 * decay_of_return(&surface, frequency)).exp();
+        let remaining = rgsafemath_core::exp_certified(-2.0 * decay_of_return(&surface, frequency));
         if remaining > LARGEST_RETURN {
             return Err(GeneralizedNaRefusal::NoDecay {
                 remaining,
@@ -1054,9 +1056,9 @@ fn report(
     }
     let evaluations = evaluations + problem.evaluations() - before;
 
-    let ln_time = system.time.ln();
+    let ln_time = rgsafemath_core::ln_certified(system.time);
     let ln_scale = surface.ln_scale();
-    let c0_total = (ln_correlation - 2.0 * ln_time).exp();
+    let c0_total = rgsafemath_core::exp_certified(ln_correlation - 2.0 * ln_time);
     let energy_ratios = energy_ratios(system, &surface);
     let theory_error = theory_error(
         energy_ratios,
@@ -1079,7 +1081,9 @@ fn report(
         (taken, (whole - taken) / (1.0 + taken))
     });
     let (correction, correction_left) = correction.unzip();
-    let ln_rate = ln_scale - ln_time + rate.ln() + correction.unwrap_or(0.0).ln_1p();
+    let ln_rate = ln_scale - ln_time
+        + rgsafemath_core::ln_certified(rate)
+        + rgsafemath_core::ln1p_certified(correction.unwrap_or(0.0));
     let rate_zr = normal("the rate", ln_rate)?;
     let part = |electronic: usize| {
         let share = surface.sum(|p| match p.rate {
@@ -1097,8 +1101,10 @@ fn report(
             multiplicity: p.multiplicity,
             tau: p.sigma * system.time,
             action: p.action * system.hbar(),
-            c0_zr: p.flux * (p.ln_weight - 2.0 * ln_time).exp(),
-            rate_zr: p.rate.map(|rate| rate * (p.ln_weight - ln_time).exp()),
+            c0_zr: p.flux * rgsafemath_core::exp_certified(p.ln_weight - 2.0 * ln_time),
+            rate_zr: p
+                .rate
+                .map(|rate| rate * rgsafemath_core::exp_certified(p.ln_weight - ln_time)),
             residual: p.residual,
         })
         .collect();
@@ -1187,12 +1193,20 @@ fn expansion_change(
             let path = own.path.as_deref().unwrap_or_default();
             let found = problem.anharmonicity(&own.branch, surface.x_alpha, own.sigma, path, rules);
             if let Ok(found) = found {
-                unknown_at_path.add(share * found.ln_change.exp_m1(), own, found.node);
+                unknown_at_path.add(
+                    share * rgsafemath_core::expm1_certified(found.ln_change),
+                    own,
+                    found.node,
+                );
             }
             continue;
         };
-        at_path.add(share * found.anharmonic.exp_m1(), own, found.node);
-        let change = share * found.ln_rate.exp_m1();
+        at_path.add(
+            share * rgsafemath_core::expm1_certified(found.anharmonic),
+            own,
+            found.node,
+        );
+        let change = share * rgsafemath_core::expm1_certified(found.ln_rate);
         total += change;
         if largest.map_or(true, |(most, ..)| change.abs() > most) {
             largest = Some((change.abs(), own, found));
@@ -1227,7 +1241,7 @@ fn expansion_change(
     }
     // Only the width can be the reason without a like change of the minimum.
     let supports = |found: &Change| {
-        let minimum = found.ln_minimum.exp_m1();
+        let minimum = rgsafemath_core::expm1_certified(found.ln_minimum);
         minimum * total.signum() > LARGEST_EXPANSION_CHANGE
     };
     let Some((_, own, found)) = largest.filter(|(.., found)| supports(found)) else {
@@ -1245,7 +1259,7 @@ fn expansion_change(
 
 /// `exp(ln_value)`, or an error with the logarithm when it is no normal number.
 fn normal(what: &str, ln_value: f64) -> Result<f64, SiError> {
-    let value = ln_value.exp();
+    let value = rgsafemath_core::exp_certified(ln_value);
     if value.is_normal() {
         Ok(value)
     } else {

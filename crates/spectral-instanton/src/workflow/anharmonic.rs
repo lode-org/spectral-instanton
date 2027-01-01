@@ -1302,7 +1302,8 @@ pub(super) fn finish(
         summary.bar.beads = Some(summary.bar.beads.unwrap_or(0.0) + through.beads);
         (whole, leading) = (with - base.ln_kappa, without - base.ln_kappa);
         resummation = with - linear;
-        summary.path = (through.path).map(|path| (path.orbits_whole / path.orbits).ln());
+        summary.path = (through.path)
+            .map(|path| rgsafemath_core::ln_certified(path.orbits_whole / path.orbits));
         summary.saddle = through.path.map(|path| path.top_first);
         summary.crossover_shape = Some(leading);
     } else {

@@ -173,8 +173,14 @@ impl Rotor {
                 let terms: Vec<f64> = terms.map(|(e, weight)| weight * turn(e * time)).collect();
                 exact_sum_f64(&terms)
             };
-            let (real, imaginary) = (part(f64::cos), -part(f64::sin));
-            (real.hypot(imaginary) / sum, imaginary.atan2(real))
+            let (real, imaginary) = (
+                part(rgsafemath_core::cos_certified),
+                -part(rgsafemath_core::sin_certified),
+            );
+            (
+                rgsafemath_core::hypot_certified(real, imaginary) / sum,
+                rgsafemath_core::atan2_certified(imaginary, real),
+            )
         })
     }
 
@@ -188,7 +194,7 @@ impl Rotor {
         if self.linear {
             2.0 * self.moments[2] * energy
         } else {
-            8.0 / 3.0 * (2.0 * self.volume()).sqrt() * energy.powf(1.5)
+            8.0 / 3.0 * (2.0 * self.volume()).sqrt() * rgsafemath_core::pow_certified(energy, 1.5)
         }
     }
 }
@@ -425,14 +431,14 @@ impl Bond {
         for steps in [8, 24, 72] {
             for step in (0..steps).filter(|step| steps == 8 || step % 3 != 1) {
                 let angle = PI * (f64::from(step) + 0.5) / f64::from(steps);
-                let length = middle + half * angle.cos();
+                let length = middle + half * rgsafemath_core::cos_certified(angle);
                 let (left, _) = left(length)?;
                 if !(left > 0.0) {
                     // Next to an end this can be the noise, and the sum before has fewer points.
                     let by_noise = left > -4.0 * noise && found.error.is_finite();
                     return Ok(by_noise.then_some(found));
                 }
-                let width = half * angle.sin();
+                let width = half * rgsafemath_core::sin_certified(angle);
                 let term = if rotation == Rotation::Whole {
                     let inertia = self.reduced_mass * length * length;
                     2.0 * inertia * (2.0 * self.reduced_mass * left).sqrt() * width
@@ -549,7 +555,10 @@ pub(crate) mod tests {
         for energy in [0.001, 0.2, 1.0, 1.37, 5.0, 40.5] {
             let own = (&rotor, Rotation::Without);
             let (log, _) = log_smooth_density(&[0.7], own, energy).unwrap().unwrap();
-            assert!((log + 0.7_f64.ln()).abs() < 1e-14, "{energy}: {log}");
+            assert!(
+                (log + rgsafemath_core::ln_certified(0.7_f64)).abs() < 1e-14,
+                "{energy}: {log}"
+            );
         }
     }
 
@@ -560,11 +569,9 @@ pub(crate) mod tests {
         let [a, b, c]: [f64; 3] = [0.7, 1.3, 2.9];
         let at = |omega: &[f64], energy: f64| {
             let own = (&rotor, Rotation::Without);
-            log_smooth_density(omega, own, energy)
-                .unwrap()
-                .unwrap()
-                .0
-                .exp()
+            rgsafemath_core::exp_certified(
+                log_smooth_density(omega, own, energy).unwrap().unwrap().0,
+            )
         };
         for energy in [0.01, 0.8, 6.0] {
             let two = (energy + 0.5 * (a + b)) / (a * b);
@@ -583,16 +590,15 @@ pub(crate) mod tests {
         let omega = [40.0, 63.0, 63.0, 187.0, 211.0, 235.0];
         let rotor = Rotor::new([1.0, 1.0, 1.0]).unwrap();
         let count = StateCount::vibrations(&omega, 1.0, 1600);
-        let window = |energy: f64| 0.5 * (1.0 - (2.0 * PI * energy / 1600.0).cos());
+        let window =
+            |energy: f64| 0.5 * (1.0 - rgsafemath_core::cos_certified(2.0 * PI * energy / 1600.0));
         let levels = count.states.iter().enumerate();
         let levels: f64 = levels.map(|(j, states)| states * window(j as f64)).sum();
         let smooth = |energy: f64| {
             let own = (&rotor, Rotation::Without);
-            log_smooth_density(&omega, own, energy)
-                .unwrap()
-                .unwrap()
-                .0
-                .exp()
+            rgsafemath_core::exp_certified(
+                log_smooth_density(&omega, own, energy).unwrap().unwrap().0,
+            )
         };
         let energies = (1..1600).map(f64::from);
         let smooth: f64 = energies.map(|e| smooth(e) * window(e)).sum();
@@ -647,7 +653,8 @@ pub(crate) mod tests {
         };
         for energy in [0.1 * omega, 0.5 * omega, 0.05, 0.12] {
             let left = deep - energy;
-            let vibrations = (0.5 * mass).sqrt() * deep * length / left.powf(1.5);
+            let vibrations =
+                (0.5 * mass).sqrt() * deep * length / rgsafemath_core::pow_certified(left, 1.5);
             let turning = 2.0 * mass * deep * length * length * energy / left;
             for (rotation, expected) in [
                 (Rotation::Without, vibrations),
@@ -661,7 +668,7 @@ pub(crate) mod tests {
                     .log_density(&mut surface, rotation, energy, 0.0)
                     .unwrap();
                 let BondDensity { log, error, .. } = found.unwrap();
-                let apart = (log - expected.ln()).abs();
+                let apart = (log - rgsafemath_core::ln_certified(expected)).abs();
                 assert!(apart < 1e-6, "{rotation:?} {energy}: {apart:e} {error:e}");
             }
         }
@@ -682,12 +689,14 @@ pub(crate) mod tests {
         for noise in [1e-7, 1e-5] {
             for energy in [0.01_f64, 0.05] {
                 let left = deep - energy;
-                let expected = ((0.5 * mass).sqrt() * deep * length / left.powf(1.5)).ln();
+                let expected = rgsafemath_core::ln_certified(
+                    (0.5 * mass).sqrt() * deep * length / rgsafemath_core::pow_certified(left, 1.5),
+                );
                 let (mut misses, mut bars) = (Vec::new(), Vec::new());
                 for seed in 0..40 {
                     let mut surface = |r: f64| {
                         let part = 1.0 - length / r;
-                        let one = (1e7 * r + f64::from(seed)).sin();
+                        let one = rgsafemath_core::sin_certified(1e7 * r + f64::from(seed));
                         let slope = 2.0 * deep * part * length / (r * r);
                         Ok((deep * part * part + noise * one, slope))
                     };
@@ -716,7 +725,7 @@ pub(crate) mod tests {
             omega: wide * (2.0 * deep / mass).sqrt(),
         };
         let mut surface = |r: f64| {
-            let part = (-wide * (r - length)).exp();
+            let part = rgsafemath_core::exp_certified(-wide * (r - length));
             let out = (r - 9.0).max(0.0);
             let slope = 2.0 * deep * wide * part * (1.0 - part);
             Ok((
@@ -737,13 +746,14 @@ pub(crate) mod tests {
                 .unwrap()
         };
         // The time to the top grows with the logarithm of the distance from it.
-        let [far, near, close] = [1e-4, 1e-5, 1e-6].map(|below| at(below).log.exp());
+        let [far, near, close] =
+            [1e-4, 1e-5, 1e-6].map(|below| rgsafemath_core::exp_certified(at(below).log));
         assert!(
             ((close - near) / (near - far) - 1.0).abs() < 0.05,
             "{far} {near} {close}"
         );
         // Above the top the bond goes on to the wall.
-        assert!(at(-1e-5).log.exp() > 1.5 * close);
+        assert!(rgsafemath_core::exp_certified(at(-1e-5).log) > 1.5 * close);
     }
 
     /// Every combination of the quanta by three loops.
@@ -777,11 +787,16 @@ pub(crate) mod tests {
                 .states
                 .iter()
                 .enumerate()
-                .map(|(j, states)| states * (-beta * j as f64 * count.width).exp())
+                .map(|(j, states)| {
+                    states * rgsafemath_core::exp_certified(-beta * j as f64 * count.width)
+                })
                 .sum();
             let expected = log_vibrational_partition(&omega, beta)
                 + rotor.log_partition(rotation).unwrap()(beta);
-            assert!((sum.ln() - expected).abs() < 1e-3, "{rotation:?}: {sum}");
+            assert!(
+                (rgsafemath_core::ln_certified(sum) - expected).abs() < 1e-3,
+                "{rotation:?}: {sum}"
+            );
         }
     }
 
@@ -815,10 +830,11 @@ pub(crate) mod tests {
             let sum: f64 = (0..90)
                 .map(|j| {
                     let one = rotor.log_partition(Rotation::Momentum(j)).unwrap()(beta);
-                    f64::from(2 * j + 1) * one.exp()
+                    f64::from(2 * j + 1) * rgsafemath_core::exp_certified(one)
                 })
                 .sum();
-            let whole = rotor.log_partition(Rotation::Whole).unwrap()(beta).exp();
+            let whole =
+                rgsafemath_core::exp_certified(rotor.log_partition(Rotation::Whole).unwrap()(beta));
             assert!((sum / whole - 1.0).abs() < largest, "{sum} {whole}");
         }
     }
@@ -845,7 +861,8 @@ pub(crate) mod tests {
         let along = bond * bond * n * (n * n - 1.0) / 12.0;
         let across = 9.0 * off * off * (1.0 - 1.0 / n);
         let mixed = 3.0 * off * bond * from_centre;
-        let largest = 0.5 * (along + across + (along - across).hypot(2.0 * mixed));
+        let largest =
+            0.5 * (along + across + rgsafemath_core::hypot_certified(along - across, 2.0 * mixed));
         let smallest = mass * (along * across - mixed * mixed) / largest;
         ((0..atoms).flat_map(place).collect(), smallest)
     }

@@ -1,6 +1,9 @@
 //! `generic-pes-rate INPUT`: instanton rates on a built-in barrier or on a
 //! surface that another program computes.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod input;
 mod report;
 mod surface;

@@ -1,5 +1,8 @@
 //! Malonaldehyde validation driver for rgpot's generic XTB engine.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 #[path = "common/cpmd.rs"]
 mod cpmd;
 
@@ -220,7 +223,7 @@ fn normalized_stencil(
 fn direction_norm(direction: &[f64]) -> Result<f64, SiError> {
     let mut length = 0.0_f64;
     for component in direction {
-        length = length.hypot(*component);
+        length = rgsafemath_core::hypot_certified(length, *component);
         require_finite(length, "malonaldehyde HVP direction norm")?;
     }
     Ok(length)
@@ -972,7 +975,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rate.rejected
                 );
                 if at_archive_temperature(temperature) {
-                    let kappa = rate.log_kappa.exp();
+                    let kappa = rgsafemath_core::exp_certified(rate.log_kappa);
                     println!(
                         "kappa={kappa:.12} archive={ARCHIVE_KAPPA_100K:.12} \
                          absolute_error={:.9e} referee_ln_kappa={ARCHIVE_LN_KAPPA_100K:.15} \

@@ -178,7 +178,7 @@ impl Vibration {
         Self {
             square,
             unit: v.iter().zip(masses).map(|(v, m)| v / m.sqrt()).collect(),
-            amplitude: (0.5 / (omega * (0.5 * beta * omega).tanh())).sqrt(),
+            amplitude: (0.5 / (omega * rgsafemath_core::tanh_certified(0.5 * beta * omega))).sqrt(),
         }
     }
 }

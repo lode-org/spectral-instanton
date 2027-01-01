@@ -12,6 +12,9 @@
 //! si-same-host --cbe build/libcbe.so --saddle testdata/cbe_saddle_x.f64 --samples 6 --out build/same-host-forces.json
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;

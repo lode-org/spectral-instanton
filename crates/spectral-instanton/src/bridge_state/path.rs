@@ -478,7 +478,7 @@ fn cooled<S: Surface>(
         }
         x = path.x;
         let next = beta.min(COOLING * now);
-        product = path.times[1] * (next / now).powf(PRODUCT_TIME_GROWTH);
+        product = path.times[1] * rgsafemath_core::pow_certified(next / now, PRODUCT_TIME_GROWTH);
         now = next;
     }
 }
@@ -538,8 +538,8 @@ impl StepPath {
             let phase = (0.5 * fastest[which] * times[which].abs()).clamp(1e-2, 50.0);
             for (point, node) in element.points.iter().zip(&ring.nodes) {
                 let part = before[which] + 0.5 * element.share * (1.0 + node);
-                let away = (phase * (1.0 - 2.0 * part)).cosh() - 1.0;
-                let left = away / (phase.cosh() - 1.0);
+                let away = rgsafemath_core::cosh_certified(phase * (1.0 - 2.0 * part)) - 1.0;
+                let left = away / (rgsafemath_core::cosh_certified(phase) - 1.0);
                 for (k, own) in x[point * d..(point + 1) * d].iter_mut().enumerate() {
                     *own = middle[k] + left * (hop[k] - middle[k]);
                 }

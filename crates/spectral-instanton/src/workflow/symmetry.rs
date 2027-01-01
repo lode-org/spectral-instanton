@@ -184,7 +184,8 @@ impl Path {
                 sine += mass * dot(line, cross(*off, *to));
                 cosine += mass * dot(*off, *to);
             }
-            let (sine, cosine) = sine.atan2(cosine).sin_cos();
+            let (sine, cosine) =
+                rgsafemath_core::sincos_certified(rgsafemath_core::atan2_certified(sine, cosine));
             for (row, (along, off)) in rows.iter_mut().zip(&parts) {
                 let aside = cross(line, *off);
                 row[place] = [0, 1, 2].map(|k| {

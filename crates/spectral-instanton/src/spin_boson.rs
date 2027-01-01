@@ -160,11 +160,11 @@ impl Correlation<'_> {
     fn at(&self, t: f64) -> (f64, f64) {
         let (mut decay, mut phase) = (0.0, -self.driving_force * t);
         for ((omega, sum), difference) in self.omega.iter().zip(&self.sum).zip(&self.difference) {
-            decay += 2.0 * sum * (0.5 * omega * t).sin().powi(2);
-            phase += difference * (omega * t).sin();
+            decay += 2.0 * sum * rgsafemath_core::sin_certified(0.5 * omega * t).powi(2);
+            phase += difference * rgsafemath_core::sin_certified(omega * t);
         }
         let modulus = exp_certified(-decay);
-        (modulus * phase.cos(), modulus)
+        (modulus * rgsafemath_core::cos_certified(phase), modulus)
     }
 
     /// Integral of the modulus from `start` over `length`, in `panels` equal panels.
@@ -173,7 +173,7 @@ impl Correlation<'_> {
         let modulus = |t: f64| {
             let mut decay = 0.0;
             for (omega, sum) in self.omega.iter().zip(&self.sum) {
-                decay += 2.0 * sum * (0.5 * omega * t).sin().powi(2);
+                decay += 2.0 * sum * rgsafemath_core::sin_certified(0.5 * omega * t).powi(2);
                 if decay > DECAYED_EXPONENT {
                     return 0.0;
                 }
@@ -239,7 +239,7 @@ fn oscillator_rule(modes: usize, damping: f64) -> Result<(Vec<f64>, Vec<f64>), S
     let square: Vec<f64> = (0..DENSITY_POINTS)
         .map(|k| {
             let place = 2.0 * k as f64 / (DENSITY_POINTS - 1) as f64 - 1.0;
-            (2.0 * DENSITY_RANGE * place).exp()
+            rgsafemath_core::exp_certified(2.0 * DENSITY_RANGE * place)
         })
         .collect();
     // The share of `lambda` in a step of the logarithm of the frequency.
@@ -256,7 +256,7 @@ fn oscillator_rule(modes: usize, damping: f64) -> Result<(Vec<f64>, Vec<f64>), S
     for pole in 1..modes {
         // Neighbours in this order are far apart, which keeps the vectors independent.
         let place = van_der_corput(pole);
-        let pole = slowest * (fastest / slowest).powf(place);
+        let pole = slowest * rgsafemath_core::pow_certified(fastest / slowest, place);
         let last = &basis[basis.len() - 1];
         let mut next: Vec<f64> = last
             .iter()
@@ -331,7 +331,7 @@ impl SpinBoson {
         }
         let f = modes as f64;
         let omega: Vec<f64> = (0..modes)
-            .map(|j| cutoff * ((j as f64 + 0.5) * PI / (2.0 * f)).tan())
+            .map(|j| cutoff * rgsafemath_core::tan_certified((j as f64 + 0.5) * PI / (2.0 * f)))
             .collect();
         let share = reorganization_energy / f;
         Ok(Self {

@@ -831,7 +831,10 @@ impl BendPlane {
             } => {
                 let quantum = along.sqrt();
                 let harmonic = log_turn(*square, beta)
-                    - (0.5 * beta * quantum + (-(-beta * quantum).exp()).ln_1p());
+                    - (0.5 * beta * quantum
+                        + rgsafemath_core::ln1p_certified(-rgsafemath_core::exp_certified(
+                            -beta * quantum,
+                        )));
                 let quartic = self.quartic().unwrap_or(0.0);
                 // Without a quartic term the two curvatures are one, and the smaller one is
                 // that of the forces.
@@ -1050,7 +1053,7 @@ fn pair_of_bends(
 
 /// The inverse temperature of a classical oscillator with the width of the quantum one.
 fn classical_beta(quantum: f64, beta: f64) -> f64 {
-    2.0 / quantum * (0.5 * beta * quantum).tanh()
+    2.0 / quantum * rgsafemath_core::tanh_certified(0.5 * beta * quantum)
 }
 
 /// `ln int exp(-beta (c r^2 / 2 + a r^4)) d^2r`.
@@ -1125,7 +1128,7 @@ impl Form {
             + colder * self.energy(self.rest)
             - bent;
         let x = 0.5 * beta * quantum;
-        let part = 1.0 / x.tanh() - 1.0 / x;
+        let part = 1.0 / rgsafemath_core::tanh_certified(x) - 1.0 / x;
         Ok(classical + 3.0 * beta / (8.0 * self.rest) * part * part)
     }
 
@@ -1195,7 +1198,7 @@ impl Form {
             let most = logs.iter().copied().fold(log, f64::max);
             let falls = logs.last().is_some_and(|before| log < *before);
             logs.push(log);
-            if falls && log - most < LAST.ln() {
+            if falls && log - most < rgsafemath_core::ln_certified(LAST) {
                 let shares: Vec<f64> = logs.iter().map(|log| exp_certified(log - most)).collect();
                 return Ok(most + ln_certified(exact_sum_f64(&shares)));
             }

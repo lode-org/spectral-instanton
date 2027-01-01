@@ -581,7 +581,7 @@ impl Pair {
             *action = side * rules.action(state, energy, turn, crossing);
         }
         let between = 2.0 * (actions[0] - actions[1]).abs();
-        let z = (0.75 * between).cbrt().powi(2);
+        let z = rgsafemath_core::cbrt_certified(0.75 * between).powi(2);
         let speed = (2.0 * above.abs()).sqrt();
         let mean = (4.0 * PI / (speed * (slopes[0] - slopes[1]).abs())).sqrt();
         let function = airy(-sign * z).ok()?;
@@ -696,9 +696,10 @@ impl Pair {
             let action = rules.action(&self.reactant, energy, end, *q);
             let y = if *q > left && *q < right {
                 let action = if outer { action } else { half - action };
-                square.sqrt() * allowed_angle(2.0 * action / square).cos()
+                square.sqrt() * rgsafemath_core::cos_certified(allowed_angle(2.0 * action / square))
             } else {
-                let y = square.sqrt() * forbidden_angle(2.0 * action / square).cosh();
+                let y = square.sqrt()
+                    * rgsafemath_core::cosh_certified(forbidden_angle(2.0 * action / square));
                 if outer {
                     y
                 } else {
@@ -717,9 +718,10 @@ impl Pair {
         let mut argument = Vec::with_capacity(count);
         let mut stretch = Vec::with_capacity(count);
         for q in &places {
-            let size = (1.5 * rules.action(&self.product, energy, turn, *q))
-                .cbrt()
-                .powi(2);
+            let size = rgsafemath_core::cbrt_certified(
+                1.5 * rules.action(&self.product, energy, turn, *q),
+            )
+            .powi(2);
             argument.push(if (q - turn) * open > 0.0 { -size } else { size });
             stretch.push(size.sqrt() / momentum(&self.product, *q));
         }
@@ -817,19 +819,22 @@ fn allowed_angle(area: f64) -> f64 {
         return PI - allowed_angle((PI - area).max(0.0));
     }
     // The first step from this lower bound ends above the root, and all others come from there.
-    newton((1.5 * area).cbrt(), |x| {
-        let (sin, cos) = x.sin_cos();
+    newton(rgsafemath_core::cbrt_certified(1.5 * area), |x| {
+        let (sin, cos) = rgsafemath_core::sincos_certified(x);
         [x - sin * cos - area, 2.0 * sin * sin]
     })
 }
 
 /// `x` with `sinh(x) cosh(x) - x = area`.
 fn forbidden_angle(area: f64) -> f64 {
-    let small = (1.5 * area).cbrt();
-    let large = 0.5 * (2.0 * area).asinh() + 1.0;
+    let small = rgsafemath_core::cbrt_certified(1.5 * area);
+    let large = 0.5 * rgsafemath_core::asinh_certified(2.0 * area) + 1.0;
     let start = if area > 1.0 { small.min(large) } else { small };
     newton(start, |x| {
-        let (sinh, cosh) = (x.sinh(), x.cosh());
+        let (sinh, cosh) = (
+            rgsafemath_core::sinh_certified(x),
+            rgsafemath_core::cosh_certified(x),
+        );
         [sinh * cosh - x - area, 2.0 * sinh * sinh]
     })
 }

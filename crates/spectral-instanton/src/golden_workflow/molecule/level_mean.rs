@@ -108,7 +108,7 @@ impl Sums {
 
 /// `1 / (1 - exp(-x))`, the sum of a geometric series.
 fn series(x: f64) -> f64 {
-    -1.0 / (-x.max(f64::MIN_POSITIVE)).exp_m1()
+    -1.0 / rgsafemath_core::expm1_certified(-x.max(f64::MIN_POSITIVE))
 }
 
 /// The levels of a bond at every angular momentum. A long bond has hundreds of these at one

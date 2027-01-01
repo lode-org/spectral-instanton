@@ -70,7 +70,11 @@ impl RigidSplit {
             });
         }
         let basis = ward_rigid_basis(x, &vec![0.0; d], masses, true)?;
-        let logs: Vec<f64> = basis.sigma.iter().map(|sigma| 2.0 * sigma.ln()).collect();
+        let logs: Vec<f64> = basis
+            .sigma
+            .iter()
+            .map(|sigma| 2.0 * rgsafemath_core::ln_certified(*sigma))
+            .collect();
         Ok(Self {
             modes: basis.rank,
             log_det: exact_sum_f64(&logs),
@@ -197,7 +201,10 @@ fn harmonic_partition(
     period: f64,
     place: &str,
 ) -> Result<HarmonicPartition, SiError> {
-    let mut terms = vec![-0.5 * split.modes as f64 * period.ln(), 0.5 * split.log_det];
+    let mut terms = vec![
+        -0.5 * split.modes as f64 * rgsafemath_core::ln_certified(period),
+        0.5 * split.log_det,
+    ];
     let n = vibrations.nrows();
     let mut frequencies = Vec::with_capacity(n);
     let mut rounding = 0.0;
@@ -215,7 +222,8 @@ fn harmonic_partition(
         let phase = 0.5 * period * frequency;
         terms.push(-(LN_2 + log_sinh_positive(phase)));
         // d ln sinh(phase) = phase coth(phase) d ln(curvature) / 2
-        rounding -= 0.5 * phase / phase.tanh() * (-margin / curvature).ln_1p();
+        rounding -= 0.5 * phase / rgsafemath_core::tanh_certified(phase)
+            * rgsafemath_core::ln1p_certified(-margin / curvature);
         frequencies.push(frequency);
     }
     Ok(HarmonicPartition {
@@ -261,7 +269,7 @@ pub(crate) fn reactant_partition(
     let vibrations = split.reduce(&mass_weighted(well.hessian, masses)?);
     let mut partition = harmonic_partition(&split, &vibrations, period, "reactant minimum")?;
     partition.log = exact_sum_f64(&[
-        well.spin_degeneracy.ln(),
+        rgsafemath_core::ln_certified(well.spin_degeneracy),
         -well.energy * period / hbar,
         partition.log,
     ]);
@@ -634,9 +642,9 @@ pub(super) fn log_unnormalized_rate<R: Pes, P: Pes>(
 ) -> Result<f64, SiError> {
     let coupling = pair.resolve_coupling(hop)?;
     Ok(exact_sum_f64(&[
-        0.5 * (2.0 * PI * pair.hbar).ln(),
-        2.0 * (coupling.abs() / pair.hbar).ln(),
-        -0.5 * tau_curvature.abs().ln(),
+        0.5 * rgsafemath_core::ln_certified(2.0 * PI * pair.hbar),
+        2.0 * rgsafemath_core::ln_certified(coupling.abs() / pair.hbar),
+        -0.5 * rgsafemath_core::ln_certified(tau_curvature.abs()),
         log_fluctuation,
         -action / pair.hbar,
     ]))
@@ -754,21 +762,22 @@ pub fn na_tst_and_wc_rate(
     }
 
     let log_na_tst_rate = exact_sum_f64(&[
-        0.5 * (2.0 * PI / (beta * hbar * hbar)).ln(),
-        2.0 * crossing.coupling.abs().ln(),
-        -hbar.ln(),
-        -delta_grad_mw.ln(),
+        0.5 * rgsafemath_core::ln_certified(2.0 * PI / (beta * hbar * hbar)),
+        2.0 * rgsafemath_core::ln_certified(crossing.coupling.abs()),
+        -rgsafemath_core::ln_certified(hbar),
+        -rgsafemath_core::ln_certified(delta_grad_mw),
         crossing_part.log,
         extra_turn,
         -reactant_part.log,
         -beta * crossing.energy,
     ]);
-    let na_tst_rate = log_na_tst_rate.exp();
+    let na_tst_rate = rgsafemath_core::exp_certified(log_na_tst_rate);
     // (k_B T_o)^3 = (hbar^2 / 24) (s_R s_P / (s_R - s_P))^2
-    let kb_t_onset =
-        (hbar * hbar / 24.0 * (slope_r * slope_p / (slope_r - slope_p)).powi(2)).cbrt();
+    let kb_t_onset = rgsafemath_core::cbrt_certified(
+        hbar * hbar / 24.0 * (slope_r * slope_p / (slope_r - slope_p)).powi(2),
+    );
     let t_onset_over_t = beta * kb_t_onset;
-    let kappa_wc = t_onset_over_t.powi(3).exp();
+    let kappa_wc = rgsafemath_core::exp_certified(t_onset_over_t.powi(3));
     Ok(NaTstWcRate {
         na_tst_rate,
         log_na_tst_rate,

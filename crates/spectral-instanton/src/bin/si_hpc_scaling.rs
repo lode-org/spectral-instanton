@@ -10,6 +10,9 @@
 //! - 51-DOF H/Ta(110) BCC Tantalum interstitial diffusion (`ta_h/*.con`, `dim = 51 * N`)
 //! - 192-DOF periodic Ice-Ih 64-atom proton-transfer cell (`dim = 192 * N`)
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -179,11 +182,11 @@ fn project_coupled_kink(
                 h
             };
             let tau = sched.tau(u);
-            let q0 = -pes.well_half_span * (0.5 * omega_bar * tau).tanh();
+            let q0 = -pes.well_half_span * rgsafemath_core::tanh_certified(0.5 * omega_bar * tau);
             let phi = if n == 0 {
                 1.0
             } else {
-                sqrt2 * ((n as f64) * pi * u).cos()
+                sqrt2 * rgsafemath_core::cos_certified((n as f64) * pi * u)
             };
             c_modes[n * d] += wu * q0 * phi;
             for a in 1..d {
@@ -587,7 +590,7 @@ fn export_orbit_con(out_dir: &Path, sys: &BuiltSystem) -> Result<Option<ConOrbit
                     let p = if n == 0 {
                         1.0
                     } else {
-                        sqrt2 * ((n as f64) * pi * u).cos()
+                        sqrt2 * rgsafemath_core::cos_certified((n as f64) * pi * u)
                     };
                     disp += sys.c_modes[n * d + alpha] * p;
                 }

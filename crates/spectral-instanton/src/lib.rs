@@ -23,6 +23,9 @@
 //! [`coherent_certificate::ldl_residual_bound`], which is a bound for any
 //! number, and of the LAPACK backends of [`hpc`], which use a threaded BLAS.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod acc1x;
 mod action;
 mod anharmonic;

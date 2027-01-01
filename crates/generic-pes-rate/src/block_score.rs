@@ -170,7 +170,7 @@ fn score_transverse(
         "time residual {residual} eigen_error {eigen_error} shift_bound {shift_error_bound} certified_gap {sigma} tau {tau}"
     );
     Ok(Transverse {
-        log_abs_kept: log_shift - (lambda + tau).abs().ln(),
+        log_abs_kept: log_shift - rgsafemath_core::ln_certified((lambda + tau).abs()),
         n_negative_kept: n_kept_neg,
         n_removed: 1,
         gap_ratio,
@@ -287,7 +287,10 @@ fn next_mode(
     for (i, slot) in v.iter_mut().enumerate() {
         let bead = i / n;
         let ang = 2.0 * std::f64::consts::PI * bead as f64 / diag.len() as f64;
-        *slot = (2.0 * ang).cos() + 0.3 * (3.0 * ang).sin() + 0.15 * ang.sin() + 0.25;
+        *slot = rgsafemath_core::cos_certified(2.0 * ang)
+            + 0.3 * rgsafemath_core::sin_certified(3.0 * ang)
+            + 0.15 * rgsafemath_core::sin_certified(ang)
+            + 0.25;
     }
     v = normalize(&project_out(&v, mode));
     let mut value = rayleigh_matvec(diag, n, spring, &v)?;
@@ -387,8 +390,8 @@ fn matvec_cyclic(
 pub fn spring_ring_kept_log(spring: f64, beads: usize) -> f64 {
     let mut log = 0.0;
     for j in 1..beads {
-        let s = (std::f64::consts::PI * j as f64 / beads as f64).sin();
-        log += (4.0 * spring * s * s).ln();
+        let s = rgsafemath_core::sin_certified(std::f64::consts::PI * j as f64 / beads as f64);
+        log += rgsafemath_core::ln_certified(4.0 * spring * s * s);
     }
     log
 }

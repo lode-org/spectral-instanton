@@ -5,6 +5,9 @@
 //! (`certify/beyond_rpi_scoreboard.py`, `notes/net-saddle.md`). Exact `ln κ`
 //! is not computed here; `scripts/exact_eckart_crossover.py` is the referee.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use spectral_instanton::EckartFamily;
 
 fn cell(value: Option<f64>) -> String {

@@ -251,7 +251,7 @@ fn dihedral(x: &[[Dual; 3]; 4]) -> (f64, [[Dual; 3]; 4]) {
     let length = inner(g, g).sqrt();
     let u = g.map(|v| v / length);
     let (up, uq) = (cross(u, p), cross(u, q));
-    let angle = inner(up, q).re.atan2(inner(up, uq).re);
+    let angle = rgsafemath_core::atan2_certified(inner(up, q).re, inner(up, uq).re);
     let (high_p, high_q) = (inner(p, u) / length, inner(q, u) / length);
     let (np, nq) = (inner(up, up), inner(uq, uq));
     let df = up.map(|v| -(v / np));
@@ -376,11 +376,11 @@ impl Turn {
         for x in beads.chunks_exact(d) {
             for (four, zero) in &self.pairs {
                 let (angle, _) = dihedral(&four.map(|i| place(x, i)));
-                sine += (angle - zero).sin();
-                cosine += (angle - zero).cos();
+                sine += rgsafemath_core::sin_certified(angle - zero);
+                cosine += rgsafemath_core::cos_certified(angle - zero);
             }
         }
-        sine.atan2(cosine)
+        rgsafemath_core::atan2_certified(sine, cosine)
     }
 
     /// Turn the rotor of one geometry by `angle` about its axis.
@@ -420,7 +420,7 @@ fn turn_atoms(x: &mut [f64], axis: [usize; 2], atoms: impl Iterator<Item = usize
     let g = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let length = dot(&g, &g).sqrt();
     let u = g.map(|v| v / length);
-    let (s, c) = angle.sin_cos();
+    let (s, c) = rgsafemath_core::sincos_certified(angle);
     for atom in atoms {
         let p = at_offset(x, atom, b);
         let along = dot(&p, &u);
@@ -465,7 +465,10 @@ fn azimuth(x: &[f64], axis: [usize; 2], atom: usize) -> (f64, f64) {
     ];
     let p = at_offset(x, atom, origin);
     let (c, s) = (dot(&p, &e), dot(&p, &h));
-    (s.atan2(c), c.hypot(s))
+    (
+        rgsafemath_core::atan2_certified(s, c),
+        rgsafemath_core::hypot_certified(c, s),
+    )
 }
 
 fn greatest_common_divisor(a: usize, b: usize) -> usize {
@@ -514,7 +517,7 @@ fn fold<P: Pes>(
             let atoms = group.iter().map(|&(_, atom)| atom);
             turn_atoms(&mut x, axis, atoms, side * 0.5 * PI / m as f64);
             for (i, x) in x.iter_mut().enumerate() {
-                *x += EXCHANGE_STEP * (1.0 + 2.3 * i as f64).sin();
+                *x += EXCHANGE_STEP * rgsafemath_core::sin_certified(1.0 + 2.3 * i as f64);
             }
             if tells_apart(&x, &pairs, pes, beta)? {
                 unlike = true;
@@ -550,7 +553,7 @@ fn tells_apart<P: Pes>(
     for point in 0..EXCHANGE_NEARBY {
         let mut moved = x.to_vec();
         for (i, v) in moved.iter_mut().enumerate() {
-            *v += EXCHANGE_SHIFT * (point as f64 * (1.0 + i as f64)).sin();
+            *v += EXCHANGE_SHIFT * rgsafemath_core::sin_certified(point as f64 * (1.0 + i as f64));
         }
         let mut exchanged = moved.clone();
         for &(from, to) in pairs {
@@ -620,7 +623,7 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
         let n = ring.n as f64;
         let share = (0..ring.n)
             .map(|j| {
-                let lean = tilt * (PI * (j as f64 + 0.5) / n).cos();
+                let lean = tilt * rgsafemath_core::cos_certified(PI * (j as f64 + 0.5) / n);
                 (1.0 + lean) / n
             })
             .collect();
@@ -825,7 +828,7 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
         let mut log = -ring.action;
         let (sector, borders) = if held {
             let angle = self.angle(&ring.y, ring.angle);
-            log -= angle.norm.ln();
+            log -= rgsafemath_core::ln_certified(angle.norm);
             (
                 self.bordered(&mut blocks, &rigid, &angle, ring.multiplier),
                 RIGID + 1,
@@ -844,7 +847,7 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
             .zip(odd.negative.checked_sub(1))
             .ok_or_else(|| SiError::runtime("a bordered sector lost its border"))?;
         log += linalg::lu_logabs(&gram(&rigid, RIGID, &generators, RIGID), RIGID)?;
-        log += speed.ln() - 0.5 * (even.logabs + odd.logabs);
+        log += rgsafemath_core::ln_certified(speed) - 0.5 * (even.logabs + odd.logabs);
         if !log.is_finite() {
             return Err(SiError::NonFinite {
                 quantity: std::borrow::Cow::Borrowed("weight of a turned ring"),
@@ -1004,14 +1007,14 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
             let mut nodes = gauss_jacobi_rule(order, -0.5, -0.5)?.nodes;
             nodes.sort_by(|a, b| b.total_cmp(a));
             for x in nodes {
-                let offset = x.acos() / self.turn.symmetry as f64;
+                let offset = rgsafemath_core::acos_certified(x) / self.turn.symmetry as f64;
                 logs.push(self.value(origin + offset, fall)?);
                 logs.push(self.value(origin - offset, fall)?);
             }
             order *= 2;
         }
         let step = period / angles as f64;
-        Ok(log_sum_exp_certified(&logs) + step.ln())
+        Ok(log_sum_exp_certified(&logs) + rgsafemath_core::ln_certified(step))
     }
 
     /// How much the integral moves when the action at each angle comes from its slope,
@@ -1361,7 +1364,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         (None, None) => return Err(SiError::runtime("no orbit of index 1 was found")),
     };
     // `ln sqrt(β_N/π)` of the coarse ring. The fine one has half its `β_N`.
-    let scale = 0.5 * (beta / ((2 * n) as f64 * PI)).ln();
+    let scale = 0.5 * rgsafemath_core::ln_certified(beta / ((2 * n) as f64 * PI));
     let doubling =
         (fine_low - fine.log_gaussian - 0.5 * std::f64::consts::LN_2) - (low - coarse.log_gaussian);
     let corrected = gaussian + scale - coarse.log_gaussian + (1.0 + RICHARDSON) * doubling;
@@ -1376,11 +1379,11 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         beads: doubling.abs() + 2.0 * (1.0 + RICHARDSON) * noise,
         angle: change,
         coordinate,
-        winding: 2.0 * (-turning).exp(),
+        winding: 2.0 * rgsafemath_core::exp_certified(-turning),
         energies,
     };
     let exchange = if turn.symmetry > 1 {
-        2.0 * (-turning / (turn.symmetry * turn.symmetry) as f64).exp()
+        2.0 * rgsafemath_core::exp_certified(-turning / (turn.symmetry * turn.symmetry) as f64)
     } else {
         0.0
     };

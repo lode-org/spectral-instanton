@@ -267,7 +267,8 @@ impl Returns {
                     reacting: Some(reacting),
                     reacting_to_foot: Some(to_foot),
                     share: Some(share),
-                    bar: (on_a_line && share >= SMALLEST_SHARE).then(|| (-share.ln()).max(0.0)),
+                    bar: (on_a_line && share >= SMALLEST_SHARE)
+                        .then(|| (-rgsafemath_core::ln_certified(share)).max(0.0)),
                     forces,
                     refusal: None,
                 }
@@ -367,7 +368,7 @@ impl Hop {
                 (1.0 + ratio).recip().sqrt()
             })
             .product();
-        let angle = cosine.min(1.0).acos().to_degrees();
+        let angle = rgsafemath_core::acos_certified(cosine.min(1.0)).to_degrees();
         if angle >= LARGEST_ANGLE || angle.is_nan() {
             return None;
         }
@@ -463,7 +464,7 @@ impl Hop {
         for (at, ((_, step), numbers)) in self.modes.iter().zip(momenta).enumerate() {
             for (v, number) in v.chunks_exact_mut(d).zip(numbers) {
                 let number = if at == 0 {
-                    (-2.0 * number.ln()).sqrt()
+                    (-2.0 * rgsafemath_core::ln_certified(*number)).sqrt()
                 } else {
                     normal(*number)
                 };
@@ -596,7 +597,9 @@ impl Hop {
                 let along = at as f64 * (POINTS - 1) as f64 / (GRID - 1) as f64;
                 let left = (along as usize).min(POINTS - 2);
                 let part = along - left as f64;
-                sum += (-(1.0 - part) * exponent(left) - part * exponent(left + 1)).exp();
+                sum += rgsafemath_core::exp_certified(
+                    -(1.0 - part) * exponent(left) - part * exponent(left + 1),
+                );
                 sum
             })
             .collect();
@@ -683,9 +686,12 @@ fn curvature_aside(
 
 /// Eigenvalues of `[[a, c], [c, b]]`, the smaller one first, with their unit vectors.
 fn both_axes([a, b, c]: [f64; 3]) -> ([f64; 2], [[f64; 2]; 2]) {
-    let turn = 0.5 * (2.0 * c).atan2(a - b);
-    let (sine, cosine) = turn.sin_cos();
-    let (middle, half) = (0.5 * (a + b), (0.5 * (a - b)).hypot(c));
+    let turn = 0.5 * rgsafemath_core::atan2_certified(2.0 * c, a - b);
+    let (sine, cosine) = rgsafemath_core::sincos_certified(turn);
+    let (middle, half) = (
+        0.5 * (a + b),
+        rgsafemath_core::hypot_certified(0.5 * (a - b), c),
+    );
     (
         [middle - half, middle + half],
         [[-sine, cosine], [cosine, sine]],
@@ -757,7 +763,9 @@ fn normal(below: f64) -> f64 {
     let (mut low, mut high) = (0.0, 40.0);
     for _ in 0..60 {
         let y: f64 = 0.5 * (low + high);
-        if 0.5 * (-0.5 * y * y).exp() * erfcx(y / std::f64::consts::SQRT_2) > tail {
+        if 0.5 * rgsafemath_core::exp_certified(-0.5 * y * y) * erfcx(y / std::f64::consts::SQRT_2)
+            > tail
+        {
             low = y;
         } else {
             high = y;

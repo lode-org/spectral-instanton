@@ -172,7 +172,9 @@ pub(crate) fn raised_curvature(
         let mut speed2 = 0.0;
         for (a, mass) in masses.iter().enumerate() {
             let slope: f64 = (1..k_count)
-                .map(|k| k as f64 * coeff[k * d + a] * (k as f64 * phi).sin())
+                .map(|k| {
+                    k as f64 * coeff[k * d + a] * rgsafemath_core::sin_certified(k as f64 * phi)
+                })
                 .sum();
             speed2 += mass * (slope * rate).powi(2);
         }
@@ -212,11 +214,13 @@ pub(crate) fn raised_curvature(
     for (at, weight) in quad.phi.iter().zip(&quad.weight) {
         // The inverse square roots at both ends go into the sine.
         let angle = PI * (at - 0.5);
-        let phi = 0.5 * (from + to) + 0.5 * (to - from) * angle.sin();
+        let phi = 0.5 * (from + to) + 0.5 * (to - from) * rgsafemath_core::sin_certified(angle);
         let (rate, left) = motion(phi)?;
         if left > 0.0 {
             let slowed = ((left + 2.0 * rise) / left).sqrt();
-            sum += weight * PI * angle.cos() * (to - from) / rate * vss(phi) * slowed;
+            sum += weight * PI * rgsafemath_core::cos_certified(angle) * (to - from) / rate
+                * vss(phi)
+                * slowed;
         }
     }
     finite(sum, "the curvature moment of a higher path").map(Some)
@@ -261,7 +265,7 @@ pub(crate) fn orbit_moments<P: Pes>(
         dtau[i] = finite(2.0 * PI * quad.weight[i] / r, "an orbit time weight")?;
         for k in 0..k_count {
             let kf = k as f64;
-            let (s, c) = (kf * phi).sin_cos();
+            let (s, c) = rgsafemath_core::sincos_certified(kf * phi);
             for a in 0..d {
                 let ck = coeff[k * d + a];
                 xs[i * d + a] += ck * c;
@@ -385,8 +389,8 @@ pub fn dunham_family<P: Pes>(
             "the family needs β_max above the crossover β_c",
         ));
     }
-    let lo = beta_c.ln();
-    let hi = beta_max.ln();
+    let lo = rgsafemath_core::ln_certified(beta_c);
+    let hi = rgsafemath_core::ln_certified(beta_max);
     let mid = 0.5 * (hi + lo);
     let half = 0.5 * (hi - lo);
     let mut samples = vec![OrbitSample {
@@ -406,9 +410,9 @@ pub fn dunham_family<P: Pes>(
         let lam = if j == 0 {
             hi
         } else {
-            mid + half * (PI * j as f64 / intervals as f64).cos()
+            mid + half * rgsafemath_core::cos_certified(PI * j as f64 / intervals as f64)
         };
-        let beta = lam.exp();
+        let beta = rgsafemath_core::exp_certified(lam);
         let mut calls = CallTally::<dyn Pes>::new(pes);
         let rate = match cold_path(&mut calls, system, beta) {
             Ok(rate) => {
@@ -535,7 +539,7 @@ fn panel_rule(a: f64, b: f64, panels: usize, rule: &crate::golden::Quad) -> Vec<
     for p in 0..panels {
         let left = a + p as f64 * width;
         for (s, w) in rule.phi.iter().zip(&rule.weight) {
-            out.push((left + s * width, (w * width).ln()));
+            out.push((left + s * width, rgsafemath_core::ln_certified(w * width)));
         }
     }
     out
@@ -576,7 +580,7 @@ impl Curves {
         let chxx = derivative(&chx);
         let g: Vec<f64> = xs
             .iter()
-            .map(|&x| -(mid + half * x).exp() * clenshaw(&cex, x))
+            .map(|&x| -rgsafemath_core::exp_certified(mid + half * x) * clenshaw(&cex, x))
             .collect();
         let cw0 = antiderivative(&fit(xs, &g)?);
         Ok(Curves {
@@ -607,9 +611,10 @@ impl Curves {
         let mut lo = -1.0_f64;
         let mut hi = 1.0_f64;
         let mut x = 0.0_f64;
-        let max_iters = (-f64::EPSILON.ln() / std::f64::consts::LN_2).ceil() as usize;
+        let max_iters =
+            (-rgsafemath_core::ln_certified(f64::EPSILON) / std::f64::consts::LN_2).ceil() as usize;
         let f_tol = 64.0 * f64::EPSILON;
-        let x_tol = f64::EPSILON.powf(0.75);
+        let x_tol = rgsafemath_core::pow_certified(f64::EPSILON, 0.75);
         for _ in 0..max_iters {
             let fx = clenshaw(&self.ce, x) - e;
             if fx.abs() <= f_tol * (1.0 + e.abs()) {
@@ -651,8 +656,8 @@ fn integrate(
         .iter()
         .filter(|s| s.node % stride == 0)
         .collect();
-    let lo = family.beta_c.ln();
-    let hi = family.beta_max.ln();
+    let lo = rgsafemath_core::ln_certified(family.beta_c);
+    let hi = rgsafemath_core::ln_certified(family.beta_max);
     let mid = 0.5 * (hi + lo);
     let half = 0.5 * (hi - lo);
     let last = family.samples[0].node;
@@ -664,7 +669,7 @@ fn integrate(
             } else if s.node == last {
                 -1.0
             } else {
-                (s.beta.ln() - mid) / half
+                (rgsafemath_core::ln_certified(s.beta) - mid) / half
             }
         })
         .collect();
@@ -690,7 +695,7 @@ fn integrate(
             let w0 = clenshaw(&curves.cw0, x);
             let w = if with_w2 { w0 + curves.w2(x) } else { w0 };
             let de = clenshaw(&curves.ce, x);
-            terms.push(lw - beta * de - softplus(w) + (-ex).ln());
+            terms.push(lw - beta * de - softplus(w) + rgsafemath_core::ln_certified(-ex));
         }
         Ok(log_sum_exp_certified(&terms))
     };
@@ -726,7 +731,7 @@ fn integrate(
         }
     }
     let above = |panels: usize, with_w2: bool, order: u8| -> f64 {
-        let top = (beta * cap).min(-f64::EPSILON.ln() * 4.0);
+        let top = (beta * cap).min(-rgsafemath_core::ln_certified(f64::EPSILON) * 4.0);
         let mut terms = Vec::with_capacity(panels * rule.phi.len() + 1);
         for (u, lw) in panel_rule(0.0, top, panels, rule) {
             let de = u / beta;
@@ -740,9 +745,9 @@ fn integrate(
                 w2 += w2_slope * de;
             }
             let w = if with_w2 { w0 + w2 } else { w0 };
-            terms.push(lw - u - softplus(w) - beta.ln());
+            terms.push(lw - u - softplus(w) - rgsafemath_core::ln_certified(beta));
         }
-        terms.push(-top - beta.ln());
+        terms.push(-top - rgsafemath_core::ln_certified(beta));
         log_sum_exp_certified(&terms)
     };
     let log_i_of = |panels: usize, with_w2: bool| -> Result<f64, SiError> {
@@ -754,8 +759,10 @@ fn integrate(
     let log_i = log_i_of(PANELS, true)?;
     let quadrature_change = (log_i - log_i_of(PANELS / 2, true)?).abs();
     let log_kemble = log_i_of(PANELS, false)?;
-    let above_change =
-        ((above(PANELS, true, 3).exp() - above(PANELS, true, 2).exp()).abs()) / log_i.exp();
+    let above_change = ((rgsafemath_core::exp_certified(above(PANELS, true, 3))
+        - rgsafemath_core::exp_certified(above(PANELS, true, 2)))
+    .abs())
+        / rgsafemath_core::exp_certified(log_i);
 
     // Dynamic 3-tier Laplace -> Split-Laplace -> PSIS-Laplace -> Slice+Bridge estimate
     // using zero-parameter conformal/drift Padé-[1/1] W_2^dyn(E).
@@ -767,9 +774,9 @@ fn integrate(
             Some(fl) if fl < 0.0 => fl.max(e_deep),
             _ => e_deep,
         };
-        let e_max = (-f64::EPSILON.ln() / beta).max(2.0 * cap);
+        let e_max = (-rgsafemath_core::ln_certified(f64::EPSILON) / beta).max(2.0 * cap);
         let e_seed = if beta > family.beta_c && beta < family.beta_max {
-            let x_s = (beta.ln() - mid) / half;
+            let x_s = (rgsafemath_core::ln_certified(beta) - mid) / half;
             clenshaw(&curves.ce, x_s).clamp(e_min, 0.0)
         } else {
             0.5 / beta
@@ -820,11 +827,13 @@ fn integrate(
             Some(floor) if floor < de => (1.0 / (beta_hi - beta)).min(de - floor),
             _ => 1.0 / (beta_hi - beta),
         };
-        (-beta * de - w0 - curves.w2(1.0) + width.ln() - log_i).exp()
+        rgsafemath_core::exp_certified(
+            -beta * de - w0 - curves.w2(1.0) + rgsafemath_core::ln_certified(width) - log_i,
+        )
     } else {
         f64::INFINITY
     };
-    let lam_star = beta.ln();
+    let lam_star = rgsafemath_core::ln_certified(beta);
     let (log_sd, w2_star, c1_saddle) = if lam_star > lo && lam_star < hi {
         let x = (lam_star - mid) / half;
         let ex = clenshaw(&curves.cex, x);
@@ -845,7 +854,7 @@ fn integrate(
         let f4 = -beta * (e1 - e3 - 3.0 * (e1 - e2) * e2 / e1) / (e1 * e1 * e1 * e1);
         let c1 = -f4 / (8.0 * f2 * f2) + 5.0 * f3 * f3 / (24.0 * f2 * f2 * f2);
         (
-            Some(0.5 * (2.0 * PI / curvature).ln() - beta * de - w0),
+            Some(0.5 * rgsafemath_core::ln_certified(2.0 * PI / curvature) - beta * de - w0),
             Some(curves.w2(x)),
             Some(finite(c1, "the first steepest-descent correction")?),
         )
@@ -887,7 +896,7 @@ impl DunhamFamily {
         let full = integrate(self, 1, false, beta, &rule)?;
         let halved = integrate(self, 2, false, beta, &rule)?;
         let coarse = integrate(self, 1, true, beta, &rule)?;
-        let lb = beta.ln();
+        let lb = rgsafemath_core::ln_certified(beta);
         let log_flux = lb + full.log_i;
         let log_flux_dynamic = lb + full.log_i_dynamic;
         let log_g = full.log_sd.map(|sd| full.log_i - sd);

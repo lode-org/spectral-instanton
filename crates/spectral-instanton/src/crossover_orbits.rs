@@ -135,9 +135,9 @@ fn second_variation(
     let function = |k: usize, j: usize| {
         let angle = PI * ((k * j) % (2 * panels)) as f64 / panels as f64;
         if first == 0 {
-            angle.cos()
+            rgsafemath_core::cos_certified(angle)
         } else {
-            angle.sin()
+            rgsafemath_core::sin_certified(angle)
         }
     };
     for (j, hessian) in hessians.iter().enumerate() {
@@ -304,7 +304,7 @@ impl<'s> Ladder<'s> {
                     let read = |values: &[f64]| values.get(at).copied().unwrap_or(0.0);
                     // `dv/dδ = (1 - v)²`.
                     let v = share(rung.delta);
-                    let scale = v.powf(-power);
+                    let scale = rgsafemath_core::pow_certified(v, -power);
                     let value = scale
                         * (read(&rung.coeff) - if rung.coeff.len() > at { rest } else { 0.0 });
                     let slope = scale * read(&rung.slope) / ((1.0 - v) * (1.0 - v));
@@ -324,7 +324,7 @@ impl<'s> Ladder<'s> {
                 }
                 _ => return None,
             };
-            *out = rest + goal.powf(power) * ahead;
+            *out = rest + rgsafemath_core::pow_certified(goal, power) * ahead;
         }
         Some(out)
     }
@@ -555,7 +555,7 @@ impl<'s> Ladder<'s> {
         }
         let solved = linalg::solve_columns(&matrix, n, &right, 2)?;
         // `dω²/dδ` at `ω² = ω_c²/(1 + δ)²`.
-        let turn = -2.0 * stiffness.powf(1.5) * self.beta_c / (2.0 * PI);
+        let turn = -2.0 * rgsafemath_core::pow_certified(stiffness, 1.5) * self.beta_c / (2.0 * PI);
         Ok(Newton {
             step: (0..free).map(|i| solved[2 * i]).collect(),
             stiffen: if held.is_some() {
@@ -604,11 +604,12 @@ impl<'s> Ladder<'s> {
         if resolved == 0 {
             return 0.0;
         }
-        let whole = (pairs[resolved] / pairs[0]).powf(1.0 / resolved as f64);
+        let whole =
+            rgsafemath_core::pow_certified(pairs[resolved] / pairs[0], 1.0 / resolved as f64);
         let last = pairs[resolved] / pairs[resolved - 1];
         let falls = whole.max(last.min(0.9)).clamp(1e-3, 0.95);
         let beyond = 0.5 * (panels as f64 - 1.0) - resolved as f64;
-        pairs[resolved] * falls.powf(beyond.max(0.0)) / (1.0 - falls)
+        pairs[resolved] * rgsafemath_core::pow_certified(falls, beyond.max(0.0)) / (1.0 - falls)
     }
 
     /// The fewest panels whose cosines leave out no more than `goal`.
@@ -734,7 +735,7 @@ struct Centre {
 fn series(coeff: &[f64], width: usize, phi: f64) -> Vec<f64> {
     let mut out = vec![0.0; width];
     for (k, row) in coeff.chunks_exact(width).enumerate() {
-        let cosine = (k as f64 * phi).cos();
+        let cosine = rgsafemath_core::cos_certified(k as f64 * phi);
         for (out, c) in out.iter_mut().zip(row) {
             *out += c * cosine;
         }
@@ -767,9 +768,16 @@ impl Centre {
                 0.0
             };
             // The length goes as the cosine of the angle at both ends.
-            let (a, b) = (angle(below as f64).cos(), angle(below as f64 + 1.0).cos());
+            let (a, b) = (
+                rgsafemath_core::cos_certified(angle(below as f64)),
+                rgsafemath_core::cos_certified(angle(below as f64 + 1.0)),
+            );
             let cosine = (a + part * (b - a)).clamp(-1.0, 1.0);
-            ends.extend(series(&path.coeff, d, cosine.acos()));
+            ends.extend(series(
+                &path.coeff,
+                d,
+                rgsafemath_core::acos_certified(cosine),
+            ));
             turn.push(cosine);
         }
         Ok(Self {
@@ -813,9 +821,9 @@ impl Centre {
         let along = (0.5 * (u + 1.0) * CELLS as f64).clamp(0.0, CELLS as f64);
         let cell = (along as usize).min(CELLS - 1);
         let part = along - cell as f64;
-        (self.turn[cell] + part * (self.turn[cell + 1] - self.turn[cell]))
-            .clamp(-1.0, 1.0)
-            .acos()
+        rgsafemath_core::acos_certified(
+            (self.turn[cell] + part * (self.turn[cell + 1] - self.turn[cell])).clamp(-1.0, 1.0),
+        )
     }
 
     fn end(&self, index: usize) -> &[f64] {

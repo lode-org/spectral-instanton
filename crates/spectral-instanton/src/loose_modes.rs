@@ -130,7 +130,7 @@ struct Volume(Vec<f64>);
 impl Volume {
     /// In the direction at `angle` from this one to `other`.
     fn toward(&self, other: &Self, angle: f64) -> Self {
-        let (sin, cos) = angle.sin_cos();
+        let (sin, cos) = rgsafemath_core::sincos_certified(angle);
         let slopes = self.0.iter().zip(&other.0);
         Self(slopes.map(|(a, b)| cos * a + sin * b).collect())
     }
@@ -350,20 +350,35 @@ impl LooseModes {
             if other < k && loose.contains(&other) {
                 continue;
             }
-            let mut at = |angle: f64| relaxed(&[(k, angle.cos()), (other, angle.sin())]);
+            let mut at = |angle: f64| {
+                relaxed(&[
+                    (k, rgsafemath_core::cos_certified(angle)),
+                    (other, rgsafemath_core::sin_certified(angle)),
+                ])
+            };
             let [first, quartic] = at(0.0)?;
             let (cubic, quartic, ripple, start) = match partner.fold {
                 3 => {
                     let [second, across] = at(0.5 * PI)?;
                     // `cos 3φ` and `sin 3φ` are 0 and -1 there.
-                    let start = (-second).atan2(first) / 3.0;
-                    (first.hypot(second), 0.5 * (quartic + across), 0.0, start)
+                    let start = rgsafemath_core::atan2_certified(-second, first) / 3.0;
+                    (
+                        rgsafemath_core::hypot_certified(first, second),
+                        0.5 * (quartic + across),
+                        0.0,
+                        start,
+                    )
                 }
                 4 => {
                     let ([_, between], [_, diagonal]) = (at(PI / 8.0)?, at(PI / 4.0)?);
                     let mean = 0.5 * (quartic + diagonal);
                     let (cos, sin) = (quartic - mean, between - mean);
-                    (0.0, mean, cos.hypot(sin), sin.atan2(cos) / 4.0)
+                    (
+                        0.0,
+                        mean,
+                        rgsafemath_core::hypot_certified(cos, sin),
+                        rgsafemath_core::atan2_certified(sin, cos) / 4.0,
+                    )
                 }
                 _ => (0.0, quartic, 0.0, 0.0),
             };
@@ -556,8 +571,8 @@ impl LooseModes {
     fn at_top(&self, ratio: f64, quartic: f64) -> Result<f64, SiError> {
         let a = self.quartic_scale() / quartic;
         let phi = (1.0 - ratio) * (a / ratio).sqrt();
-        let pair = PI * ratio / (PI * ratio).sin() * PI.sqrt() * phi;
-        Ok(pair.ln() + ln_erfcx(phi)?)
+        let pair = PI * ratio / rgsafemath_core::sin_certified(PI * ratio) * PI.sqrt() * phi;
+        Ok(rgsafemath_core::ln_certified(pair) + ln_erfcx(phi)?)
     }
 }
 
@@ -621,10 +636,18 @@ fn fluctuations(curvature: f64, quarter: f64) -> [f64; 2] {
     }
     let x = square.abs().sqrt();
     if square > 0.0 {
-        let log = x + (-(-2.0 * x).exp_m1() / (2.0 * x)).ln();
-        [(x / x.tanh() - 1.0) / curvature, log]
+        let log = x + rgsafemath_core::ln_certified(
+            -rgsafemath_core::expm1_certified(-2.0 * x) / (2.0 * x),
+        );
+        [
+            (x / rgsafemath_core::tanh_certified(x) - 1.0) / curvature,
+            log,
+        ]
     } else {
-        [(x / x.tan() - 1.0) / curvature, (x.sin() / x).ln()]
+        [
+            (x / rgsafemath_core::tan_certified(x) - 1.0) / curvature,
+            rgsafemath_core::ln_certified(rgsafemath_core::sin_certified(x) / x),
+        ]
     }
 }
 
@@ -669,7 +692,7 @@ impl Mode {
     /// Share of a size that is not zero-point motion, `x / sinh x`.
     fn classical(&self, beta: f64) -> f64 {
         let x = 0.5 * beta * self.curvature.sqrt();
-        x / x.sinh()
+        x / rgsafemath_core::sinh_certified(x)
     }
 
     /// `ln` of the integral over the mode over that of its parabola.
@@ -710,14 +733,14 @@ impl Mode {
                 .map(|i| {
                     let angle = 2.0 * PI * i as f64 / DIRECTIONS as f64;
                     let volume = self.volume.toward(&plane.volume, plane.start + angle);
-                    let cubic = self.cubic * (3.0 * angle).cos();
-                    let ripple = plane.ripple * (4.0 * angle).cos();
+                    let cubic = self.cubic * rgsafemath_core::cos_certified(3.0 * angle);
+                    let ripple = plane.ripple * rgsafemath_core::cos_certified(4.0 * angle);
                     self.side(beta, [cubic, self.quartic, ripple], &more, |x| {
                         x * volume.at(x / width).max(0.0)
                     })
                 })
                 .sum();
-            return (sum / DIRECTIONS as f64).ln();
+            return rgsafemath_core::ln_certified(sum / DIRECTIONS as f64);
         }
         let both: f64 = [1.0, -1.0]
             .iter()
@@ -727,7 +750,7 @@ impl Mode {
                 })
             })
             .sum();
-        (both / (2.0 * PI).sqrt()).ln()
+        rgsafemath_core::ln_certified(both / (2.0 * PI).sqrt())
     }
 
     /// `∫ weight e^{-βV}` over one side of the mode, in thermal widths. It ends
@@ -741,7 +764,7 @@ impl Mode {
         weight: impl Fn(f64) -> f64,
     ) -> f64 {
         let thermal = beta * self.curvature;
-        let third = beta * cubic / thermal.powf(1.5) / 6.0;
+        let third = beta * cubic / rgsafemath_core::pow_certified(thermal, 1.5) / 6.0;
         let scale = beta / (thermal * thermal) / 24.0;
         let fourth = beta * (quartic + ripple) / (thermal * thermal) / 24.0;
         let energy = |x: f64| {
@@ -755,7 +778,7 @@ impl Mode {
             let highest = |a: &usize, b: &usize| levels[*a].total_cmp(&levels[*b]);
             (0..=POINTS).max_by(highest).unwrap_or(POINTS)
         });
-        let value = |i: usize| weight(at(i)) * (-levels[i]).exp();
+        let value = |i: usize| weight(at(i)) * rgsafemath_core::exp_certified(-levels[i]);
         (0..end)
             .map(|i| 0.5 * (value(i) + value(i + 1)) * (at(i + 1) - at(i)))
             .sum()

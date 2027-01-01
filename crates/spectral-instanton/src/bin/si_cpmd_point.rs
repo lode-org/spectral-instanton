@@ -9,6 +9,9 @@
 //! engine call is the collective; rank 0 alone writes the file. A `--frame`
 //! ending in `.list` holds several ``geometry result`` pairs, evaluated in
 //! order on one engine so each SCF starts from the previous point's orbitals.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 #[path = "common/cpmd.rs"]
 mod cpmd;
 

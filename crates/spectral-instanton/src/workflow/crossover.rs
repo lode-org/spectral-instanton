@@ -2630,7 +2630,7 @@ pub(in crate::workflow) mod tests {
     #[test]
     fn an_integral_that_is_not_used_widens_the_bar_by_its_shift() {
         let config = turning();
-        let half = 0.5_f64.ln();
+        let half = rgsafemath_core::ln_certified(0.5_f64);
         let settled = |formula, integrated, soft: Option<f64>, wrong| {
             let mut row = row(80.0, integrated);
             row.uniform = Some(UniformSummary {
@@ -2903,8 +2903,8 @@ pub(in crate::workflow) mod tests {
         const START: f64 = NUMERICAL + 0.5;
         let config = turning();
         // The plain rate counts 1 and the turn 1/2, or 1/2 and the bend 1.
-        let turn = (true, 0.5_f64.ln());
-        let bend = (false, 2.0_f64.ln());
+        let turn = (true, rgsafemath_core::ln_certified(0.5_f64));
+        let bend = (false, rgsafemath_core::ln_certified(2.0_f64));
         for (turns, counts) in [turn, bend] {
             for start in [Formula::Plain, Formula::Uniform] {
                 // The counts alone make the second one choose the integral.
@@ -3415,7 +3415,7 @@ pub(in crate::workflow) mod tests {
 
     #[test]
     fn the_plain_and_the_integrated_rate_are_compared_with_their_counts() {
-        let half = 0.5_f64.ln();
+        let half = rgsafemath_core::ln_certified(0.5_f64);
         let config = turning();
         let mut row = row(80.0, 80.0);
         row.recommended = Some(best(Formula::Plain, 80.0));
@@ -3430,7 +3430,7 @@ pub(in crate::workflow) mod tests {
     #[test]
     fn an_integral_over_both_images_does_not_replace_the_rate_it_agrees_with() {
         let config = turning();
-        let both = 2.0_f64.ln();
+        let both = rgsafemath_core::ln_certified(2.0_f64);
         for formula in [Formula::Plain, Formula::Uniform] {
             let settled = |integrated| {
                 let mut row = row(80.0, integrated);
@@ -3452,7 +3452,7 @@ pub(in crate::workflow) mod tests {
     #[test]
     fn the_error_of_the_products_does_not_choose_the_formula_with_the_counts_either() {
         let config = turning();
-        let half = 0.5_f64.ln();
+        let half = rgsafemath_core::ln_certified(0.5_f64);
         for (products, failure) in [(5.0, None), (0.0, Some("no answer".to_string()))] {
             let settled = |integrated: f64| {
                 let mut row = row(80.0, integrated);
@@ -3482,7 +3482,7 @@ pub(in crate::workflow) mod tests {
     #[test]
     fn a_wrong_plain_rate_warns_of_the_shift_with_the_counts() {
         let config = turning();
-        let both = 2.0_f64.ln();
+        let both = rgsafemath_core::ln_certified(2.0_f64);
         let mut row = row(80.0, 80.0 + both);
         row.uniform = Some(UniformSummary {
             ln_kappa: Some(79.0),

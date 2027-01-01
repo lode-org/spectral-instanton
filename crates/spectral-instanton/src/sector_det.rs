@@ -1590,7 +1590,7 @@ fn absorb_inverse_axpy(
     if delta < -80.0 {
         return Ok(());
     }
-    let factor = TwoFloat::from(delta.exp());
+    let factor = TwoFloat::from(rgsafemath_core::exp_certified(delta));
     if !precise(factor).is_finite() {
         return Err(SiError::runtime("the inverse-growth scale overflowed"));
     }
@@ -1639,9 +1639,9 @@ fn absorb_inverse_norm(
         return Ok(());
     }
     let shift = if aux_log[j] == 0.0 {
-        max_abs.ln() - norm_f.ln()
+        rgsafemath_core::ln_certified(max_abs) - rgsafemath_core::ln_certified(norm_f)
     } else {
-        -norm_f.ln()
+        -rgsafemath_core::ln_certified(norm_f)
     };
     if !shift.is_finite() {
         return Err(SiError::runtime("the inverse-growth scale overflowed"));
@@ -1702,13 +1702,17 @@ fn inverse_pair(
     }
     // `f64::MAX.ln()` is the overflow boundary of a finite exponential.
     // A fixed 700 cutoff refuses products that an `f64` can still represent.
-    let log_abs = left_log + right_log + left_f.abs().ln() + right_f.abs().ln();
-    if !log_abs.is_finite() || log_abs > f64::MAX.ln() {
+    let log_abs = left_log
+        + right_log
+        + rgsafemath_core::ln_certified(left_f.abs())
+        + rgsafemath_core::ln_certified(right_f.abs());
+    if !log_abs.is_finite() || log_abs > rgsafemath_core::ln_certified(f64::MAX) {
         return Err(SiError::runtime(
             "the inverse-growth product overflowed before cancellation",
         ));
     }
-    let signed = sign * left_f.signum() * right_f.signum() * log_abs.exp();
+    let signed =
+        sign * left_f.signum() * right_f.signum() * rgsafemath_core::exp_certified(log_abs);
     if !signed.is_finite() {
         return Err(SiError::runtime(
             "the inverse-growth product overflowed before cancellation",
@@ -1776,7 +1780,7 @@ fn aba_coefficients(kind: SymplecticIntegrator) -> (Vec<f64>, Vec<f64>) {
             (vec![0.5, 0.5], vec![1.0])
         }
         SymplecticIntegrator::Yoshida4 => {
-            let w1 = 1.0 / (2.0 - 2.0_f64.cbrt());
+            let w1 = 1.0 / (2.0 - rgsafemath_core::cbrt_certified(2.0_f64));
             let w0 = 1.0 - 2.0 * w1;
             (
                 vec![0.5 * w1, 0.5 * (w1 + w0), 0.5 * (w0 + w1), 0.5 * w1],
@@ -1784,7 +1788,7 @@ fn aba_coefficients(kind: SymplecticIntegrator) -> (Vec<f64>, Vec<f64>) {
             )
         }
         SymplecticIntegrator::Suzuki4 => {
-            let s1 = 1.0 / (4.0 - 4.0_f64.cbrt());
+            let s1 = 1.0 / (4.0 - rgsafemath_core::cbrt_certified(4.0_f64));
             let s0 = 1.0 - 4.0 * s1;
             (
                 vec![0.5 * s1, s1, 0.5 * (s1 + s0), 0.5 * (s0 + s1), s1, 0.5 * s1],
@@ -1900,7 +1904,7 @@ fn vector_gap(left: &[f64], right: &[f64]) -> Result<f64, SiError> {
     }
     let mut gap = 0.0_f64;
     for (left, right) in left.iter().zip(right) {
-        gap = gap.hypot(*left - *right);
+        gap = rgsafemath_core::hypot_certified(gap, *left - *right);
     }
     // A NaN gap is returned to the linearity probe. `partial_cmp` is `None`
     // there, and that arm refuses the columns. An overflowed gap is not a
@@ -1924,7 +1928,7 @@ fn vector_norm(values: &[f64]) -> Result<f64, SiError> {
                 quantity: std::borrow::Cow::Borrowed("projected curvature column"),
             });
         }
-        norm = norm.hypot(*value);
+        norm = rgsafemath_core::hypot_certified(norm, *value);
     }
     if !norm.is_finite() {
         return Err(SiError::NonFinite {
@@ -1961,7 +1965,7 @@ fn column_allowance(
         for (column, coeff) in columns.iter().zip(y) {
             row += coeff.abs() * column[i].abs();
         }
-        abs_row = abs_row.hypot(row);
+        abs_row = rgsafemath_core::hypot_certified(abs_row, row);
     }
     let mixed_norm = vector_norm(mixed)?;
     let allowance = dot * abs_row + (2.0 * product) * mixed_norm;
@@ -3234,7 +3238,7 @@ fn analytic_transfer(
         .len()
         .checked_add(p.len())
         .ok_or_else(|| SiError::runtime("the analytic sector frame width overflowed"))?;
-    let retained = -(((m * m) as f64 * f64::EPSILON).sqrt()).ln();
+    let retained = -rgsafemath_core::ln_certified(((m * m) as f64 * f64::EPSILON).sqrt());
     if !(retained > 0.0 && retained.is_finite()) {
         return Err(SiError::runtime(
             "the analytic sector orthogonality budget was not positive",
@@ -3257,7 +3261,7 @@ fn analytic_transfer(
             .fold(0.0_f64, |current, value| {
                 current.max(h.abs() * value.sqrt())
             });
-        let decay = (-scale).exp();
+        let decay = rgsafemath_core::exp_certified(-scale);
         let mut next_y = vec![vec![TwoFloat::from(0.0); dim]; dim];
         let mut next_p = vec![vec![TwoFloat::from(0.0); dim]; dim];
         for column in 0..dim {
@@ -3275,8 +3279,8 @@ fn analytic_transfer(
                 let (c, s, lower) = if lambda > 0.0 {
                     let rate = lambda.sqrt();
                     let argument = h * rate;
-                    let positive = (argument - scale).exp();
-                    let negative = (-argument - scale).exp();
+                    let positive = rgsafemath_core::exp_certified(argument - scale);
+                    let negative = rgsafemath_core::exp_certified(-argument - scale);
                     let cosine = 0.5 * (positive + negative);
                     let sine = 0.5 * (positive - negative);
                     (cosine, sine / rate, rate * sine)
@@ -3284,9 +3288,9 @@ fn analytic_transfer(
                     let rate = (-lambda).sqrt();
                     let argument = h * rate;
                     (
-                        decay * argument.cos(),
-                        decay * argument.sin() / rate,
-                        -decay * rate * argument.sin(),
+                        decay * rgsafemath_core::cos_certified(argument),
+                        decay * rgsafemath_core::sin_certified(argument) / rate,
+                        -decay * rate * rgsafemath_core::sin_certified(argument),
                     )
                 } else {
                     (decay, decay * h, 0.0)
@@ -4124,7 +4128,7 @@ where
                     "the matched Wronskian lost a nonzero direction",
                 ));
             }
-            log_product += s.ln();
+            log_product += rgsafemath_core::ln_certified(*s);
         }
         TwoFloat::from(log_product)
     };
@@ -4133,7 +4137,9 @@ where
         value: ln_f
             + ln_b
             + ln_sigma
-            + TwoFloat::from(modes.log_ratio(dim)? + problem.free as f64 * half.ln()),
+            + TwoFloat::from(
+                modes.log_ratio(dim)? + problem.free as f64 * rgsafemath_core::ln_certified(half),
+            ),
         state: state_out,
         cond,
         kink_schur_abs,
@@ -4285,14 +4291,16 @@ where
                     "the matched Wronskian lost a nonzero direction",
                 ));
             }
-            log_product += s.ln();
+            log_product += rgsafemath_core::ln_certified(*s);
         }
         TwoFloat::from(log_product)
     };
     Ok((
         ln_f + ln_b
             + ln_sigma
-            + TwoFloat::from(modes.log_ratio(dim)? + problem.free as f64 * half.ln()),
+            + TwoFloat::from(
+                modes.log_ratio(dim)? + problem.free as f64 * rgsafemath_core::ln_certified(half),
+            ),
         lattice,
     ))
 }
@@ -4624,8 +4632,8 @@ where
             precise(value)
         );
         if previous.is_some() && 0.5 * gap <= tol {
-            let raw = -0.5 * (d as f64 * 4.0_f64.ln() + precise(value))
-                + problem.removed as f64 * problem.beta.ln();
+            let raw = -0.5 * (d as f64 * rgsafemath_core::ln_certified(4.0_f64) + precise(value))
+                + problem.removed as f64 * rgsafemath_core::ln_certified(problem.beta);
             return Ok(SectorDet {
                 raw,
                 bar: 0.5 * gap,
@@ -4730,7 +4738,7 @@ fn propagation_abs_estimate(
             let growth = if *scale == 0.0 {
                 1.0
             } else {
-                let growth = scale.exp();
+                let growth = rgsafemath_core::exp_certified(*scale);
                 if !growth.is_finite() {
                     return Ok(f64::INFINITY);
                 }
@@ -5030,13 +5038,16 @@ fn inverse_pair_abs_error(
     if left_f == 0.0 || right_f == 0.0 {
         return Ok(0.0);
     }
-    let log_abs = left_log + right_log + left_f.abs().ln() + right_f.abs().ln();
-    if !log_abs.is_finite() || log_abs > f64::MAX.ln() {
+    let log_abs = left_log
+        + right_log
+        + rgsafemath_core::ln_certified(left_f.abs())
+        + rgsafemath_core::ln_certified(right_f.abs());
+    if !log_abs.is_finite() || log_abs > rgsafemath_core::ln_certified(f64::MAX) {
         return Err(SiError::runtime(
             "the inverse-growth product overflowed before cancellation",
         ));
     }
-    let magnitude = log_abs.exp();
+    let magnitude = rgsafemath_core::exp_certified(log_abs);
     if !magnitude.is_finite() {
         return Err(SiError::runtime(
             "the inverse-growth product overflowed before cancellation",
@@ -5077,9 +5088,11 @@ fn inverse_growth_abs_error(
                 } else if precise(left) == 0.0 || precise(right) == 0.0 {
                     0.0
                 } else {
-                    let log_abs =
-                        log_d[i] + log_n[j] + precise(left).abs().ln() + precise(right).abs().ln();
-                    log_abs.exp()
+                    let log_abs = log_d[i]
+                        + log_n[j]
+                        + rgsafemath_core::ln_certified(precise(left).abs())
+                        + rgsafemath_core::ln_certified(precise(right).abs());
+                    rgsafemath_core::exp_certified(log_abs)
                 };
                 if !magnitude.is_finite() {
                     return Ok(f64::INFINITY);
@@ -5775,7 +5788,7 @@ fn inverse_growth_size(
                 largest = largest.max(twofloat_abs_upper(*value)?);
             }
             // An underflow must not make the bound zero.
-            let scale = scale.exp().max(f64::MIN_POSITIVE);
+            let scale = rgsafemath_core::exp_certified(*scale).max(f64::MIN_POSITIVE);
             total = widened_nonnegative_sum(total, outward_mul(largest, scale));
         }
         Ok(outward_mul(total, widen))
@@ -6487,7 +6500,7 @@ fn held_contraction_ratio(previous: &[f64], held: usize, latest: f64) -> Option<
         .chain(std::iter::once(&latest))
         .enumerate()
     {
-        let rate = (gap / held_gap).powf(1.0 / (j + 1) as f64);
+        let rate = rgsafemath_core::pow_certified(gap / held_gap, 1.0 / (j + 1) as f64);
         if rate.partial_cmp(&1.0) != Some(std::cmp::Ordering::Less) {
             return None;
         }
@@ -6766,7 +6779,7 @@ impl Response {
                 Some(mode) => half.sqrt() * soft[mode][row],
                 None => {
                     let curvature = values[column].abs().max(half.powi(-2));
-                    vectors[row * dim + column] * curvature.powf(-0.25)
+                    vectors[row * dim + column] * rgsafemath_core::pow_certified(curvature, -0.25)
                 }
             }
         });
@@ -6888,7 +6901,7 @@ where
         })
         .fold(0.0, f64::max);
     // Waves up to the shortest one that the curvature can bind.
-    let waves = 4.0 + half * varies.powf(0.25) / std::f64::consts::PI;
+    let waves = 4.0 + half * rgsafemath_core::pow_certified(varies, 0.25) / std::f64::consts::PI;
     let waves = (waves.min(MOST_SOFT_WAVES as f64) as usize)
         .min(MOST_SOFT_UNKNOWNS / dim.max(1))
         .max(4);
@@ -7067,8 +7080,8 @@ impl Boundary {
     fn at(self, k: usize, time: f64) -> f64 {
         let angle = std::f64::consts::PI * self.wave(k) as f64 * time;
         let wave = match self {
-            Self::Neumann => angle.cos(),
-            Self::Dirichlet => angle.sin(),
+            Self::Neumann => rgsafemath_core::cos_certified(angle),
+            Self::Dirichlet => rgsafemath_core::sin_certified(angle),
         };
         self.height(k) * wave
     }
@@ -7078,8 +7091,8 @@ impl Boundary {
         let rate = std::f64::consts::PI * self.wave(k) as f64;
         let angle = rate * time;
         let wave = match self {
-            Self::Neumann => -angle.sin(),
-            Self::Dirichlet => angle.cos(),
+            Self::Neumann => -rgsafemath_core::sin_certified(angle),
+            Self::Dirichlet => rgsafemath_core::cos_certified(angle),
         };
         self.height(k) * rate * wave
     }
@@ -7103,7 +7116,8 @@ fn curvature_moments(
             let end = n == 0 || n + 1 == values.len();
             let weight = stretch.h.abs() * if end { 0.5 } else { 1.0 };
             for (m, moment) in moments.iter_mut().enumerate().skip(1) {
-                let weight = weight * (std::f64::consts::PI * m as f64 * time).cos();
+                let weight =
+                    weight * rgsafemath_core::cos_certified(std::f64::consts::PI * m as f64 * time);
                 for (sum, value) in moment.iter_mut().zip(omega) {
                     *sum += weight * value;
                 }
@@ -8923,7 +8937,7 @@ where
         sums: &[Vec<f64>],
         periodic: &[Vec<f64>],
         finest: Option<&CurvatureRecord>,
-        divided: bool,
+        _divided: bool,
         measured: Option<ProductNoise>,
     ) -> Result<f64, SiError> {
         let noise = if self.pes.noise_is_open() {
@@ -9077,8 +9091,10 @@ where
             None
         };
         Ok(Some(SectorDet {
-            raw: -0.5 * (problem.masses.len() as f64 * 4.0_f64.ln() + level.extrapolant)
-                + problem.removed as f64 * problem.beta.ln(),
+            raw: -0.5
+                * (problem.masses.len() as f64 * rgsafemath_core::ln_certified(4.0_f64)
+                    + level.extrapolant)
+                + problem.removed as f64 * rgsafemath_core::ln_certified(problem.beta),
             bar: summed_sector_bar(bar, level.column_bar)?,
             continuum_estimate: truncation,
             step_estimate: truncation,
@@ -9828,8 +9844,10 @@ where
                         )?);
                     }
                     let mut det = SectorDet {
-                        raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
-                            + problem.removed as f64 * problem.beta.ln(),
+                        raw: -0.5
+                            * (d as f64 * rgsafemath_core::ln_certified(4.0_f64)
+                                + precise(table[0]))
+                            + problem.removed as f64 * rgsafemath_core::ln_certified(problem.beta),
                         bar: summed_sector_bar(bar.max(defect), levels[level - 1].column_bar)?,
                         continuum_estimate: truncation.max(defect),
                         step_estimate: steps.max(defect),
@@ -10062,8 +10080,9 @@ where
             if bar <= tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR) && fell(defect) {
                 let [dirichlet, neumann, kink] = taken.conditions;
                 let det = SectorDet {
-                    raw: -0.5 * (d as f64 * 4.0_f64.ln() + taken.extrapolant)
-                        + problem.removed as f64 * problem.beta.ln(),
+                    raw: -0.5
+                        * (d as f64 * rgsafemath_core::ln_certified(4.0_f64) + taken.extrapolant)
+                        + problem.removed as f64 * rgsafemath_core::ln_certified(problem.beta),
                     bar: summed_sector_bar(bar, taken.column_bar)?,
                     continuum_estimate: bar,
                     step_estimate: bar,
@@ -10271,7 +10290,7 @@ pub(crate) fn coarse_panels(omega_max: f64, span: f64, tol: f64) -> Result<usize
     if phase == 0.0 {
         return Err(SiError::golden(GoldenRefusal::MissingPanel));
     }
-    let weight = phase / phase.tanh();
+    let weight = phase / rgsafemath_core::tanh_certified(phase);
     let coefficient = weight / 24.0 + 1.0 / 8.0;
     let from_error = phase * (coefficient / tol).sqrt();
     if !(weight.is_finite() && coefficient.is_finite() && from_error.is_finite()) {
@@ -10545,7 +10564,7 @@ pub fn signed_log_abs_det(a: &[f64], n: usize) -> Result<(f64, f64), SiError> {
             sign = -sign;
         }
         let diag = lu[k * n + k];
-        log_abs += diag.abs().ln();
+        log_abs += rgsafemath_core::ln_certified(diag.abs());
         if diag < 0.0 {
             sign = -sign;
         }

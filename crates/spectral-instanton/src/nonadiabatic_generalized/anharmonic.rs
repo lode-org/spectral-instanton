@@ -104,7 +104,7 @@ impl Problem<'_> {
             .zip(&rule.weights)
             .map(|(t, w)| {
                 let z = AVERAGE_RANGE * t;
-                [z, w * (-0.5 * z * z).exp()]
+                [z, w * rgsafemath_core::exp_certified(-0.5 * z * z)]
             })
             .collect();
         let total: f64 = points.iter().map(|[_, w]| w).sum();

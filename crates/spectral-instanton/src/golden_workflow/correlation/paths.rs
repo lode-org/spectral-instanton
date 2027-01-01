@@ -167,9 +167,9 @@ impl Correlation {
         let mut slope = (vec![0.0; n], 0.0);
         let mut step = STEPS[0];
         while beta < self.beta {
-            let left = (self.beta / beta).ln();
+            let left = rgsafemath_core::ln_certified(self.beta / beta);
             let (here, next) = if step < left {
-                (step, beta * step.exp())
+                (step, beta * rgsafemath_core::exp_certified(step))
             } else {
                 (left, self.beta)
             };
@@ -221,7 +221,7 @@ impl Correlation {
                 let modes = modes.frequencies.iter().zip(&modes.slopes).zip(places);
                 let falling = modes.filter(|((w, _), _)| w.im != 0.0);
                 falling.map(move |((w, slope), x)| {
-                    let turn = (0.5 * w.im * time).cos();
+                    let turn = rgsafemath_core::cos_certified(0.5 * w.im * time);
                     [turn > 0.0, slope + (*w * *w).re * x < 0.0]
                 })
             });
@@ -400,9 +400,9 @@ impl Correlation {
 
 fn cosh(w: c64, t: f64) -> f64 {
     if w.im == 0.0 {
-        (w.re * t).cosh()
+        rgsafemath_core::cosh_certified(w.re * t)
     } else {
-        (w.im * t).cos()
+        rgsafemath_core::cos_certified(w.im * t)
     }
 }
 
@@ -423,11 +423,17 @@ fn fall(w: c64, half: f64, t: f64) -> [f64; 4] {
         return [cosh(w, t) / c, square * speed, fallen, speed];
     }
     let (value, slope) = if w.im == 0.0 {
-        let (rise, fall) = ((size * (t - half)).exp(), (-size * (t + half)).exp());
-        let scale = 1.0 + (-2.0 * size * half).exp();
+        let (rise, fall) = (
+            rgsafemath_core::exp_certified(size * (t - half)),
+            rgsafemath_core::exp_certified(-size * (t + half)),
+        );
+        let scale = 1.0 + rgsafemath_core::exp_certified(-2.0 * size * half);
         ((rise + fall) / scale, size * (rise - fall) / scale)
     } else {
-        ((size * t).cos() / c, -size * (size * t).sin() / c)
+        (
+            rgsafemath_core::cos_certified(size * t) / c,
+            -size * rgsafemath_core::sin_certified(size * t) / c,
+        )
     };
     [value, slope, (value - 1.0) / square, slope / square]
 }
@@ -436,9 +442,9 @@ fn fall(w: c64, half: f64, t: f64) -> [f64; 4] {
 fn ratio(w: c64, t: f64) -> f64 {
     let y = (w.re + w.im) * t;
     if w.im == 0.0 {
-        y.sinh() / y
+        rgsafemath_core::sinh_certified(y) / y
     } else {
-        y.sin() / y
+        rgsafemath_core::sin_certified(y) / y
     }
 }
 

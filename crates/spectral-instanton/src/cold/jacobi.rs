@@ -790,11 +790,11 @@ pub fn jacobi_orbit<P: Pes>(
         omega_b,
         lam_c,
     } = crossover(pes, system)?;
-    let lam_max = beta_max.ln();
+    let lam_max = rgsafemath_core::ln_certified(beta_max);
     if lam_max.partial_cmp(&lam_c) != Some(Ordering::Greater) {
         return Err(SiError::value(format!(
             "beta_max {beta_max:.6e} is not below the crossover {:.6e}",
-            lam_c.exp()
+            rgsafemath_core::exp_certified(lam_c)
         )));
     }
     pes.set_phase(Phase::Orbit);
@@ -950,11 +950,11 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
         omega_b,
         lam_c,
     } = crossover(pes, system)?;
-    let lam_target = beta.ln();
+    let lam_target = rgsafemath_core::ln_certified(beta);
     if lam_target.partial_cmp(&lam_c) != Some(Ordering::Greater) {
         return Err(SiError::value(format!(
             "β {beta:.6e} is not below the crossover {:.6e}; the saddle is the only orbit",
-            lam_c.exp()
+            rgsafemath_core::exp_certified(lam_c)
         )));
     }
     pes.set_phase(Phase::Orbit);

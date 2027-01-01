@@ -143,7 +143,7 @@ impl Place {
         // `ln 2 sinh(x)` without overflow.
         let sinh = |w: &f64| {
             let x = 0.5 * beta * w;
-            x + (-(-2.0 * x).exp()).ln_1p()
+            x + rgsafemath_core::ln1p_certified(-rgsafemath_core::exp_certified(-2.0 * x))
         };
         let mut parts = vec![
             0.5 * (self.log_gram - first.log_gram),
@@ -235,7 +235,8 @@ impl Vibrations<'_> {
         Ok(Some(FreeBend {
             wavenumber_cm1: frequency / INVERSE_CM,
             ln_factor,
-            ln_error: ((fine - coarse) / (3.0 * best)).abs() + (-FALL).exp(),
+            ln_error: ((fine - coarse) / (3.0 * best)).abs()
+                + rgsafemath_core::exp_certified(-FALL),
         }))
     }
 }

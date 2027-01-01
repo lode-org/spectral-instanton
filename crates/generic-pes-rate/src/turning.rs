@@ -22,7 +22,10 @@ pub fn bond_difference(
     let p = |atom: usize| [coords[3 * atom], coords[3 * atom + 1], coords[3 * atom + 2]];
     let distance = |a: [f64; 3], b: [f64; 3]| match cell {
         Some(cell) => cell.dist2_euclidean(a, b).sqrt(),
-        None => (b[0] - a[0]).hypot(b[1] - a[1]).hypot(b[2] - a[2]),
+        None => rgsafemath_core::hypot_certified(
+            rgsafemath_core::hypot_certified(b[0] - a[0], b[1] - a[1]),
+            b[2] - a[2],
+        ),
     };
     distance(p(second.donor), p(second.hydrogen)) - distance(p(first.donor), p(first.hydrogen))
 }

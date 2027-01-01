@@ -151,7 +151,8 @@ impl<'a> Line<'a> {
         if self.stretch == 0.0 {
             return self.length * part;
         }
-        self.length * (self.stretch * part).exp_m1() / self.stretch.exp_m1()
+        self.length * rgsafemath_core::expm1_certified(self.stretch * part)
+            / rgsafemath_core::expm1_certified(self.stretch)
     }
 
     fn place(&self, s: f64) -> Vec<f64> {
@@ -220,18 +221,23 @@ impl<'a> Line<'a> {
             decay: 0.0,
             b,
         };
-        let stretch = b.recip().asinh();
+        let stretch = rgsafemath_core::asinh_certified(b.recip());
         // Time and decay by `w`.
         let rates = |i: usize| {
             let w = i as f64 / POINTS as f64;
-            let y = b * (w * stretch).sinh();
+            let y = b * rgsafemath_core::sinh_certified(w * stretch);
             let height = self.energy(turning * (1.0 - y * y)) - energy;
             let slowness = if i == 0 {
                 (2.0 * slope * turning).sqrt().recip()
             } else {
                 y / (2.0 * height).sqrt()
             };
-            let time = 2.0 * turning * slowness * b * stretch * (w * stretch).cosh();
+            let time = 2.0
+                * turning
+                * slowness
+                * b
+                * stretch
+                * rgsafemath_core::cosh_certified(w * stretch);
             [time, if i == 0 { 0.0 } else { 2.0 * height * time }]
         };
         let mut before = rates(0);
@@ -258,7 +264,10 @@ impl Leg {
         let next = next.clamp(1, POINTS);
         let (low, high) = (self.times[next - 1], self.times[next]);
         let w = (next as f64 - 1.0 + (time - low) / (high - low)) / POINTS as f64;
-        let y = self.b * (w.min(1.0) * self.b.recip().asinh()).sinh();
+        let y = self.b
+            * rgsafemath_core::sinh_certified(
+                w.min(1.0) * rgsafemath_core::asinh_certified(self.b.recip()),
+            );
         self.turning * (1.0 - y * y).max(0.0)
     }
 }
@@ -475,7 +484,7 @@ impl<'a> CrossingLines<'a> {
     }
 
     fn energy(&self, level: f64) -> f64 {
-        self.bottom + (self.top - self.bottom) / (1.0 + (-level).exp())
+        self.bottom + (self.top - self.bottom) / (1.0 + rgsafemath_core::exp_certified(-level))
     }
 
     /// [`Self::path`] with the energy below the crossing. The time is that of its own period.

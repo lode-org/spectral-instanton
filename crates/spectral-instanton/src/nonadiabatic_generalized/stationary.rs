@@ -142,7 +142,8 @@ impl Problem<'_> {
         let alone = action(0.0)?;
         let mut larger = 1.0_f64;
         while larger.is_finite() {
-            let part = -(action(larger * self.system.coupling)? - alone).exp_m1();
+            let part =
+                -rgsafemath_core::expm1_certified(action(larger * self.system.coupling)? - alone);
             if part >= RESOLVED_PART {
                 return Ok(part / larger / larger);
             }
@@ -181,7 +182,7 @@ impl Problem<'_> {
             let vertex = v * nodes / 4;
             let distance =
                 path[(vertex + degree) % nodes] - path[(vertex + nodes - degree) % nodes];
-            let speed = (distance / time).hypot((2.0 / PI).sqrt());
+            let speed = rgsafemath_core::hypot_certified(distance / time, (2.0 / PI).sqrt());
             let [reactant, product] = self.system.states(path[vertex]);
             2.0 * PI * self.system.coupling.powi(2) / (speed * (reactant[1] - product[1]).abs())
         };
@@ -453,7 +454,8 @@ impl Problem<'_> {
             let rounding = 32.0 * f64::EPSILON * point.reduction.time_scale;
             let resolved = self.tolerance * (-curvature).max(0.0).sqrt();
             if curvature < 0.0 && slope.abs() <= resolved.max(rounding) {
-                point.residual = point.residual.hypot(slope / (-curvature).sqrt());
+                point.residual =
+                    rgsafemath_core::hypot_certified(point.residual, slope / (-curvature).sqrt());
                 return Ok(point);
             }
             let room = if slope > 0.0 {
@@ -544,7 +546,7 @@ impl Problem<'_> {
                 .saddle_step(&point.reduction, bounds, &point.held)?;
             decrement = step.decrement();
             if decrement <= self.tolerance {
-                point.residual = point.residual.hypot(decrement);
+                point.residual = rgsafemath_core::hypot_certified(point.residual, decrement);
                 return Ok(Some(point));
             }
             let ended = Cell::new(false);

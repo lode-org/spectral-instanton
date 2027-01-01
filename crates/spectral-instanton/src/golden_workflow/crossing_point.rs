@@ -410,7 +410,7 @@ fn against_the_count(
     });
     let distance = instanton.and_then(|instanton| {
         let ratio = instanton / rate;
-        let found = far_from_exact("the instanton rate", ratio.ln())?;
+        let found = far_from_exact("the instanton rate", rgsafemath_core::ln_certified(ratio))?;
         Some(if cut.is_some() {
             format!("the instanton rate, which has no such end, is {ratio:.2} times the weak-coupling rate")
         } else {

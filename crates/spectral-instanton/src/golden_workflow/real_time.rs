@@ -681,7 +681,7 @@ impl TimeIntegral {
             nodes,
             start: mean(line.start, curve.start),
             hop: hops.map(|(line, curve)| mean(*line, *curve)).collect(),
-            next_order: more.abs().exp_m1().copysign(more),
+            next_order: rgsafemath_core::expm1_certified(more.abs()).copysign(more),
             size: mean(line.size.min(1.0), curve.size),
             cancels: mean(line.cancels, curve.cancels),
             difference,
@@ -730,7 +730,7 @@ impl TimeIntegral {
 
     /// `ln (k Z)` with the next order.
     pub fn log_rate_times_z(&self) -> f64 {
-        self.log + self.next_order.abs().ln_1p().copysign(self.next_order)
+        self.log + rgsafemath_core::ln1p_certified(self.next_order.abs()).copysign(self.next_order)
     }
 
     /// Error of `ln k`, with the distance to the exact rate.
@@ -1031,7 +1031,7 @@ impl<'a> RealTime<'a> {
                 let log_factor = sides[0].log_gap + sides[1].log_gap
                     - log_free
                     - log_held
-                    - 2.0 * d as f64 * 2.0_f64.ln();
+                    - 2.0 * d as f64 * rgsafemath_core::ln_certified(2.0_f64);
                 let action = (sides[0].action + sides[1].action) * 2.0;
                 return Some((
                     Path {
@@ -1449,7 +1449,7 @@ impl<'a> RealTime<'a> {
         let mut speed = c64::new(0.0, (2.0 / bend).sqrt());
         let mut own = c64::new(origin, 0.0);
         let part = |path: &Path, speed: c64, u: f64| Part {
-            size: speed * c64::new(0.0, -FALL_STEP * (-u * u).exp()),
+            size: speed * c64::new(0.0, -FALL_STEP * rgsafemath_core::exp_certified(-u * u)),
             path: path.clone(),
         };
         let mut parts = vec![part(&path, speed, 0.0)];
@@ -1562,7 +1562,7 @@ impl<'a> RealTime<'a> {
             })
             .collect();
         Ok(TimeIntegral {
-            log: points.origin + integral.ln(),
+            log: points.origin + rgsafemath_core::ln_certified(integral),
             start: points.parts[0].path.z.re,
             hop,
             next_order,

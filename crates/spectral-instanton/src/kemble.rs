@@ -1347,7 +1347,7 @@ fn remainder_with_kernel(model: &Model, a: f64, b: f64, mu: f64, kernel: f64) ->
 }
 
 fn asinh_ratio(ratio: f64) -> f64 {
-    (ratio + (ratio * ratio + 1.0).sqrt()).ln()
+    rgsafemath_core::ln_certified(ratio + (ratio * ratio + 1.0).sqrt())
 }
 
 fn best_remainder(model: &Model, a: f64, b: f64, target: f64) -> Option<f64> {
@@ -1674,12 +1674,12 @@ fn point_integrand(nominal: &Nominal, energy: f64) -> Option<f64> {
     let theta = std::f64::consts::PI * reduced / (nominal.hbar * nominal.omega);
     let two = 2.0 * theta;
     let log_p = if two > 0.0 {
-        -two - (1.0 + (-two).exp()).ln()
+        -two - rgsafemath_core::ln_certified(1.0 + rgsafemath_core::exp_certified(-two))
     } else {
-        -(1.0 + two.exp()).ln()
+        -rgsafemath_core::ln_certified(1.0 + rgsafemath_core::exp_certified(two))
     };
     let logged = log_p - nominal.beta * (energy - nominal.barrier);
-    let value = logged.exp();
+    let value = rgsafemath_core::exp_certified(logged);
     if value.is_finite() && value >= 0.0 {
         Some(value)
     } else {

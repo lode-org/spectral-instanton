@@ -144,7 +144,11 @@ pub(crate) fn cut<P: Pes>(
     let [from, to] = flanks;
     let at: Vec<f64> = (0..=PARTS)
         // Dense at the ends, where the momentum starts as a square root.
-        .map(|k| from + (to - from) * 0.5 * (1.0 - (PI * k as f64 / PARTS as f64).cos()))
+        .map(|k| {
+            from + (to - from)
+                * 0.5
+                * (1.0 - rgsafemath_core::cos_certified(PI * k as f64 / PARTS as f64))
+        })
         .collect();
     let mut start = Vec::new();
     // What a point may not move along: the floor and the motions as a whole.
@@ -433,10 +437,13 @@ impl Relax<'_> {
         }
         let lengths = (trial.lengths.iter().enumerate())
             .map(|(k, length)| {
-                let half = 0.5 * dot(&along[k], &along[k + 1]).clamp(-1.0, 1.0).acos();
+                let half = 0.5
+                    * rgsafemath_core::acos_certified(
+                        dot(&along[k], &along[k + 1]).clamp(-1.0, 1.0),
+                    );
                 length
                     * if half > 1.0e-6 {
-                        half / half.sin()
+                        half / rgsafemath_core::sin_certified(half)
                     } else {
                         1.0
                     }

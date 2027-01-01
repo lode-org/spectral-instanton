@@ -218,7 +218,9 @@ pub(super) fn apply(row: &mut RateRecord) {
 /// has it.
 fn back_action(row: &RateRecord, over: f64, shift: f64) -> Option<f64> {
     let drop = row.components.action.map(|action| -action)?;
-    let across = row.ln_kappa? + shift - drop - 0.5 * (4.0 * PI * drop / (over - 1.0).powi(2)).ln();
+    let across = row.ln_kappa? + shift
+        - drop
+        - 0.5 * rgsafemath_core::ln_certified(4.0 * PI * drop / (over - 1.0).powi(2));
     Some(across * across / (4.0 * drop * over)).filter(|size| size.is_finite())
 }
 

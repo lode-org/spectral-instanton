@@ -125,13 +125,13 @@ impl<'a> Channels<'a> {
 /// Adiabatic energies of two coupled potentials, and the states as columns.
 pub(super) fn adiabatic([v0, v1]: [f64; 2], coupling: f64) -> ([f64; 2], Mat2) {
     let half_gap = 0.5 * (v0 - v1);
-    let r = half_gap.hypot(coupling);
+    let r = rgsafemath_core::hypot_certified(half_gap, coupling);
     let (a, b) = if half_gap >= 0.0 {
         (coupling, -(half_gap + r))
     } else {
         (r - half_gap, -coupling)
     };
-    let norm = a.hypot(b);
+    let norm = rgsafemath_core::hypot_certified(a, b);
     let (c, s) = (a / norm, b / norm);
     let mean = 0.5 * (v0 + v1);
     ([mean - r, mean + r], [[c, -s], [s, c]])
@@ -172,10 +172,17 @@ fn constant_wave(z2: f64) -> (f64, f64) {
         )
     } else if z2 > 0.0 {
         let z = z2.sqrt();
-        (z / z.tanh(), -2.0 * z * (-z).exp() / (-2.0 * z).exp_m1())
+        (
+            z / rgsafemath_core::tanh_certified(z),
+            -2.0 * z * rgsafemath_core::exp_certified(-z)
+                / rgsafemath_core::expm1_certified(-2.0 * z),
+        )
     } else {
         let z = (-z2).sqrt();
-        (z / z.tan(), z / z.sin())
+        (
+            z / rgsafemath_core::tan_certified(z),
+            z / rgsafemath_core::sin_certified(z),
+        )
     }
 }
 
@@ -455,14 +462,14 @@ pub fn exact_two_channel_scattering_rate(
         let centre = (2 * panel + 1) as f64 * half;
         for (x, w) in rule.nodes.iter().zip(&rule.weights) {
             let u = centre + half * x;
-            let weight = 2.0 * half * w * u * (-beta * u * u).exp();
+            let weight = 2.0 * half * w * u * rgsafemath_core::exp_certified(-beta * u * u);
             if weight > 0.0 {
                 terms.push(weight * reaction_probability(&channels, u * u, &edges)?);
             }
         }
     }
     let integral = exact_sum_f64(&terms);
-    let tail = 2.0 * (-beta * opts.u_max * opts.u_max).exp() / beta;
+    let tail = 2.0 * rgsafemath_core::exp_certified(-beta * opts.u_max * opts.u_max) / beta;
     if !(tail <= LARGEST_TAIL * integral) {
         return Err(SiError::value(format!(
             "u_max = {} leaves out up to {:.1e} of the thermal integral",

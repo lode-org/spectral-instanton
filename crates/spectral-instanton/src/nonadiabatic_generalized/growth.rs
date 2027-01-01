@@ -96,8 +96,14 @@ pub(super) struct Growth {
 
 /// `ln B(d)` and its derivative by `ln d`.
 fn hop(d: f64) -> (f64, f64) {
-    let value = (2.0 * PI).ln() + (2.0 * d + 1.0) * d.ln() - 2.0 * d - 2.0 * libm::lgamma(1.0 + d);
-    (value, 1.0 + 2.0 * d * (d.ln() - digamma_real(1.0 + d)))
+    let value = rgsafemath_core::ln_certified(2.0 * PI)
+        + (2.0 * d + 1.0) * rgsafemath_core::ln_certified(d)
+        - 2.0 * d
+        - 2.0 * libm::lgamma(1.0 + d);
+    (
+        value,
+        1.0 + 2.0 * d * (rgsafemath_core::ln_certified(d) - digamma_real(1.0 + d)),
+    )
 }
 
 /// The stationary orbit of the integral over the energy.
@@ -143,7 +149,7 @@ pub(super) fn lowered(own: [f64; 3], other: [f64; 3], at_well: f64, coupling: f6
     if half_gap <= 0.0 {
         return [own[0], own[1]];
     }
-    let root = half_gap.hypot(coupling);
+    let root = rgsafemath_core::hypot_certified(half_gap, coupling);
     let depth = coupling * (coupling / (half_gap + root));
     let place = (half_gap / at_well).min(1.0);
     let rest = 1.0 - place * place;
@@ -235,7 +241,7 @@ impl<'a> Barrier<'a> {
             return if v0 < v1 { [v0, dv0] } else { [v1, dv1] };
         }
         let (gap, slope) = (0.5 * (v0 - v1), 0.5 * (dv0 - dv1));
-        let root = gap.hypot(self.coupling);
+        let root = rgsafemath_core::hypot_certified(gap, self.coupling);
         [
             v0.min(v1) - self.coupling * (self.coupling / (gap.abs() + root)),
             0.5 * (dv0 + dv1) - gap * slope / root,
@@ -343,7 +349,7 @@ impl<'a> Barrier<'a> {
         let below = self.crossing - energy;
         let d = self.hop * self.hop / ((2.0 * below).sqrt() * self.slopes);
         let (value, slope) = if self.weak {
-            ((2.0 * PI * d).ln(), 1.0)
+            (rgsafemath_core::ln_certified(2.0 * PI * d), 1.0)
         } else {
             hop(d)
         };
@@ -368,40 +374,40 @@ impl<'a> Barrier<'a> {
     pub(super) fn ln_passage(&self, energy: f64) -> f64 {
         let below = self.crossing - energy;
         // The width of an Airy function, where the crossing is no longer passed with one speed.
-        let least = 0.5 * (0.25 * self.slopes * self.slopes).cbrt();
+        let least = 0.5 * rgsafemath_core::cbrt_certified(0.25 * self.slopes * self.slopes);
         let speed = (2.0 * below.abs().max(least)).sqrt();
         let d = self.hop * self.hop / (speed * self.slopes);
         if below < 0.0 {
             let change = 2.0 * PI * d;
-            let hop = -(-change).exp_m1();
+            let hop = -rgsafemath_core::expm1_certified(-change);
             let twice = if self.weak { change } else { hop / (1.0 + hop) };
-            return (2.0 * twice).ln();
+            return rgsafemath_core::ln_certified(2.0 * twice);
         }
         if self.weak {
-            return (2.0 * PI * d).ln() - self.action(energy);
+            return rgsafemath_core::ln_certified(2.0 * PI * d) - self.action(energy);
         }
         let action = if energy < self.height {
             self.action(energy)
         } else {
             (self.height - energy) * self.period_at_the_top
         };
-        -(action - hop(d).0).exp().ln_1p()
+        -rgsafemath_core::ln1p_certified(rgsafemath_core::exp_certified(action - hop(d).0))
     }
 
     /// Orbit at the largest value of the integrand, with a Gaussian around it.
     fn stationary(&self) -> Option<Orbit> {
         let barrier = self.height - self.floor;
         let slope = |y: f64| {
-            let energy = self.floor + y.exp();
+            let energy = self.floor + rgsafemath_core::exp_certified(y);
             Some(self.factor(energy).1 + self.orbit(energy)?[1] - 1.0)
         };
-        let mut low = (LEAST_ENERGY * barrier).ln();
+        let mut low = rgsafemath_core::ln_certified(LEAST_ENERGY * barrier);
         if slope(low)? < 0.0 {
             return None;
         }
         let mut high = None;
         for depth in DEPTHS {
-            let y = ((1.0 - depth) * barrier).ln();
+            let y = rgsafemath_core::ln_certified((1.0 - depth) * barrier);
             if slope(y)? < 0.0 {
                 high = Some(y);
                 break;
@@ -418,11 +424,15 @@ impl<'a> Barrier<'a> {
             }
         }
         let y = 0.5 * (low + high);
-        let energy = self.floor + y.exp();
-        let width = (slope(y - LOG_STEP)? - slope(y + LOG_STEP)?) / (2.0 * LOG_STEP * y.exp());
+        let energy = self.floor + rgsafemath_core::exp_certified(y);
+        let width = (slope(y - LOG_STEP)? - slope(y + LOG_STEP)?)
+            / (2.0 * LOG_STEP * rgsafemath_core::exp_certified(y));
         let action = self.orbit(energy)?[0];
         (width > 0.0).then(|| Orbit {
-            ln_rate: self.factor(energy).0 - action - energy - 0.5 * width.ln(),
+            ln_rate: self.factor(energy).0
+                - action
+                - energy
+                - 0.5 * rgsafemath_core::ln_certified(width),
             action,
             depth: self.height - energy,
             width,
@@ -451,10 +461,11 @@ pub(super) fn growth(system: &Reduced) -> Result<Option<Growth>, SiError> {
     let rule = graded()?;
     let orbit = |weak| Barrier::new(*system, weak, &rule)?.stationary();
     Ok(orbit(true).zip(orbit(false)).map(|(weak, strong)| {
-        let above = 0.5 * libm::erfc(strong.depth * (0.5 * strong.width).sqrt());
+        let above =
+            0.5 * rgsafemath_core::erfc_certified(strong.depth * (0.5 * strong.width).sqrt());
         Growth {
-            factor: (strong.ln_rate - weak.ln_rate).exp(),
-            uncertain: above + (-strong.action).exp(),
+            factor: rgsafemath_core::exp_certified(strong.ln_rate - weak.ln_rate),
+            uncertain: above + rgsafemath_core::exp_certified(-strong.action),
         }
     }))
 }
@@ -566,7 +577,7 @@ fn grown_rate(
     let Some(Growth { factor, uncertain }) = growth else {
         return Ok(None);
     };
-    let size = factor.ln().abs();
+    let size = rgsafemath_core::ln_certified(factor).abs();
     if size < CLOSE_GROWTH[0] || uncertain > CLOSE_UNCERTAIN[1] {
         return Ok(None);
     }

@@ -229,7 +229,7 @@ impl Energies {
 /// The action gap of an orbit from its `ln A`, and the logarithm of the factor
 /// before `e^G` in its `κ`.
 fn gap_of(ln_a: f64, ratio: f64) -> f64 {
-    ln_a.exp() * (ratio - 1.0).powi(2) / ratio
+    rgsafemath_core::exp_certified(ln_a) * (ratio - 1.0).powi(2) / ratio
 }
 
 fn ln_prefactor(orbit: &OwnOrbit) -> f64 {
@@ -237,12 +237,12 @@ fn ln_prefactor(orbit: &OwnOrbit) -> f64 {
 }
 
 fn ln_prefactor_of(ln_a: f64, h: f64, ratio: f64) -> f64 {
-    0.5 * ((4.0 * PI / ratio).ln() + ln_a) + (ratio - 1.0) * h
+    0.5 * (rgsafemath_core::ln_certified(4.0 * PI / ratio) + ln_a) + (ratio - 1.0) * h
 }
 
 /// `ln(√(2π) s)` for the second derivative of the gap in `β/β_c`.
 fn ln_along(curvature: f64, ratio: f64) -> f64 {
-    0.5 * (2.0 * PI * curvature).ln() + ratio.ln()
+    0.5 * rgsafemath_core::ln_certified(2.0 * PI * curvature) + rgsafemath_core::ln_certified(ratio)
 }
 
 /// Some orbits as polynomials in `β_c/β`. `ln A` goes to a constant in the cold,
@@ -316,7 +316,7 @@ impl Band {
             if !(curvature > 0.0) {
                 return Err(not_falling());
             }
-            let change = 0.5 * (lower / curvature).ln().abs();
+            let change = 0.5 * rgsafemath_core::ln_certified(lower / curvature).abs();
             error = error.max(if change.is_nan() {
                 f64::INFINITY
             } else {
@@ -392,7 +392,9 @@ struct Moments {
 impl Moments {
     /// `ln` of `N(E) e^{-βE}` at the mean energy at `own_beta`.
     fn ln_density(&self, own_beta: f64, beta: f64) -> f64 {
-        self.ln_weight + (own_beta - beta) * self.mean + 0.5 * (self.of_path / self.variance).ln()
+        self.ln_weight
+            + (own_beta - beta) * self.mean
+            + 0.5 * rgsafemath_core::ln_certified(self.of_path / self.variance)
     }
 }
 
@@ -418,24 +420,27 @@ struct Integral {
 
 /// Largest change of `ln` from the first to the others.
 fn widest(all: Factors) -> f64 {
-    (all.iter()).fold(0.0, |most: f64, one| most.max((one / all[0]).ln().abs()))
+    (all.iter()).fold(0.0, |most: f64, one| {
+        most.max(rgsafemath_core::ln_certified(one / all[0]).abs())
+    })
 }
 
 /// `ln` of the part of a Gaussian above `-z` spreads from its mean.
 pub(crate) fn ln_share(z: f64) -> Result<f64, SiError> {
     let x = z / 2.0_f64.sqrt();
     if x > 0.0 {
-        let missing = 0.5 * (ln_erfcx(x)? - x * x).exp();
-        return Ok((-missing).ln_1p());
+        let missing = 0.5 * rgsafemath_core::exp_certified(ln_erfcx(x)? - x * x);
+        return Ok(rgsafemath_core::ln1p_certified(-missing));
     }
-    Ok(ln_erfcx(-x)? - x * x - 2.0_f64.ln())
+    Ok(ln_erfcx(-x)? - x * x - rgsafemath_core::ln_certified(2.0_f64))
 }
 
 impl Threshold {
     /// Rate of the harmonic saddle against its reactant level, up to a constant
     /// and without the factor `1/β`.
     fn ln_harmonic(&self, beta: f64) -> Result<f64, SiError> {
-        let mut ln = -self.half_rotations * beta.ln() - beta * self.barrier;
+        let mut ln =
+            -self.half_rotations * rgsafemath_core::ln_certified(beta) - beta * self.barrier;
         for frequency in &self.frequencies {
             ln -= log_two_sinh(0.5 * beta * frequency)?;
         }
@@ -445,7 +450,7 @@ impl Threshold {
     /// Energy of the vibrations and rotations above their ground state.
     fn heat(&self, beta: f64) -> f64 {
         let vibrations = (self.frequencies.iter())
-            .map(|frequency| frequency / (beta * frequency).exp_m1())
+            .map(|frequency| frequency / rgsafemath_core::expm1_certified(beta * frequency))
             .sum::<f64>();
         vibrations + self.half_rotations / beta
     }
@@ -479,7 +484,8 @@ impl Threshold {
     fn ln_rate(&self, orbit: &OwnOrbit) -> Result<f64, SiError> {
         let beta = orbit.ratio * self.beta_c;
         let gap = gap_of(orbit.ln_a, orbit.ratio);
-        Ok(self.ln_harmonic(beta)? + gap + ln_prefactor(orbit) - beta.ln())
+        Ok(self.ln_harmonic(beta)? + gap + ln_prefactor(orbit)
+            - rgsafemath_core::ln_certified(beta))
     }
 
     fn rough(&self, orbit: &OwnOrbit) -> Result<Rough, SiError> {
@@ -613,7 +619,7 @@ impl Threshold {
             // leaves nothing.
             let far = (energy - mean) / spread;
             let least = (-mean / spread).max(0.0);
-            let weight = (0.5 * (least * least - far * far)).exp();
+            let weight = rgsafemath_core::exp_certified(0.5 * (least * least - far * far));
             let factor = threshold_factor(outside, energy - 0.5 * width, energy + 0.5 * width);
             plain += weight;
             bound += weight * (1.0 + quantum / energy).sqrt();
@@ -621,8 +627,11 @@ impl Threshold {
                 *sum += weight * factor;
             }
         }
-        let factor = (sums[0] / plain).ln();
-        ([factor, widest(sums)], 2.0 * (bound / plain).ln())
+        let factor = rgsafemath_core::ln_certified(sums[0] / plain);
+        (
+            [factor, widest(sums)],
+            2.0 * rgsafemath_core::ln_certified(bound / plain),
+        )
     }
 
     fn integrate(
@@ -640,14 +649,16 @@ impl Threshold {
         let mut orbits = vec![*orbit];
         let mut failed = None;
 
-        let step_of = |ratio: f64| (ratio / FIRST).ln() / STEP.ln();
+        let step_of = |ratio: f64| {
+            rgsafemath_core::ln_certified(ratio / FIRST) / rgsafemath_core::ln_certified(STEP)
+        };
         let mut step = step_of(orbit.ratio / APART).floor();
         let mut highest = f64::NEG_INFINITY;
         if own.mean >= 0.0 {
             highest = ln_density(orbit, own);
         }
         while step >= 0.0 {
-            let next = match solve(FIRST * STEP.powf(step)) {
+            let next = match solve(FIRST * rgsafemath_core::pow_certified(STEP, step)) {
                 Ok(next) => next,
                 Err(error) => {
                     failed = Some(error);
@@ -674,7 +685,7 @@ impl Threshold {
             if rough.mean <= 0.0 || ln_density(coldest, rough) < highest - COLDER_FALL {
                 break;
             }
-            match solve(FIRST * STEP.powf(step)) {
+            match solve(FIRST * rgsafemath_core::pow_certified(STEP, step)) {
                 Ok(next) => orbits.push(next),
                 Err(error) => {
                     failed = Some(error);
@@ -808,7 +819,7 @@ impl Threshold {
             return Ok((Factors::default(), 0.0));
         }
         let most = if slope * end.mean > 1.0e-9 {
-            -(-slope * end.mean).exp_m1() / slope
+            -rgsafemath_core::expm1_certified(-slope * end.mean) / slope
         } else {
             end.mean
         };
@@ -816,8 +827,9 @@ impl Threshold {
         let scale = (2.0 * end.variance).sqrt();
         let start = 0.5 * slope * scale;
         let stop = start + end.mean / scale;
-        let fall = (start * start - stop * stop).exp();
-        let area = ln_erfcx(start)?.exp() - fall * ln_erfcx(stop)?.exp();
+        let fall = rgsafemath_core::exp_certified(start * start - stop * stop);
+        let area = rgsafemath_core::exp_certified(ln_erfcx(start)?)
+            - fall * rgsafemath_core::exp_certified(ln_erfcx(stop)?);
         let plain = 0.5 * PI.sqrt() * scale * area;
         if outside.is_none() {
             return Ok((Factors::default().map(|_| plain), most));
@@ -827,7 +839,8 @@ impl Threshold {
         for i in 0..POINTS {
             let energy = width * (i as f64 + 0.5);
             let down = end.mean - energy;
-            let weight = (-slope * down - 0.5 * down * down / end.variance).exp();
+            let weight =
+                rgsafemath_core::exp_certified(-slope * down - 0.5 * down * down / end.variance);
             let factor = threshold_factor(outside, energy - 0.5 * width, energy + 0.5 * width);
             all += weight;
             for (sum, factor) in sums.iter_mut().zip(factor) {
@@ -853,7 +866,7 @@ impl Threshold {
         let warmest = self.moments(&band, ends[0])?;
         let last = self.rough(&range[range.len() - 1])?;
         let mut coldest = self.moments(&band, ends[1]);
-        let [warm, mut cold] = ends.map(f64::ln);
+        let [warm, mut cold] = ends.map(rgsafemath_core::ln_certified);
         // The polynomials can turn beyond the last energy that is needed.
         let past = |here: &Result<Moments, SiError>| match here {
             Ok(here) => here.mean < 0.0,
@@ -864,14 +877,14 @@ impl Threshold {
             let mut above = warm;
             for _ in 0..60 {
                 let middle = 0.5 * (above + cold);
-                if past(&self.moments(&band, middle.exp())) {
+                if past(&self.moments(&band, rgsafemath_core::exp_certified(middle))) {
                     cold = middle;
                 } else {
                     above = middle;
                 }
             }
             cold = above;
-            coldest = self.moments(&band, cold.exp());
+            coldest = self.moments(&band, rgsafemath_core::exp_certified(cold));
         }
         let coldest = coldest?;
         if crosses && coldest.mean > AT_LEVEL * coldest.variance.sqrt() {
@@ -880,13 +893,14 @@ impl Threshold {
         let (quantum, width) = (self.quantum(), (cold - warm) / POINTS as f64);
         let (mut sums, mut bound) = (Factors::default(), [0.0; 2]);
         for i in 0..POINTS {
-            let here = (warm + (i as f64 + 0.5) * width).exp();
+            let here = rgsafemath_core::exp_certified(warm + (i as f64 + 0.5) * width);
             let moments = self.moments(&band, here)?;
             let half = 0.5 * moments.variance * here * self.beta_c * width;
             let factor = threshold_factor(outside, moments.mean - half, moments.mean + half);
             let own = here * self.beta_c;
-            let weight = (moments.ln_weight - unit + (own - beta) * moments.mean).exp()
-                * (moments.variance * moments.of_path).sqrt()
+            let weight = rgsafemath_core::exp_certified(
+                moments.ln_weight - unit + (own - beta) * moments.mean,
+            ) * (moments.variance * moments.of_path).sqrt()
                 * own
                 * width;
             for (sum, factor) in sums.iter_mut().zip(factor) {
@@ -897,9 +911,10 @@ impl Threshold {
         }
         let [hot, own_cold] = [ends[0], ends[1]].map(|end| end * self.beta_c);
         // Between nothing and this. The value takes the middle.
-        let warmer = 0.5 * (warmest.ln_density(hot, beta) - unit).exp() / (beta - hot)
+        let warmer = 0.5 * rgsafemath_core::exp_certified(warmest.ln_density(hot, beta) - unit)
+            / (beta - hot)
             * threshold_factor(outside, warmest.mean, warmest.mean)[0];
-        let at_end = (coldest.ln_density(own_cold, beta) - unit).exp();
+        let at_end = rgsafemath_core::exp_certified(coldest.ln_density(own_cold, beta) - unit);
         let (likely, most) = if crosses {
             (Factors::default(), 0.0)
         } else {
@@ -919,13 +934,13 @@ impl Threshold {
         let own = (row.ratio <= ends[1]).then(|| self.moments(&band, row.ratio).ok());
         let below = last.mean < self.heat(own_cold) || self.rough(row)?.mean < self.heat(beta);
         Ok(Integral {
-            ln: inside.ln(),
+            ln: rgsafemath_core::ln_certified(inside),
             threshold: if outside.is_some() {
                 widest(all)
             } else {
-                2.0 * (bound[1] / bound[0]).ln()
+                2.0 * rgsafemath_core::ln_certified(bound[1] / bound[0])
             },
-            open: ((most - likely + warmer) / inside).ln_1p() + band.miss,
+            open: rgsafemath_core::ln1p_certified((most - likely + warmer) / inside) + band.miss,
             own: own.flatten(),
             below,
         })

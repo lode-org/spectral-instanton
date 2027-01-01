@@ -508,7 +508,7 @@ impl BridgeModel {
             let gradient = states.couplings[which].gradient(&x);
             let gradient = reactant.unweighted(&gradient);
             (
-                value.abs().ln(),
+                rgsafemath_core::ln_certified(value.abs()),
                 gradient.iter().map(|slope| slope / value).collect(),
             )
         };

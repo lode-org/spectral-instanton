@@ -98,7 +98,7 @@ fn oscillating_airy(x: f64) -> Result<ScaledAiry, SiError> {
         k += 1;
     }
     let [even, odd] = parts.map(|terms| exact_sum_f64(&terms));
-    let (sin, cos) = (zeta - 0.25 * PI).sin_cos();
+    let (sin, cos) = rgsafemath_core::sincos_certified(zeta - 0.25 * PI);
     let amplitude = 1.0 / (PI.sqrt() * x.sqrt().sqrt());
     Ok(ScaledAiry {
         log_scale: 0.0,
@@ -121,7 +121,7 @@ fn airy_integral(z: f64) -> Result<ScaledAiry, SiError> {
         for j in 1..=steps {
             let s = j as f64 * width;
             let size = width * exp_certified(-sigma * s * s);
-            terms.push(size * phase(s).cos());
+            terms.push(size * rgsafemath_core::cos_certified(phase(s)));
             bounds.push(size * (1.0 + DECAYED_EXPONENT + phase(s).abs()));
         }
         (exact_sum_f64(&terms), gamma(8) * exact_sum_f64(&bounds))
@@ -199,7 +199,7 @@ impl LinearCrossing {
     /// `(F^4 / (2 m dF^2))^(1/3)`, the energy that the argument of the Airy function counts in.
     pub fn energy_unit(&self) -> f64 {
         let ratio = self.mean * self.mean / self.difference;
-        (ratio * ratio / (2.0 * self.mass)).cbrt()
+        rgsafemath_core::cbrt_certified(ratio * ratio / (2.0 * self.mass))
     }
 
     /// Logarithm of `4 pi^2 Delta^2 (2 m / (F dF))^(2/3)`.

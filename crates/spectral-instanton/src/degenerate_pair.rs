@@ -157,7 +157,10 @@ impl Paired {
                 image = turn.of_mode(&image);
             }
             let (other, across, along) = best;
-            let step = (dot(&vectors[other], &once).abs()).atan2(dot(&vectors[j], &once));
+            let step = rgsafemath_core::atan2_certified(
+                dot(&vectors[other], &once).abs(),
+                dot(&vectors[j], &once),
+            );
             (across > ACROSS && along * along + across * across > INSIDE)
                 .then(|| (other, turn.fold(step)))
         };
@@ -286,7 +289,7 @@ fn times(matrix: &[[f64; 3]; 3], v: &[f64]) -> [f64; 3] {
 
 /// Rotation about the unit vector `axis` by one of `positions` parts of a turn.
 fn about(axis: [f64; 3], positions: usize) -> [[f64; 3]; 3] {
-    let (sin, cos) = (2.0 * PI / positions as f64).sin_cos();
+    let (sin, cos) = rgsafemath_core::sincos_certified(2.0 * PI / positions as f64);
     let [x, y, z] = axis;
     let across = [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]];
     [0, 1, 2].map(|i| {
@@ -309,7 +312,11 @@ pub(crate) mod tests {
         masses.extend([1837.0; 3]);
         for i in 0..positions {
             let at = angle + 2.0 * PI * i as f64 / positions as f64;
-            x.extend([1.9 * at.cos(), 1.9 * at.sin(), -0.4]);
+            x.extend([
+                1.9 * rgsafemath_core::cos_certified(at),
+                1.9 * rgsafemath_core::sin_certified(at),
+                -0.4,
+            ]);
             masses.extend([1837.0; 3]);
         }
         (x, masses)

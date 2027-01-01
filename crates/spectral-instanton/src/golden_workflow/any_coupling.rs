@@ -497,7 +497,9 @@ struct Golden {
 impl Golden {
     /// The joined rate. `numerical` is an error of the slow modes alone.
     fn join(&self, ln_golden: f64, numerical: f64, lower: LowerRate) -> Joined {
-        let error = self.error.map(|error| error.hypot(numerical));
+        let error = self
+            .error
+            .map(|error| rgsafemath_core::hypot_certified(error, numerical));
         let mut joined = join(ln_golden, error, lower);
         if let Some(change) = self.levels {
             // The change of the rate if the levels belonged to the golden rule alone.
@@ -506,7 +508,8 @@ impl Golden {
             *reactant = (joined.weight * *reactant).max(ln_certified(alone).abs());
         }
         let reactant = &mut joined.errors.reactant;
-        *reactant = reactant.hypot(self.change_by_unlisted(joined.weight));
+        *reactant =
+            rgsafemath_core::hypot_certified(*reactant, self.change_by_unlisted(joined.weight));
         joined
     }
 
@@ -594,7 +597,10 @@ fn golden_of(
     Ok(match exact {
         Some((log_rate, error)) => Golden {
             log_rate,
-            error: Some((log_rate - instanton).hypot(error).hypot(numerical)),
+            error: Some(rgsafemath_core::hypot_certified(
+                rgsafemath_core::hypot_certified(log_rate - instanton, error),
+                numerical,
+            )),
             method: "exact",
             instanton,
             scale: 0.0,
@@ -609,7 +615,7 @@ fn golden_of(
         },
         None => Golden {
             log_rate: instanton,
-            error: Some(GOLDEN_ERROR.hypot(numerical)),
+            error: Some(rgsafemath_core::hypot_certified(GOLDEN_ERROR, numerical)),
             method: "instanton",
             instanton,
             scale: 0.0,
@@ -921,7 +927,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
             let states = self.states;
             let mut surface = LowerSurface { states, factor };
             let mut lower = surface.rate(ends[0], ends[1], &self.frequencies, beta, &cusp)?;
-            lower.limit_error = lower.limit_error.hypot(merging);
+            lower.limit_error = rgsafemath_core::hypot_certified(lower.limit_error, merging);
             lower.ln_rate += golden.scale;
             lower.limit += golden.scale;
             return Ok(golden.join(ln_golden, 0.0, lower));
@@ -946,7 +952,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         )?;
         lower.ln_rate += ln_golden - ln_slow;
         lower.limit += ln_golden - ln_slow;
-        lower.limit_error = lower.limit_error.hypot(merging);
+        lower.limit_error = rgsafemath_core::hypot_certified(lower.limit_error, merging);
         Ok(golden.join(ln_golden, numerical, lower))
     }
 
@@ -1078,7 +1084,8 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         }
         // Without a coupling the states change nothing, because the golden rule is not theirs.
         let grown = (lower.ln_rate - lower.limit).abs().min(1.0);
-        errors.effective_states = golden.apart.hypot(golden.misfit) * weight.max(grown);
+        errors.effective_states =
+            rgsafemath_core::hypot_certified(golden.apart, golden.misfit) * weight.max(grown);
         if golden.method != "exact" && golden.levels.is_none() {
             let coupling = self.states.coupling(&self.crossing);
             let spread = modes.spread(&coupling, self.states.masses(), beta);
@@ -1208,7 +1215,9 @@ fn molecule_rows(
     };
     let golden = weak.as_ref().map_or(golden, |weak| Some(weak.log_rate));
     let log10_golden_rule = |factor: f64| {
-        golden.map(|golden| (golden + ln_certified(beta)) / LN_10 + 2.0 * factor.log10())
+        golden.map(|golden| {
+            (golden + ln_certified(beta)) / LN_10 + 2.0 * rgsafemath_core::log10_certified(factor)
+        })
     };
     let refused_rows = |refusal: Refusal| -> Vec<JoinedRecord> {
         let row = |factor: &f64| JoinedRecord {

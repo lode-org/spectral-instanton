@@ -230,10 +230,16 @@ impl Mesh {
             let square = skew * skew + h * mean;
             let (even, odd) = if square > 1.0e-12 {
                 let root = square.sqrt();
-                (root.cosh(), root.sinh() / root)
+                (
+                    rgsafemath_core::cosh_certified(root),
+                    rgsafemath_core::sinh_certified(root) / root,
+                )
             } else if square < -1.0e-12 {
                 let root = (-square).sqrt();
-                (root.cos(), root.sin() / root)
+                (
+                    rgsafemath_core::cos_certified(root),
+                    rgsafemath_core::sin_certified(root) / root,
+                )
             } else {
                 (1.0 + 0.5 * square, 1.0 + square / 6.0)
             };
@@ -245,7 +251,7 @@ impl Mesh {
             if size > 1.0e60 {
                 wave /= size;
                 slope /= size;
-                ln += size.ln();
+                ln += rgsafemath_core::ln_certified(size);
             }
         }
         let partial = self.flat && l > 0 && self.radius > 0.0;
@@ -260,16 +266,22 @@ impl Mesh {
             (wave * wave + (slope / k).powi(2), k * self.length)
         };
         let phase = std::f64::consts::PI * turns as f64
-            + (wave.atan2(slope / k)).rem_euclid(std::f64::consts::PI)
+            + (rgsafemath_core::atan2_certified(wave, slope / k)).rem_euclid(std::f64::consts::PI)
             - free;
-        ((4.0 * top / (k * square)).ln() - 2.0 * ln, phase)
+        (
+            rgsafemath_core::ln_certified(4.0 * top / (k * square)) - 2.0 * ln,
+            phase,
+        )
     }
 }
 
 /// `x j_l(x)` and `-x y_l(x)` with their derivatives. At `l = 0` they are the
 /// sine and the cosine.
 fn free_waves(l: usize, x: f64) -> [[f64; 2]; 2] {
-    let (mut below, mut cosine) = (-x.sin(), x.cos());
+    let (mut below, mut cosine) = (
+        -rgsafemath_core::sin_certified(x),
+        rgsafemath_core::cos_certified(x),
+    );
     for n in 0..l {
         // `below` starts as the member at -1.
         let next = (2 * n + 1) as f64 / x * cosine - below;
@@ -281,7 +293,10 @@ fn free_waves(l: usize, x: f64) -> [[f64; 2]; 2] {
     }
     let cosine_slope = below - l as f64 / x * cosine;
     if x > l as f64 {
-        let (mut below, mut sine) = (x.cos(), x.sin());
+        let (mut below, mut sine) = (
+            rgsafemath_core::cos_certified(x),
+            rgsafemath_core::sin_certified(x),
+        );
         for n in 0..l {
             let next = (2 * n + 1) as f64 / x * sine - below;
             below = sine;
@@ -310,9 +325,9 @@ fn free_waves(l: usize, x: f64) -> [[f64; 2]; 2] {
         }
     }
     // `here` is the member at 0 and `above` that at 1.
-    let one = x.sin() / x - x.cos();
-    let scale = if x.sin().abs() > one.abs() {
-        x.sin() / here
+    let one = rgsafemath_core::sin_certified(x) / x - rgsafemath_core::cos_certified(x);
+    let scale = if rgsafemath_core::sin_certified(x).abs() > one.abs() {
+        rgsafemath_core::sin_certified(x) / here
     } else {
         one / above
     };
@@ -548,7 +563,7 @@ fn tabulate(meshes: &[Mesh; 2], quantum: f64) -> Result<Table, SiError> {
                 let energy = 0.5 * (from + to);
                 let rotation = action.read(energy, &action.rotation);
                 let own = action.value(energy - momentum * rotation) - action.value(energy);
-                weight(l, stride) * (-own).exp() * (to - from)
+                weight(l, stride) * rgsafemath_core::exp_certified(-own) * (to - from)
             })
             .collect()
     };
@@ -637,7 +652,11 @@ fn areas(meshes: &[Mesh; 2], grid: &[f64], l: usize) -> Vec<f64> {
     let at = |energy: f64| {
         let [one, other] = [meshes[0].flux(energy, l), meshes[1].flux(energy, l)];
         let whole = 2.0 * (meshes[0].inside(energy, 0.0) + meshes[1].inside(energy, 0.0));
-        [(one.0 + other.0 + whole).exp(), one.1, other.1]
+        [
+            rgsafemath_core::exp_certified(one.0 + other.0 + whole),
+            one.1,
+            other.1,
+        ]
     };
     let mut from = (0.0, [0.0, f64::NAN, f64::NAN]);
     grid.iter()

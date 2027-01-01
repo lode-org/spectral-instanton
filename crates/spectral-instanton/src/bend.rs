@@ -1164,8 +1164,9 @@ impl<'p, P: Pes> Ring<'p, P> {
         if !(phase > 0.0) {
             return Err(SiError::runtime("a bent ring left the phase slice"));
         }
-        let log_prefactor =
-            linalg::lu_logabs(&slice, self.rigid)? + phase.ln() - 0.5 * (even.logabs + odd.logabs);
+        let log_prefactor = linalg::lu_logabs(&slice, self.rigid)?
+            + rgsafemath_core::ln_certified(phase)
+            - 0.5 * (even.logabs + odd.logabs);
         self.kept = held.then_some((sector, even));
         Ok(Weight {
             action,
@@ -1220,7 +1221,7 @@ impl<'p, P: Pes> Ring<'p, P> {
         let log_prefactor =
             linalg::lu_logabs(&gram(&frame.rigid, RIGID, &generators, RIGID), RIGID)?
                 - 0.5 * factor.logabs
-                + 0.5 * values[0].abs().ln();
+                + 0.5 * rgsafemath_core::ln_certified(values[0].abs());
         self.kept = Some((sector, factor));
         let weight = Weight {
             action,
@@ -1312,7 +1313,7 @@ impl<'p, P: Pes> Ring<'p, P> {
     fn gaussian_integral(&mut self, frame: &Frame, y: &[f64]) -> Result<f64, SiError> {
         let weight = self.weight(y, frame, false)?;
         weight.require_index_one()?;
-        Ok(weight.over(&frame.centre) - (2.0 * self.step).ln())
+        Ok(weight.over(&frame.centre) - rgsafemath_core::ln_certified(2.0 * self.step))
     }
 
     /// Ring with bend `z` and every other mode stationary, and the derivative
@@ -1609,7 +1610,7 @@ fn nearest_zero(
     let rows = sector.m * sector.d;
     // A fixed start without a symmetry of the molecule.
     let start: Vec<f64> = (0..rows * width)
-        .map(|i| (1.0 + 7.3 * i as f64 + 0.37 * (i as f64).powi(2)).sin())
+        .map(|i| rgsafemath_core::sin_certified(1.0 + 7.3 * i as f64 + 0.37 * (i as f64).powi(2)))
         .collect();
     let mut block = orthonormal(&start, width)?;
     let mut values = Vec::new();
@@ -1684,10 +1685,16 @@ fn is_of_many(values: &[f64], i: usize) -> bool {
 /// Orthogonal factor of a 2 × 2 matrix.
 fn polar(m: &[f64]) -> [f64; 4] {
     if m[0] * m[3] - m[1] * m[2] >= 0.0 {
-        let (s, c) = (m[2] - m[1]).atan2(m[0] + m[3]).sin_cos();
+        let (s, c) = rgsafemath_core::sincos_certified(rgsafemath_core::atan2_certified(
+            m[2] - m[1],
+            m[0] + m[3],
+        ));
         [c, -s, s, c]
     } else {
-        let (s, c) = (m[2] + m[1]).atan2(m[0] - m[3]).sin_cos();
+        let (s, c) = rgsafemath_core::sincos_certified(rgsafemath_core::atan2_certified(
+            m[2] + m[1],
+            m[0] - m[3],
+        ));
         [c, s, s, -c]
     }
 }
@@ -1821,17 +1828,19 @@ fn ln_quantum(curvatures: &[f64], half: f64, beads: Option<usize>) -> Result<f64
             beads.map_or(angle, |beads| beads as f64 * invert(angle / beads as f64))
         };
         if *curvature > 0.0 {
-            let turned = of_beads(f64::asinh);
+            let turned = of_beads(rgsafemath_core::asinh_certified);
             // `ln(sinh(x)/x)` without overflow.
-            sum -= turned + (-(-2.0 * turned).exp()).ln_1p() - (2.0 * angle).ln();
+            sum -= turned
+                + rgsafemath_core::ln1p_certified(-rgsafemath_core::exp_certified(-2.0 * turned))
+                - rgsafemath_core::ln_certified(2.0 * angle);
         } else {
-            let turned = of_beads(f64::asin);
+            let turned = of_beads(rgsafemath_core::asin_certified);
             if !(turned < PI) {
                 return Err(SiError::runtime(
                     "a second mode at the saddle is unstable at a fixed bend",
                 ));
             }
-            sum += (angle / turned.sin()).ln();
+            sum += rgsafemath_core::ln_certified(angle / rgsafemath_core::sin_certified(turned));
         }
     }
     Ok(sum)
@@ -1861,7 +1870,12 @@ struct Pace<'r> {
 impl Pace<'_> {
     fn beta_at(&self, r: f64) -> f64 {
         let u = (r / self.radius).min(1.0).powi(2);
-        self.beta * (-from_zero(&HeldBends::squares(), |k| self.ln_faster[k], u)).exp()
+        self.beta
+            * rgsafemath_core::exp_certified(-from_zero(
+                &HeldBends::squares(),
+                |k| self.ln_faster[k],
+                u,
+            ))
     }
 }
 
@@ -2019,10 +2033,10 @@ impl<P: Pes> Ray<'_, '_, P> {
                     });
                     held = next;
                     let log = weight.over(&self.frame.centre);
-                    sums[which] += w * log.exp();
-                    at_nodes[which].push(sums[which].ln());
+                    sums[which] += w * rgsafemath_core::exp_certified(log);
+                    at_nodes[which].push(rgsafemath_core::ln_certified(sums[which]));
                     if which + 1 == N {
-                        terms.push((r, w.ln() + log, action));
+                        terms.push((r, rgsafemath_core::ln_certified(w) + log, action));
                         last = log;
                     }
                 }
@@ -2123,7 +2137,7 @@ impl<P: Pes> Ray<'_, '_, P> {
         self.ring.kept = None;
         end_of(Held::start(self.frame), unit, fall, reach, |from, r| {
             let held = self.follow(from.clone(), r)?;
-            let here = r.ln() + log_weight(self, &held)?;
+            let here = rgsafemath_core::ln_certified(r) + log_weight(self, &held)?;
             Ok((held, here))
         })
         .map_err(Stop::begun)
@@ -2144,7 +2158,11 @@ fn change_by_energies(
         // to the integral that the slopes give. The integrand falls at least as
         // fast there as the exponential of its slope.
         let decay = slopes[slopes.len() - 1].slope.max(1.0 / r);
-        terms.push((r, r.ln() + last - decay.ln(), action));
+        terms.push((
+            r,
+            rgsafemath_core::ln_certified(r) + last - rgsafemath_core::ln_certified(decay),
+            action,
+        ));
     }
     let slopes = Slopes::new(slopes, &[])?;
     let (logs, misfits): (Vec<f64>, Vec<f64>) = terms
@@ -2165,7 +2183,7 @@ struct End {
 impl End {
     /// Refuses an `integral`, as a logarithm, that leaves too much beyond the end.
     fn require_small(&self, integral: f64) -> Result<(), SiError> {
-        let share = (self.beyond - integral).exp();
+        let share = rgsafemath_core::exp_certified(self.beyond - integral);
         if share <= LARGEST_REST {
             return Ok(());
         }
@@ -2238,7 +2256,7 @@ fn end_of<S>(
             }
             return Ok(End {
                 radius: next,
-                beyond: here - decay.ln(),
+                beyond: here - rgsafemath_core::ln_certified(decay),
             });
         }
         if beyond <= 0.0 && next == reach {
@@ -2254,7 +2272,7 @@ fn end_of<S>(
             }
             return Ok(End {
                 radius: reach,
-                beyond: here + (2.0 / decay).ln(),
+                beyond: here + rgsafemath_core::ln_certified(2.0 / decay),
             });
         }
         if beyond <= 0.0 {
@@ -2267,7 +2285,7 @@ fn end_of<S>(
 
 /// Bend directions with respect to the threefold axis: `3φ = angle + offset`.
 fn direction(angle: f64, offset: f64) -> [f64; 2] {
-    let (s, c) = ((angle + offset) / 3.0).sin_cos();
+    let (s, c) = rgsafemath_core::sincos_certified((angle + offset) / 3.0);
     [c, s]
 }
 
@@ -2298,7 +2316,7 @@ fn widening(n: usize, ratio: f64) -> f64 {
         return 1.0;
     }
     let x = PI / (2 * n) as f64;
-    ((ratio * x / x.sin() - 1.0) / (ratio - 1.0)).sqrt()
+    ((ratio * x / rgsafemath_core::sin_certified(x) - 1.0) / (ratio - 1.0)).sqrt()
 }
 
 /// Moves the beads of `y` away from their mean by the factor `scale`.
@@ -2334,7 +2352,8 @@ pub(crate) fn cosines_of<P: Pes>(ring: &Ring<'_, P>, y: &[f64]) -> (Vec<f64>, us
     for k in 0..modes {
         let scale = if k == 0 { 1.0 } else { 2.0 } / n as f64;
         for j in 0..n {
-            let c = scale * (PI * k as f64 * (j as f64 + 0.5) / n as f64).cos();
+            let c =
+                scale * rgsafemath_core::cos_certified(PI * k as f64 * (j as f64 + 0.5) / n as f64);
             for a in 0..d {
                 out[k * d + a] += c * x[j * d + a];
             }
@@ -2544,7 +2563,8 @@ impl Look {
             u: one.u,
             rise: 0.5 * (one.rise + other.rise),
             slope: 0.5 * (one.slope + other.slope),
-            prefactor: 0.5 * (one.prefactor + other.prefactor) + half.cosh().ln(),
+            prefactor: 0.5 * (one.prefactor + other.prefactor)
+                + rgsafemath_core::ln_certified(rgsafemath_core::cosh_certified(half)),
         }
     }
 
@@ -2612,7 +2632,7 @@ impl Fall {
     fn log_integral(&self, reach: f64) -> f64 {
         let slope = |u: f64| self.v[0] + u * (2.0 * self.v[1] + 3.0 * u * self.v[2]);
         let least = 0.5 * self.at(self.last) / self.last;
-        let integrand = |u: f64| (-self.at(u)).exp();
+        let integrand = |u: f64| rgsafemath_core::exp_certified(-self.at(u));
         let step = self.last / 200.0;
         let (mut u, mut sum) = (0.0, 0.0);
         while u < self.last - 0.5 * step || (u < reach - 0.5 * step && slope(u) >= least) {
@@ -2620,7 +2640,7 @@ impl Fall {
             sum += step / 6.0 * simpson;
             u += step;
         }
-        (sum + integrand(u) / slope(u).max(least)).ln()
+        rgsafemath_core::ln_certified(sum + integrand(u) / slope(u).max(least))
     }
 
     fn shift(&self) -> f64 {
@@ -3062,14 +3082,17 @@ fn pair_at_rest<P: Pes>(
         };
         let end = ray.end(REST_FALL, f64::INFINITY)?;
         let [first, second] = ray.integrate(end.radius, REST_ORDERS)?;
-        coarse += first.exp();
-        sum += second.exp();
-        beyond += end.beyond.exp();
+        coarse += rgsafemath_core::exp_certified(first);
+        sum += rgsafemath_core::exp_certified(second);
+        beyond += rgsafemath_core::exp_certified(end.beyond);
     }
     // A harmonic bend gives `1/curvature` on every ray.
-    let shift = (curvature * sum / REST_RAYS.len() as f64).ln();
+    let shift = rgsafemath_core::ln_certified(curvature * sum / REST_RAYS.len() as f64);
     let energies = held_action::within_limit(ring.largest_misfit(0.0), beta)?;
-    let error = (coarse / sum).ln().abs() + beyond / sum + 2.0 * ring.noise + energies;
+    let error = rgsafemath_core::ln_certified(coarse / sum).abs()
+        + beyond / sum
+        + 2.0 * ring.noise
+        + energies;
     if !(shift + error).is_finite() {
         return Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("bend integral at the saddle"),
@@ -3132,7 +3155,7 @@ pub(crate) fn first_order_at_rest<P: Pes>(
         let axes = (0..half).map(|i| {
             let ([ahead, up], [behind, down]) = (rises[i][which], rises[i + half][which]);
             let quartic = (0.5 * (ahead + behind) / u - 1.0) / u;
-            let cubic = 0.5 * (ahead - behind) / u.powf(1.5);
+            let cubic = 0.5 * (ahead - behind) / rgsafemath_core::pow_certified(u, 1.5);
             0.5 * (up + down) / u - 2.0 * quartic + 3.0 * cubic * cubic
         });
         axes.sum::<f64>() / half as f64
@@ -3310,7 +3333,7 @@ impl SaddleBend {
                 bends.push(BentAtRest {
                     action: (weight.action - straight.action) / faster,
                     log_prefactor: [0, 1].map(|k| classical + own[k] - fluctuations[k]),
-                    ln_faster: faster.ln(),
+                    ln_faster: rgsafemath_core::ln_certified(faster),
                 });
             }
             at_rest.push(bends);
@@ -3351,7 +3374,9 @@ impl SaddleBend {
                     held = ray.follow(held, r / unit)?;
                     let weight = ring.weight(held.ring(), &frame, true)?;
                     weight.require_index_one()?;
-                    let ln_a = ((bent.action - weight.action) / -frame.centre.action).ln();
+                    let ln_a = rgsafemath_core::ln_certified(
+                        (bent.action - weight.action) / -frame.centre.action,
+                    );
                     let prefactor = weight.log_prefactor - frame.centre.log_prefactor
                         + steps * bent.ln_faster
                         - bent.log_prefactor[which];
@@ -3408,7 +3433,9 @@ pub(crate) struct HeldBends {
 impl HeldBends {
     /// Chebyshev points, for a polynomial in the square of the bend.
     fn radii(radius: f64) -> [f64; HELD_BENDS] {
-        std::array::from_fn(|k| radius * (0.5 * PI * (k + 1) as f64 / HELD_BENDS as f64).sin())
+        std::array::from_fn(|k| {
+            radius * rgsafemath_core::sin_certified(0.5 * PI * (k + 1) as f64 / HELD_BENDS as f64)
+        })
     }
 
     /// Squares of these points over that of the largest one.
@@ -3503,7 +3530,7 @@ impl RestIntegral {
                 let (ln_density, faster, _) = ray.log_weight_at_rest(held)?;
                 Ok(ln_density + ln_factor(held.radius(), faster)? - straight)
             })?;
-            beyond += end.beyond.exp();
+            beyond += rgsafemath_core::exp_certified(end.beyond);
             let mut slopes = vec![Place::default()];
             let mut terms = Vec::new();
             let mut last = f64::NEG_INFINITY;
@@ -3517,7 +3544,7 @@ impl RestIntegral {
                 });
                 if rule + 1 == REST_ORDERS.len() {
                     last = ln_density + ln_factor(bend, faster)? - straight;
-                    terms.push((bend, weight.ln() + last, action));
+                    terms.push((bend, rgsafemath_core::ln_certified(weight) + last, action));
                 }
                 nodes.push(RestNode {
                     weight,
@@ -3550,12 +3577,14 @@ impl RestIntegral {
         let mut sums = [0.0; 2];
         for node in &self.nodes {
             let ln = node.ln_density + ln_factor(node.bend, node.faster)? - largest;
-            sums[node.rule] += node.weight * ln.exp();
+            sums[node.rule] += node.weight * rgsafemath_core::exp_certified(ln);
         }
         let [coarse, fine] = sums;
-        let mean = largest + (fine / self.harmonic).ln();
-        let error =
-            (coarse / fine).ln().abs() + self.beyond / fine + 2.0 * self.noise + self.energies;
+        let mean = largest + rgsafemath_core::ln_certified(fine / self.harmonic);
+        let error = rgsafemath_core::ln_certified(coarse / fine).abs()
+            + self.beyond / fine
+            + 2.0 * self.noise
+            + self.energies;
         if !(mean + error).is_finite() {
             return Err(SiError::NonFinite {
                 quantity: std::borrow::Cow::Borrowed("bend integral at the saddle"),
@@ -3827,7 +3856,7 @@ fn numerical_bar(sums: &CoarseSums, fine: &FineSums, beta: f64) -> Result<BendBa
         beads: doubling(sums, fine).abs() + 2.0 * (1.0 + RICHARDSON) * fine.noise,
         radial: (sums.high - sums.low).abs(),
         angular: (sums.coarse - sums.high).abs(),
-        cut: (sums.end.beyond - sums.coarse).exp(),
+        cut: rgsafemath_core::exp_certified(sums.end.beyond - sums.coarse),
         coordinate: sums.coordinate,
         energies: held_action::within_limit(held_action::largest(&sums.misfits, 0.0), beta)?,
     })
@@ -3901,13 +3930,13 @@ fn coarse_sums<P: Pes>(
         let [value] = Ray {
             ring,
             frame: &frame,
-            direction: direction(x.acos(), offset),
+            direction: direction(rgsafemath_core::acos_certified(*x), offset),
             pace: None,
         }
         .integrate(radius, [settings.radial[1]])?;
-        sum += w * value.exp() / PI;
+        sum += w * rgsafemath_core::exp_certified(value) / PI;
     }
-    let coarse = sum.ln();
+    let coarse = rgsafemath_core::ln_certified(sum);
     end.require_small(coarse)?;
     // The rule of order one has its node at a right angle.
     let middle = direction(0.5 * PI, offset);
@@ -3971,7 +4000,7 @@ fn other_coordinates<P: Pes>(
 ) -> Result<f64, Stop> {
     let mut largest = 0.0_f64;
     let mut ended = None;
-    let enough = sums[sums.len() - 1] + (1.0 - LARGEST_REST).ln();
+    let enough = sums[sums.len() - 1] + rgsafemath_core::ln_certified(1.0 - LARGEST_REST);
     let mut compared = false;
     for tilt in [0.5, -0.5] {
         let plane: Vec<f64> = frame
@@ -3979,7 +4008,8 @@ fn other_coordinates<P: Pes>(
             .chunks_exact(2 * ring.d)
             .enumerate()
             .flat_map(|(j, bead)| {
-                let scale = 1.0 + tilt * (PI * (j as f64 + 0.5) / ring.n as f64).cos();
+                let scale = 1.0
+                    + tilt * rgsafemath_core::cos_certified(PI * (j as f64 + 0.5) / ring.n as f64);
                 bead.iter().map(move |v| scale * v)
             })
             .collect();
@@ -4108,7 +4138,7 @@ pub(crate) fn straight_orbit_over_bend<P: Pes>(
         end.require_small(integral)?;
         // An integral that ends as it should has no bar here for what it leaves.
         let left = if end.radius == reach {
-            (end.beyond - integral).exp()
+            rgsafemath_core::exp_certified(end.beyond - integral)
         } else {
             0.0
         };
@@ -4173,10 +4203,10 @@ fn threefold_offset<P: Pes>(
             held = ray.follow(held, 0.15 * radius * f64::from(i))?;
         }
         let (action, _) = ring.gradient(held.ring())?;
-        harmonic[0] += (action - frame.centre.action) * angle.cos();
-        harmonic[1] += (action - frame.centre.action) * angle.sin();
+        harmonic[0] += (action - frame.centre.action) * rgsafemath_core::cos_certified(angle);
+        harmonic[1] += (action - frame.centre.action) * rgsafemath_core::sin_certified(angle);
     }
-    Ok(harmonic[1].atan2(harmonic[0]))
+    Ok(rgsafemath_core::atan2_certified(harmonic[1], harmonic[0]))
 }
 
 /// Values of an even ring of `n` beads on the ring of `2 n`, by linear

@@ -148,10 +148,11 @@ fn mass_scaled_radius(peak: f64, mass: f64) -> f64 {
 #[cfg(feature = "certify_mpfr")]
 fn frame_widening_bits(curvature_bound: f64, h: f64, steps: usize) -> f64 {
     let curvature = h * h * curvature_bound;
-    let error = 2.0 * 1.0_f64.hypot(3.0 + std::f64::consts::SQRT_2 * curvature);
+    let error =
+        2.0 * rgsafemath_core::hypot_certified(1.0_f64, 3.0 + std::f64::consts::SQRT_2 * curvature);
     let largest = 2.0 + curvature;
-    let inverse_sigma = 0.5 * (largest + largest.hypot(2.0));
-    (2.0 * error * inverse_sigma).log2() * steps as f64
+    let inverse_sigma = 0.5 * (largest + rgsafemath_core::hypot_certified(largest, 2.0));
+    rgsafemath_core::log2_certified(2.0 * error * inverse_sigma) * steps as f64
 }
 
 #[cfg(feature = "certify_mpfr")]
@@ -237,7 +238,7 @@ pub(crate) fn finite_determinant<P: Pes>(
             Ok(anchor as usize)
         })
         .collect::<Result<_, _>>()?;
-    let eta_bits = (-required_eta.log2()).ceil();
+    let eta_bits = (-rgsafemath_core::log2_certified(required_eta)).ceil();
     if !(eta_bits.is_finite() && eta_bits > 0.0 && eta_bits <= u32::MAX as f64) {
         return Err(SiError::uncertified(Uncertified::Overflow(
             CertifiedQuantity::PrecisionCount,
@@ -253,7 +254,7 @@ pub(crate) fn finite_determinant<P: Pes>(
         .ok_or_else(|| {
             SiError::uncertified(Uncertified::Overflow(CertifiedQuantity::OperationCount))
         })?;
-    let accumulation_bits = (operation_count as f64).log2().ceil();
+    let accumulation_bits = rgsafemath_core::log2_certified(operation_count as f64).ceil();
     if !(accumulation_bits.is_finite()
         && accumulation_bits >= 0.0
         && accumulation_bits <= u32::MAX as f64)
@@ -457,14 +458,17 @@ mod tests {
         let mut pes = CoupledWell::new(1.0);
         let masses = coupled_masses();
         let theta = 2.0_f64 * std::f64::consts::PI / 180.0;
-        let (sin, cos) = theta.sin_cos();
+        let (sin, cos) = rgsafemath_core::sincos_certified(theta);
         let basis = [cos, -sin, sin, cos];
         let period = 1.2_f64;
         let tau_star = 0.4_f64;
         let angle = std::f64::consts::PI * tau_star / period;
         let dirichlet = SectorModes {
-            psi: vec![angle.sin(), 0.0],
-            psi_dot: vec![(std::f64::consts::PI / period) * angle.cos(), 0.0],
+            psi: vec![rgsafemath_core::sin_certified(angle), 0.0],
+            psi_dot: vec![
+                (std::f64::consts::PI / period) * rgsafemath_core::cos_certified(angle),
+                0.0,
+            ],
             norm: vec![norm],
             count: 1,
         };

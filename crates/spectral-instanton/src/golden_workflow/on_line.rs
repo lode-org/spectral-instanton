@@ -116,7 +116,7 @@ pub(super) fn log_change_of_pair(pair: [f64; 2], beta: f64) -> f64 {
 /// Logarithm of the partition function of a harmonic bend.
 pub(super) fn log_bend(quantum: f64, beta: f64) -> f64 {
     let x = beta * quantum;
-    -0.5 * x - (-(-x).exp_m1()).ln()
+    -0.5 * x - rgsafemath_core::ln_certified(-rgsafemath_core::expm1_certified(-x))
 }
 
 /// The same for one bend that has the curvatures `states` of the reactant and the product for the
@@ -128,9 +128,15 @@ fn log_bend_along([reactant, product]: [f64; 2], [before, after]: [f64; 2]) -> f
         if w * time < 1e-6 {
             (1.0, time)
         } else if curvature > 0.0 {
-            ((w * time).cosh(), (w * time).sinh() / w)
+            (
+                rgsafemath_core::cosh_certified(w * time),
+                rgsafemath_core::sinh_certified(w * time) / w,
+            )
         } else {
-            ((w * time).cos(), (w * time).sin() / w)
+            (
+                rgsafemath_core::cos_certified(w * time),
+                rgsafemath_core::sin_certified(w * time) / w,
+            )
         }
     };
     let ((c, s), (d, t)) = (waves(reactant, before), waves(product, after));

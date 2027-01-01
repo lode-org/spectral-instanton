@@ -95,7 +95,7 @@ pub fn jacobi_sym(matrix: &[f64], n: usize) -> Result<Spectrum, GenericPesError>
         if lam.abs() <= zero_tol {
             n_zero += 1;
         } else {
-            log_abs += lam.abs().ln();
+            log_abs += rgsafemath_core::ln_certified(lam.abs());
             if lam < -zero_tol {
                 n_neg += 1;
             }

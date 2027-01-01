@@ -111,8 +111,8 @@ impl Times {
     /// change smoothly, so that the sum converges like one with equal steps.
     fn new([rate, growth, fastest]: [f64; 3], end: f64) -> Self {
         let step = |time: f64| {
-            let grown = rate.recip().hypot(growth * time);
-            FINE / grown.recip().hypot(fastest)
+            let grown = rgsafemath_core::hypot_certified(rate.recip(), growth * time);
+            FINE / rgsafemath_core::hypot_certified(grown.recip(), fastest)
         };
         let mut places = vec![0.0];
         let mut time = 0.0;
@@ -291,7 +291,8 @@ impl Correlation {
                     }
                     angle += log.analytic.im - 0.5 * (turned - first) + (a + b) * energy;
                     let weight = share * times[0].weights[column] * times[1].weights[row];
-                    let value = weight * exp_certified(size) * angle.cos();
+                    let value =
+                        weight * exp_certified(size) * rgsafemath_core::cos_certified(angle);
                     for (sum, width) in sums.iter_mut().zip(widths) {
                         let value = value * window(square * width * width);
                         sum.add(value, (row + column) % 2 == 0);

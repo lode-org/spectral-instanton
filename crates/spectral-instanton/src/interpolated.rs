@@ -600,7 +600,7 @@ pub(crate) fn lengths_along(positions: impl IntoIterator<Item = Vec<f64>>) -> Ve
 /// `count` Chebyshev–Lobatto points from 1 to -1.
 pub(crate) fn chebyshev_lobatto(count: usize) -> Vec<f64> {
     (0..count)
-        .map(|j| (PI * j as f64 / (count - 1) as f64).cos())
+        .map(|j| rgsafemath_core::cos_certified(PI * j as f64 / (count - 1) as f64))
         .collect()
 }
 
@@ -1196,7 +1196,12 @@ impl HessianFit {
         let places: Vec<f64> = (1..=probes)
             .map(|probe| ((probe * (count - 1)) / (probes + 1)) as f64)
             .flat_map(|node| [node - PROBE_STEP, node + PROBE_STEP])
-            .map(|at| within(ends, (PI * at / (count - 1) as f64).cos()))
+            .map(|at| {
+                within(
+                    ends,
+                    rgsafemath_core::cos_certified(PI * at / (count - 1) as f64),
+                )
+            })
             .collect();
         let points: Result<Vec<_>, _> = places.iter().map(|&at| geometries.at(at)).collect();
         let (hessians, asked) = measured_hessians(surface, &points?)?;
@@ -1315,7 +1320,7 @@ impl<'p, P: Pes> Session<'p, P> {
     /// step does not help where the surface jumps there.
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         if let Some(path) = &self.path {
-            let at = |angle: f64| path.position(-angle.cos());
+            let at = |angle: f64| path.position(-rgsafemath_core::cos_certified(angle));
             self.surface.check_orbit(&at)?;
         }
         self.surface.shorten_a_mixed_step()

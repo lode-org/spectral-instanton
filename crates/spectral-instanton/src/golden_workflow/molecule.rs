@@ -6719,7 +6719,7 @@ impl<'a> Channel<'a> {
                 return quantum;
             }
             // Half of the way after the first step, because the next width has another curvature.
-            quantum *= ratio.powf(if step == 0 { 0.5 } else { 0.25 });
+            quantum *= rgsafemath_core::pow_certified(ratio, if step == 0 { 0.5 } else { 0.25 });
         }
         quantum
     }
@@ -7470,8 +7470,9 @@ impl<'a> Channel<'a> {
                 let (size, phase) = levels(time);
                 let part = time / beta;
                 (
-                    ln_certified(size) - power * ln_certified(part.hypot(1.0)),
-                    phase - power * part.atan(),
+                    ln_certified(size)
+                        - power * ln_certified(rgsafemath_core::hypot_certified(part, 1.0)),
+                    phase - power * rgsafemath_core::atan_certified(part),
                 )
             };
             correlation.log_at_energy(time, energy, Some(&turning))?
@@ -7950,7 +7951,7 @@ impl<'a> Channel<'a> {
         let mut step = 1.0;
         while own < beta {
             // The last step has to end at `beta` itself.
-            let colder = own * COOLING.powf(step);
+            let colder = own * rgsafemath_core::pow_certified(COOLING, step);
             let next = if colder > beta * (1.0 - 1e-9) {
                 beta
             } else {
@@ -8148,7 +8149,9 @@ impl<'a> Channel<'a> {
             let (downward, upward): (Vec<_>, Vec<_>) = modes
                 .into_iter()
                 .partition(|[curvature, _]| *curvature < 0.0);
-            let is_free = |[curvature, slope]: &[f64; 2]| slope.powi(2) <= (-curvature).powf(1.5);
+            let is_free = |[curvature, slope]: &[f64; 2]| {
+                slope.powi(2) <= rgsafemath_core::pow_certified(-curvature, 1.5)
+            };
             !downward.is_empty() && !upward.is_empty() && downward.iter().all(is_free)
         });
         let molecule = self.molecule;
@@ -8300,7 +8303,8 @@ impl<'a> Channel<'a> {
         if above < 0.0 && depth > ln_certified(LARGEST_EXCESS) {
             return Excess::BelowLevel(-above / beta);
         }
-        let part_above = 0.5 * libm::erfc(-above / (2.0 * curvature.max(0.0)).sqrt());
+        let part_above =
+            0.5 * rgsafemath_core::erfc_certified(-above / (2.0 * curvature.max(0.0)).sqrt());
         Excess::Small(depth.min(-ln_certified(part_above.max(f64::MIN_POSITIVE))))
     }
 

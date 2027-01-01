@@ -1501,17 +1501,17 @@ fn advance_frame(
             let rate = lambda.sqrt();
             let argument = h * rate;
             (
-                argument.cosh(),
-                argument.sinh() / rate,
-                rate * argument.sinh(),
+                rgsafemath_core::cosh_certified(argument),
+                rgsafemath_core::sinh_certified(argument) / rate,
+                rate * rgsafemath_core::sinh_certified(argument),
             )
         } else if lambda < 0.0 {
             let rate = (-lambda).sqrt();
             let argument = h * rate;
             (
-                argument.cos(),
-                argument.sin() / rate,
-                -rate * argument.sin(),
+                rgsafemath_core::cos_certified(argument),
+                rgsafemath_core::sin_certified(argument) / rate,
+                -rate * rgsafemath_core::sin_certified(argument),
             )
         } else {
             (1.0, h, 0.0)
@@ -1743,7 +1743,7 @@ fn cayley_spectrum(
     }
     let mut arguments = Vec::with_capacity(n);
     for value in &eigenvalues {
-        arguments.push(value.im.atan2(value.re));
+        arguments.push(rgsafemath_core::atan2_certified(value.im, value.re));
     }
     Ok((arguments, vectors))
 }
@@ -1975,7 +1975,9 @@ fn phase_log_factor(
             "the shooting phase normalization vanished",
         ));
     }
-    Ok(kinetic_norm2.ln() - section_norm2.ln() - 2.0 * beta.ln())
+    Ok(rgsafemath_core::ln_certified(kinetic_norm2)
+        - rgsafemath_core::ln_certified(section_norm2)
+        - 2.0 * rgsafemath_core::ln_certified(beta))
 }
 
 /// Scale of a determinant bordered with the rigid motions and the phase mode.
@@ -2045,10 +2047,15 @@ fn border_log_factor(
             .enumerate()
             .map(|(at, value)| value / lengths[at / n_remove] / lengths[at % n_remove])
             .collect();
-        let scale: f64 = lengths.iter().map(|length| 2.0 * length.ln()).sum();
+        let scale: f64 = lengths
+            .iter()
+            .map(|length| 2.0 * rgsafemath_core::ln_certified(*length))
+            .sum();
         Ok(scale + linalg::lu_logabs(&unit, n_remove)?)
     };
-    let factor = log_det(&period)? - log_det(&section)? - 2.0 * n_remove as f64 * beta.ln();
+    let factor = log_det(&period)?
+        - log_det(&section)?
+        - 2.0 * n_remove as f64 * rgsafemath_core::ln_certified(beta);
     if !factor.is_finite() {
         return Err(SiError::runtime("the border normalization vanished"));
     }
@@ -2056,7 +2063,7 @@ fn border_log_factor(
 }
 
 fn retained_growth(m: usize) -> f64 {
-    -(((m * m) as f64 * f64::EPSILON).sqrt()).ln()
+    -rgsafemath_core::ln_certified(((m * m) as f64 * f64::EPSILON).sqrt())
 }
 
 fn identity(n: usize) -> Vec<f64> {
@@ -2090,17 +2097,17 @@ fn local_transfer(values: &[f64], vectors: &[f64], n: usize, h: f64) -> Result<V
             let rate = lambda.sqrt();
             let argument = h * rate;
             (
-                argument.cosh(),
-                argument.sinh() / rate,
-                rate * argument.sinh(),
+                rgsafemath_core::cosh_certified(argument),
+                rgsafemath_core::sinh_certified(argument) / rate,
+                rate * rgsafemath_core::sinh_certified(argument),
             )
         } else if lambda < 0.0 {
             let rate = (-lambda).sqrt();
             let argument = h * rate;
             (
-                argument.cos(),
-                argument.sin() / rate,
-                -rate * argument.sin(),
+                rgsafemath_core::cos_certified(argument),
+                rgsafemath_core::sin_certified(argument) / rate,
+                -rate * rgsafemath_core::sin_certified(argument),
             )
         } else {
             (1.0, h, 0.0)
@@ -2271,8 +2278,9 @@ fn phase_mode(coeff: &[f64], k_count: usize, beta: f64, masses: &[f64], tau: f64
             let rate = frequency * mode as f64;
             let angle = rate * tau;
             let amplitude = coeff[mode * d + coordinate];
-            phase[coordinate] -= root * rate * angle.sin() * amplitude;
-            phase[d + coordinate] -= root * rate * rate * angle.cos() * amplitude;
+            phase[coordinate] -= root * rate * rgsafemath_core::sin_certified(angle) * amplitude;
+            phase[d + coordinate] -=
+                root * rate * rate * rgsafemath_core::cos_certified(angle) * amplitude;
         }
     }
     phase
@@ -2357,7 +2365,7 @@ fn cosine_velocity(coeff: &[f64], k_count: usize, d: usize, beta: f64, tau: f64)
     let mut velocity = vec![0.0; d];
     for mode in 1..k_count {
         let rate = frequency * mode as f64;
-        let weight = -rate * (rate * tau).sin();
+        let weight = -rate * rgsafemath_core::sin_certified(rate * tau);
         for coordinate in 0..d {
             velocity[coordinate] += weight * coeff[mode * d + coordinate];
         }
@@ -2380,7 +2388,7 @@ fn cosine_point(coeff: &[f64], k_count: usize, d: usize, beta: f64, tau: f64) ->
     let omega = 2.0 * PI / beta;
     let mut x = vec![0.0; d];
     for k in 0..k_count {
-        let weight = (omega * k as f64 * tau).cos();
+        let weight = rgsafemath_core::cos_certified(omega * k as f64 * tau);
         for a in 0..d {
             x[a] += weight * coeff[k * d + a];
         }

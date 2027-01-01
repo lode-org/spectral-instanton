@@ -268,15 +268,13 @@ impl Aside {
     pub(super) fn moment_of_a_soft_bend(&self, saddle: f64, masses: &[f64]) -> f64 {
         let lightest = masses.iter().copied().fold(f64::INFINITY, f64::min);
         let moved = self.distance * lightest.sqrt();
-        (2.0 * moved * end_of_a_soft_bend(saddle, masses))
-            .cbrt()
-            .powi(2)
+        rgsafemath_core::cbrt_certified(2.0 * moved * end_of_a_soft_bend(saddle, masses)).powi(2)
     }
 
     /// Whether a straight orbit about to bend can have the moment `found` by noise.
     pub(super) fn can_make(&self, found: f64, saddle: f64, masses: &[f64]) -> bool {
         let by_noise = self.moment_of_a_soft_bend(saddle, masses);
-        found <= NOISE_MARGIN.powi(2).cbrt() * by_noise
+        found <= rgsafemath_core::cbrt_certified(NOISE_MARGIN.powi(2)) * by_noise
     }
 
     /// Error of `ln κ` by what noise does to the bend of a bent orbit with the moment
@@ -288,7 +286,7 @@ impl Aside {
     /// logarithm of it. Three times a typical error of the forces is enough for the bar.
     pub(super) fn error_of_a_bend(&self, found: f64, saddle: f64, masses: &[f64]) -> f64 {
         let by_noise = self.moment_of_a_soft_bend(saddle, masses);
-        0.5 * 3.0 * (by_noise / found).powf(1.5)
+        0.5 * 3.0 * rgsafemath_core::pow_certified(by_noise / found, 1.5)
     }
 }
 
@@ -649,7 +647,7 @@ pub(crate) mod tests {
             .sum();
         for (g, i) in gradient.iter_mut().zip(1_u32..) {
             let phase = f64::from(seed) * f64::from(i + 2).sqrt();
-            *g += size * 2.0_f64.sqrt() * (at * f64::from(i) + phase).sin();
+            *g += size * 2.0_f64.sqrt() * rgsafemath_core::sin_certified(at * f64::from(i) + phase);
         }
     }
 
@@ -810,7 +808,7 @@ pub(crate) mod tests {
             let seed = f64::from(self.seed);
             for (x, g) in xs.iter().zip(made.gradient.iter_mut().flatten()) {
                 let phase = 1.0e6 * x / self.width * (seed + 1.0).sqrt() + seed;
-                *g += self.size * 2.0_f64.sqrt() * phase.sin();
+                *g += self.size * 2.0_f64.sqrt() * rgsafemath_core::sin_certified(phase);
             }
             made
         }
@@ -827,8 +825,8 @@ pub(crate) mod tests {
         (opacity, ratio, share, seed): (f64, f64, f64, u32),
         crossover: f64,
     ) -> Result<(ColdRate, f64), SiError> {
-        let exact =
-            0.5 * (4.0 * PI * opacity * ratio).ln() + opacity * (1.0 - ratio).powi(2) / ratio;
+        let exact = 0.5 * rgsafemath_core::ln_certified(4.0 * PI * opacity * ratio)
+            + opacity * (1.0 - ratio).powi(2) / ratio;
         let beta_c = 1.0 / (KB_DEFAULT * crossover);
         let height = opacity / beta_c;
         let width = (2.0 * height).sqrt() * beta_c / (2.0 * PI);
@@ -900,8 +898,13 @@ pub(crate) mod tests {
         /// Energy, gradient and Hessian.
         fn at(x: &[f64]) -> (f64, [f64; 3], [f64; 9]) {
             let (height, width, pull) = (0.02, 1.0, 0.1);
-            let (s, t) = ((x[0] / width).cosh().recip().powi(2), (x[0] / width).tanh());
-            let long = x[1].hypot(x[2]);
+            let (s, t) = (
+                rgsafemath_core::cosh_certified(x[0] / width)
+                    .recip()
+                    .powi(2),
+                rgsafemath_core::tanh_certified(x[0] / width),
+            );
+            let long = rgsafemath_core::hypot_certified(x[1], x[2]);
             let (a, b) = (x[1] / long, x[2] / long);
             let tension = Self::SPRING * (long - Self::LENGTH - pull * s);
             let ds = -2.0 * s * t / width;
@@ -1009,7 +1012,10 @@ pub(crate) mod tests {
         const BONDS: [f64; 2] = [0.206, 0.412];
 
         fn curvature(x: f64) -> f64 {
-            let (s, t) = ((x / Self::WIDTH).cosh().recip(), (x / Self::WIDTH).tanh());
+            let (s, t) = (
+                rgsafemath_core::cosh_certified(x / Self::WIDTH).recip(),
+                rgsafemath_core::tanh_certified(x / Self::WIDTH),
+            );
             Self::HEIGHT * s * s * (4.0 * t * t - 2.0 * s * s) / Self::WIDTH.powi(2)
         }
     }
@@ -1024,12 +1030,12 @@ pub(crate) mod tests {
             };
             for x in xs.chunks_exact(d) {
                 let along = x[0] / Self::WIDTH;
-                let top = Self::HEIGHT / along.cosh().powi(2);
+                let top = Self::HEIGHT / rgsafemath_core::cosh_certified(along).powi(2);
                 made.energy
                     .push(top + 0.5 * (a * x[1] * x[1] + b * x[2] * x[2]));
                 if let Some(all) = &mut made.gradient {
                     self.gradients += 1;
-                    let slope = -2.0 * top * along.tanh() / Self::WIDTH;
+                    let slope = -2.0 * top * rgsafemath_core::tanh_certified(along) / Self::WIDTH;
                     let mut gradient = [slope, a * x[1], b * x[2]];
                     add_noise(x, &mut gradient, self.noise, self.seed);
                     all.extend(gradient);
@@ -1148,7 +1154,7 @@ pub(crate) mod tests {
         let (nodes, bend) = (25, 1.0e-4_f64);
         let forces = |noise: f64| -> Vec<f64> {
             (0..9 * nodes)
-                .map(|at| noise * (at as f64 * at as f64).sin())
+                .map(|at| noise * rgsafemath_core::sin_certified(at as f64 * at as f64))
                 .collect()
         };
         let vibrations = [-1.0e-5, 1.0e-5, 2.0e-5];
@@ -1322,12 +1328,12 @@ pub(crate) mod tests {
         let mut state = 1_u64;
         (0..=points)
             .flat_map(|at| {
-                let x = (PI * at as f64 / points as f64).cos();
+                let x = rgsafemath_core::cos_certified(PI * at as f64 / points as f64);
                 state = state
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1);
                 let even = (state >> 11) as f64 / (1_u64 << 53) as f64 - 0.5;
-                let smooth = x * (-x * x).exp() + (x - corner).max(0.0);
+                let smooth = x * rgsafemath_core::exp_certified(-x * x) + (x - corner).max(0.0);
                 [smooth + size * 12.0_f64.sqrt() * even, 0.0]
             })
             .collect()
@@ -1356,13 +1362,13 @@ pub(crate) mod tests {
     fn a_corner_is_no_jump_and_a_step_is() {
         for points in [96, 384] {
             for at in 1..200 {
-                let corner = (at as f64 * PI / 200.0).cos();
+                let corner = rgsafemath_core::cos_certified(at as f64 * PI / 200.0);
                 let forces = along_a_corner(points, corner, 0.0);
                 assert!(!jumps(&forces, 2), "{points}, {corner}");
             }
             for past in 1..60 {
                 let phase = past as f64 / 10.0 * PI / points as f64;
-                let forces = along_a_corner(points, phase.cos(), 0.0);
+                let forces = along_a_corner(points, rgsafemath_core::cos_certified(phase), 0.0);
                 assert!(!jumps(&forces, 2), "{points}, {past}");
             }
             // An error that is the same at a third of the points, in one piece.
@@ -1390,7 +1396,8 @@ pub(crate) mod tests {
         fn at(&self, x: f64) -> [f64; 3] {
             let q = x / self.length;
             let past = (q - self.corner).max(0.0);
-            let energy = self.height * (-q * q - self.jump * past * past).exp();
+            let energy =
+                self.height * rgsafemath_core::exp_certified(-q * q - self.jump * past * past);
             let slope = -2.0 * (q + self.jump * past) / self.length;
             let bent = if past > 0.0 { 1.0 + self.jump } else { 1.0 };
             let curvature = slope * slope - 2.0 * bent / (self.length * self.length);
@@ -1476,7 +1483,10 @@ pub(crate) mod tests {
         const BONDS: [f64; 2] = [0.206, 0.412];
 
         fn curvature(x: f64) -> f64 {
-            let (s, t) = ((x / Self::WIDTH).cosh().recip(), (x / Self::WIDTH).tanh());
+            let (s, t) = (
+                rgsafemath_core::cosh_certified(x / Self::WIDTH).recip(),
+                rgsafemath_core::tanh_certified(x / Self::WIDTH),
+            );
             Self::HEIGHT * s * s * (4.0 * t * t - 2.0 * s * s) / Self::WIDTH.powi(2)
         }
     }
@@ -1491,13 +1501,14 @@ pub(crate) mod tests {
             };
             for x in xs.chunks_exact(d) {
                 let along = x[0] / Self::WIDTH;
-                let top = Self::HEIGHT / along.cosh().powi(2);
+                let top = Self::HEIGHT / rgsafemath_core::cosh_certified(along).powi(2);
                 let past = x[0] - Self::AT;
                 let jump = if past > 0.0 { Self::JUMP } else { 0.0 };
                 let bonds = 0.5 * (a * x[1] * x[1] + b * x[2] * x[2]);
                 made.energy.push(top + bonds + jump * past);
                 if let Some(all) = &mut made.gradient {
-                    let slope = -2.0 * top * along.tanh() / Self::WIDTH + jump;
+                    let slope =
+                        -2.0 * top * rgsafemath_core::tanh_certified(along) / Self::WIDTH + jump;
                     let mut gradient = [slope, a * x[1], b * x[2]];
                     add_noise(x, &mut gradient, self.noise, self.seed);
                     all.extend(gradient);

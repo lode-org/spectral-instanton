@@ -146,7 +146,7 @@ pub struct WithoutNoise {
 
 /// The sample `j` as a part of the interval.
 fn node(j: usize) -> f64 {
-    (j as f64 * PI / INTERVALS as f64).cos()
+    rgsafemath_core::cos_certified(j as f64 * PI / INTERVALS as f64)
 }
 
 /// [`AtEnergy::remainder`] from the next order and its change over the width of the energy.
@@ -332,7 +332,9 @@ impl Interpolant {
     fn new(interval: Interval, energy: f64, values: &[f64], degree: usize) -> Self {
         let n = values.len() - 1;
         // The second difference of `beta` itself, so a shift of the energies is only a shift.
-        let bend = 4.0 * (0.5 * interval.half_width).sinh().powi(2) * interval.beta(0.0);
+        let bend = 4.0
+            * rgsafemath_core::sinh_certified(0.5 * interval.half_width).powi(2)
+            * interval.beta(0.0);
         let lowest = (2.0 * values[n / 2] - values[0] - values[n]) / bend;
         let values: Vec<f64> = (values.iter().enumerate())
             .map(|(j, value)| value + lowest * interval.place(j * (INTERVALS / n)))
@@ -448,7 +450,9 @@ fn chebyshev(values: &[f64], degree: usize) -> Vec<f64> {
     let end = |j: usize| if j == 0 || j == n { 0.5 } else { 1.0 };
     let coefficient = |k: usize| {
         let terms: Vec<f64> = (0..=n)
-            .map(|j| end(j) * values[j] * ((j * k) as f64 * PI / n as f64).cos())
+            .map(|j| {
+                end(j) * values[j] * rgsafemath_core::cos_certified((j * k) as f64 * PI / n as f64)
+            })
             .collect();
         2.0 * end(k) / n as f64 * exact_sum_f64(&terms)
     };
@@ -470,7 +474,10 @@ fn next_order_scatter(interval: Interval, energy: f64, values: &[f64], t: f64) -
     let changes: Vec<f64> = (1..=SMOOTH_DEGREE)
         .map(|k| {
             let moved: Vec<f64> = (0..=n)
-                .map(|j| values[j] + size * ((j * k) as f64 * PI / n as f64).cos())
+                .map(|j| {
+                    values[j]
+                        + size * rgsafemath_core::cos_certified((j * k) as f64 * PI / n as f64)
+                })
                 .collect();
             next_order(&moved) - without
         })
@@ -500,7 +507,7 @@ fn coefficient_noise(k: usize) -> f64 {
     let terms: Vec<f64> = (0..=INTERVALS)
         .map(|j| {
             let end = if j % INTERVALS == 0 { 0.5 } else { 1.0 };
-            end * ((j * k) as f64 * PI / INTERVALS as f64).cos()
+            end * rgsafemath_core::cos_certified((j * k) as f64 * PI / INTERVALS as f64)
         })
         .collect();
     2.0 / INTERVALS as f64 * blue_norm2(&terms)

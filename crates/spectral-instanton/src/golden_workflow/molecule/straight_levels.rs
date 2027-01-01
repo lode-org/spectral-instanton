@@ -636,11 +636,15 @@ impl Region {
             let ways = if momentum == 0 { 1.0 } else { 2.0 };
             let mut most = 0.0_f64;
             for ((beta, gaps), partition) in betas.iter().zip(gaps).zip(&mut partitions) {
-                let part = ways * own.iter().map(|e| (-beta * e).exp()).sum::<f64>();
+                let part = ways
+                    * own
+                        .iter()
+                        .map(|e| rgsafemath_core::exp_certified(-beta * e))
+                        .sum::<f64>();
                 *partition += part;
                 most = most.max(part / *partition);
                 for (row, energy) in squares.outer_iter().zip(&own) {
-                    let weight = ways * (-beta * energy).exp();
+                    let weight = ways * rgsafemath_core::exp_certified(-beta * energy);
                     for (square, other) in row.iter().zip(&product.energies) {
                         gaps.add(weight * square, energy - (other - ground));
                     }
@@ -779,7 +783,7 @@ impl Gaps {
     fn integral(&self, beta: f64) -> Result<[f64; 2], SiError> {
         let known = self.bins.iter().filter(|[weight, _]| *weight > 0.0);
         let known: Vec<[f64; 2]> = known
-            .map(|[weight, product]| [weight.ln(), product / weight])
+            .map(|[weight, product]| [rgsafemath_core::ln_certified(*weight), product / weight])
             .collect();
         // `ln`, mean and variance of the gap in the weights at a real time.
         let at = |time: f64| {
@@ -787,7 +791,7 @@ impl Gaps {
             let largest = logs.clone().fold(f64::NEG_INFINITY, f64::max);
             let (mut sum, mut mean, mut square) = (0.0, 0.0, 0.0);
             for (log, [_, gap]) in logs.zip(&known) {
-                let weight = (log - largest).exp();
+                let weight = rgsafemath_core::exp_certified(log - largest);
                 sum += weight;
                 mean += weight * gap;
                 square += weight * gap * gap;
@@ -810,12 +814,24 @@ impl Gaps {
             return Err(SiError::runtime("the levels of both states do not overlap"));
         }
         let parts: Vec<[f64; 2]> = (known.iter())
-            .map(|[log, gap]| [(log + time * gap - largest).exp(), *gap])
+            .map(|[log, gap]| {
+                [
+                    rgsafemath_core::exp_certified(log + time * gap - largest),
+                    *gap,
+                ]
+            })
             .filter(|[weight, _]| *weight > 1e-17)
             .collect();
         let [first, last] = ENDS.map(|end| (end * TIME_STEPS as f64) as usize);
         let mut turns: Vec<[f64; 4]> = (parts.iter())
-            .map(|[weight, gap]| [*weight, 0.0, (gap * step).cos(), (gap * step).sin()])
+            .map(|[weight, gap]| {
+                [
+                    *weight,
+                    0.0,
+                    rgsafemath_core::cos_certified(gap * step),
+                    rgsafemath_core::sin_certified(gap * step),
+                ]
+            })
             .collect();
         let mut before: f64 = parts.iter().map(|[weight, _]| weight).sum();
         let (mut whole, mut ends) = (0.0, Vec::with_capacity(last - first));

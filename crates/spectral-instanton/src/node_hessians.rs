@@ -771,7 +771,7 @@ impl<'c> Window<'c> {
     }
 
     fn polynomial(&self, k: usize, time: f64) -> f64 {
-        (k as f64 * self.along(time).acos()).cos()
+        rgsafemath_core::cos_certified(k as f64 * rgsafemath_core::acos_certified(self.along(time)))
     }
 
     /// Mean square that the polynomials and `more` leave for each point that no

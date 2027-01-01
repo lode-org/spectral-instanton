@@ -85,7 +85,8 @@ impl SaddleNoise {
                 (point.iter().zip(&self.squares))
                     .map(|(change, square)| {
                         let omega = square.sqrt();
-                        change * beta / (2.0 * omega * (0.5 * beta * omega).tanh())
+                        change * beta
+                            / (2.0 * omega * rgsafemath_core::tanh_certified(0.5 * beta * omega))
                     })
                     .sum()
             })

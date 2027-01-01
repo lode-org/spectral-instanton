@@ -219,7 +219,7 @@ fn links_between(
 /// `e`. So a well adds at most `erf(sqrt(beta e) / 2)` of itself to those that are there already,
 /// which is exact for two wells with the same vibrations.
 fn ln_of_wells(links: &[f64], beta: f64) -> f64 {
-    let own = |energy: &f64| libm::erf(0.5 * (beta * energy).sqrt());
+    let own = |energy: &f64| rgsafemath_core::erf_certified(0.5 * (beta * energy).sqrt());
     let more: Vec<f64> = links.iter().map(own).collect();
     ln_certified(1.0 + exact_sum_f64(&more))
 }

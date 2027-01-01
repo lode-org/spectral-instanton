@@ -164,7 +164,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         let coupling = self.states.coupling(x);
         let half = 0.5 * (a.energy - b.energy);
         let value = self.factor * coupling.energy;
-        let size = half.hypot(value);
+        let size = rgsafemath_core::hypot_certified(half, value);
         let (sine, cosine) = (half / size, value / size);
         // The lower state minus the shift, which loses no digits far from the crossing.
         let energy = a.energy.min(b.energy) - value * value / (half.abs() + size);
@@ -423,11 +423,13 @@ fn column(matrix: &[f64], d: usize, k: usize) -> Vec<f64> {
 /// The harmonic mean square of a vibration in mass-weighted coordinates.
 fn width_squared(curvature: f64, beta: f64) -> f64 {
     let frequency = curvature.sqrt();
-    0.5 / (frequency * (0.5 * beta * frequency).tanh())
+    0.5 / (frequency * rgsafemath_core::tanh_certified(0.5 * beta * frequency))
 }
 
 fn sum_of_exps(exponents: &[f64], largest: f64) -> f64 {
-    let parts = exponents.iter().map(|value| (value - largest).exp());
+    let parts = exponents
+        .iter()
+        .map(|value| rgsafemath_core::exp_certified(value - largest));
     exact_sum_f64(&parts.collect::<Vec<_>>())
 }
 
@@ -581,7 +583,9 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         // Antiderivative of `sqrt(h^2 + D^2) - h` in the half gap `h`.
         let integral = |half: f64, coupling: f64| {
             let square = coupling * coupling;
-            0.5 * square * (half / (half.hypot(coupling) + half) + (half / coupling).asinh())
+            0.5 * square
+                * (half / (rgsafemath_core::hypot_certified(half, coupling) + half)
+                    + rgsafemath_core::asinh_certified(half / coupling))
         };
         let mut parts = Vec::new();
         for side in &cusp.sides {
@@ -596,7 +600,8 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                     parts.push(if change.abs() > 1e-6 * there {
                         step * (integral(there, coupling) - integral(half, coupling)) / change
                     } else {
-                        step * coupling * coupling / (there.hypot(coupling) + there)
+                        step * coupling * coupling
+                            / (rgsafemath_core::hypot_certified(there, coupling) + there)
                     });
                 }
                 (time, half) = (*next, there);
@@ -649,7 +654,8 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         let (slowest, fastest) = (roots[0] / 3.0, 3.0 * roots[d - 1]);
         for plane in 0..PLANES {
             let place = plane as f64 / (PLANES - 1) as f64;
-            let square = (slowest * (fastest / slowest).powf(place)).powi(2);
+            let square =
+                (slowest * rgsafemath_core::pow_certified(fastest / slowest, place)).powi(2);
             let normal: Vec<f64> = (0..d)
                 .map(|k| slopes[k] / (curvatures[k] + square))
                 .collect();
@@ -669,7 +675,8 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             for (best, coupling) in best.iter_mut().zip(values) {
                 let exponent = |k: usize| {
                     let gap = k as f64 * step - reach;
-                    beta * ((0.5 * gap).hypot(coupling) - tilt * gap) - 0.5 * gap * gap / within
+                    beta * (rgsafemath_core::hypot_certified(0.5 * gap, coupling) - tilt * gap)
+                        - 0.5 * gap * gap / within
                 };
                 let exponents: Vec<f64> = (0..GAPS).map(exponent).collect();
                 let largest = exponents.iter().copied().fold(f64::MIN, f64::max);
@@ -748,11 +755,15 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             }) => {
                 let excess = weight * (cusp.ln_rate - without).max(0.0);
                 let rise = (with - without).min(beta * coupling);
-                (cusp.ln_rate - excess, ORBIT_ERROR.hypot(0.5 * excess), rise)
+                (
+                    cusp.ln_rate - excess,
+                    rgsafemath_core::hypot_certified(ORBIT_ERROR, 0.5 * excess),
+                    rise,
+                )
             }
             None => (
                 cusp.ln_rate,
-                ORBIT_ERROR.hypot(CUSP_ERROR * weight),
+                rgsafemath_core::hypot_certified(ORBIT_ERROR, CUSP_ERROR * weight),
                 beta * coupling,
             ),
         };
@@ -791,8 +802,10 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         // far below the crossing only that along their path.
         // The change of the fluctuations about the path is left out.
         let lowered = (limit + self.lowering(cusp) - deeper).clamp(lowest, highest);
-        let spread = ((highest - lowered) * (weight * (1.0 - weight)).sqrt())
-            .hypot(0.5 * (1.0 - weight) * (lowered - lowest));
+        let spread = rgsafemath_core::hypot_certified(
+            (highest - lowered) * (weight * (1.0 - weight)).sqrt(),
+            0.5 * (1.0 - weight) * (lowered - lowest),
+        );
         let mut found = LowerRate {
             ln_rate: lowered + weight * (highest - lowered),
             error: spread,
@@ -819,13 +832,13 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                 let anharmonic = saddle.anharmonic.abs().min(LARGEST_ANHARMONIC);
                 let farthest = (value - lowest).max(highest - value);
                 found.ln_rate = value;
-                found.error = order.hypot(anharmonic).min(farthest);
+                found.error = rgsafemath_core::hypot_certified(order, anharmonic).min(farthest);
                 found.method = method;
             } else {
                 found.ln_rate = highest;
                 found.error = spread
                     .max((1.0 - weight) * width)
-                    .min(order.hypot(value - highest));
+                    .min(rgsafemath_core::hypot_certified(order, value - highest));
             }
         }
         if found.ln_rate.is_finite() && found.error.is_finite() {
@@ -856,12 +869,15 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                 .and_then(|orbit| orbit.uniform());
             if let Ok(uniform) = uniform {
                 let order = 0.5 * (uniform.ln_kappa - rate.log_kappa).abs();
-                let error = order.hypot(open_in(&uniform.bar)).hypot(rate.bar);
+                let error = rgsafemath_core::hypot_certified(
+                    rgsafemath_core::hypot_certified(order, open_in(&uniform.bar)),
+                    rate.bar,
+                );
                 return Some((uniform.ln_kappa, error, Method::Uniform));
             }
             // erfc(-x) / 2 with x^2 the action.
             let half = ln_erfcx(-gap.sqrt()).ok()? - gap - ln_certified(2.0);
-            let error = (0.5 * half).hypot(rate.bar);
+            let error = rgsafemath_core::hypot_certified(0.5 * half, rate.bar);
             return Some((rate.log_kappa + half, error, Method::Orbit));
         }
         let parabolic = (ratio < 1.0).then(|| parabolic_ln_kappa(ratio));
@@ -876,7 +892,10 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             Ok(uniform) => {
                 let order = 0.5 * (uniform.ln_kappa - soft).abs();
                 let bar = uniform.bar;
-                let error = order.hypot(open_in(&bar)).hypot(bar.numerical);
+                let error = rgsafemath_core::hypot_certified(
+                    rgsafemath_core::hypot_certified(order, open_in(&bar)),
+                    bar.numerical,
+                );
                 Some((uniform.ln_kappa, error, Method::Uniform))
             }
             Err(_) => {
@@ -891,7 +910,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
 /// What the orbits leave open in a uniform rate. The rest of its bar is about the barrier along
 /// the path, and the distance to the other formula stands for it here.
 fn open_in(bar: &CrossoverBar) -> f64 {
-    bar.continuation.hypot(bar.zero_point_push)
+    rgsafemath_core::hypot_certified(bar.continuation, bar.zero_point_push)
 }
 
 /// `ln` of the transmission of a parabolic barrier for particles whose energy is at least that of
@@ -927,7 +946,7 @@ fn low_ln_kappa(ratio: f64, barrier: f64) -> Result<f64, SiError> {
 
 /// `ln` of the transmission of a parabolic barrier.
 fn parabolic_ln_kappa(ratio: f64) -> f64 {
-    ln_certified(PI * ratio / (PI * ratio).sin())
+    ln_certified(PI * ratio / rgsafemath_core::sin_certified(PI * ratio))
 }
 
 #[cfg(test)]

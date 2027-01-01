@@ -88,9 +88,15 @@ impl Principal {
                 (1.0 - y / 3.0 + 2.0 * y * y / 15.0, 1.0 + 2.0 * y / 3.0)
             } else if y > 0.0 {
                 let long = 2.0 * root.min(LONG);
-                (root.tanh() / root, long.sinh() / (2.0 * root))
+                (
+                    rgsafemath_core::tanh_certified(root) / root,
+                    rgsafemath_core::sinh_certified(long) / (2.0 * root),
+                )
             } else if root < 0.5 * PI {
-                (root.tan() / root, (2.0 * root).sin() / (2.0 * root))
+                (
+                    rgsafemath_core::tan_certified(root) / root,
+                    rgsafemath_core::sin_certified(2.0 * root) / (2.0 * root),
+                )
             } else {
                 return None;
             };
@@ -426,9 +432,15 @@ pub(crate) fn halfway(surface: &Local, hop: &Hop, time: f64) -> Option<Hop> {
         let (left, tangent) = if y.abs() < FLAT {
             (1.0 - 0.5 * y, 1.0 - y / 3.0)
         } else if y > 0.0 {
-            (1.0 / root.min(LONG).cosh(), root.tanh() / root)
+            (
+                1.0 / rgsafemath_core::cosh_certified(root.min(LONG)),
+                rgsafemath_core::tanh_certified(root) / root,
+            )
         } else if root < 0.5 * PI {
-            (1.0 / root.cos(), root.tan() / root)
+            (
+                1.0 / rgsafemath_core::cos_certified(root),
+                rgsafemath_core::tan_certified(root) / root,
+            )
         } else {
             return None;
         };

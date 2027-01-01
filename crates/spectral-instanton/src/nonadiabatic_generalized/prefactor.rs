@@ -100,7 +100,8 @@ impl Problem<'_> {
         Ok(Fluctuation {
             action: ring.action,
             ln_weight: ln_measure - ring.action
-                + 0.5 * (inner as f64 * (2.0 * PI).ln() - reduction.log_det)
+                + 0.5
+                    * (inner as f64 * rgsafemath_core::ln_certified(2.0 * PI) - reduction.log_det)
                 + moments.ln_value,
             flux: sign * path_average,
             response: sign * response[0] * response[1],

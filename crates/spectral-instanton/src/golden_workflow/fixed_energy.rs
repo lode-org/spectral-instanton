@@ -428,8 +428,15 @@ fn partition_decay(
         let filled = exp_certified(-beta * omega);
         let empty = -expm1_certified(-beta * omega);
         let turn = omega * time;
-        size *= empty / empty.hypot(2.0 * filled.sqrt() * (0.5 * turn).sin());
-        phase -= (filled * turn.sin()).atan2(1.0 - filled * turn.cos());
+        size *= empty
+            / rgsafemath_core::hypot_certified(
+                empty,
+                2.0 * filled.sqrt() * rgsafemath_core::sin_certified(0.5 * turn),
+            );
+        phase -= rgsafemath_core::atan2_certified(
+            filled * rgsafemath_core::sin_certified(turn),
+            1.0 - filled * rgsafemath_core::cos_certified(turn),
+        );
     }
     (size, phase)
 }
@@ -464,9 +471,12 @@ pub(super) fn counted_density(
         let (size, phase) = partition_decay(omega, levels_of_turning, beta, time);
         let share = if k == 0 { 0.5 } else { 1.0 };
         let window = window((time / longest).powi(2));
-        let classical = (beta / beta.hypot(time)).powf(power);
-        let angle = phase - power * (time / beta).atan() + time * energy;
-        share * size * classical * window * angle.cos()
+        let classical = rgsafemath_core::pow_certified(
+            beta / rgsafemath_core::hypot_certified(beta, time),
+            power,
+        );
+        let angle = phase - power * rgsafemath_core::atan_certified(time / beta) + time * energy;
+        share * size * classical * window * rgsafemath_core::cos_certified(angle)
     });
     let sum = exact_sum_f64(&terms.collect::<Vec<_>>()) * step / PI;
     (sum > 0.0).then(|| ln_certified(sum) + log_partition + beta * energy)
@@ -517,15 +527,21 @@ pub(super) fn level_scatter(
             let ((size, phase), time) = (values[k], times[k]);
             let share = if k == 0 { 0.5 } else { 1.0 };
             let window = exp_certified(-0.5 * (time * width).powi(2));
-            let classical = (beta / beta.hypot(time)).powf(power);
-            let angle = phase - power * (time / beta).atan();
+            let classical = rgsafemath_core::pow_certified(
+                beta / rgsafemath_core::hypot_certified(beta, time),
+                power,
+            );
+            let angle = phase - power * rgsafemath_core::atan_certified(time / beta);
             let angle = angle + time * (energy + beta * width * width);
             share * size * classical * window * turn(angle)
         });
         exact_sum_f64(&terms.collect::<Vec<_>>())
     };
-    let smooth = sum(0..end, f64::cos);
-    let levels = sum(end..count + 1, f64::cos).hypot(sum(end..count + 1, f64::sin));
+    let smooth = sum(0..end, rgsafemath_core::cos_certified);
+    let levels = rgsafemath_core::hypot_certified(
+        sum(end..count + 1, rgsafemath_core::cos_certified),
+        sum(end..count + 1, rgsafemath_core::sin_certified),
+    );
     (smooth > 0.0).then(|| levels / (2.0_f64.sqrt() * smooth))
 }
 

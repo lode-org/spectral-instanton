@@ -233,9 +233,10 @@ pub fn predissociation_width_rate(
     let most = stages.last().map_or(0.0, |last| {
         last.levels.iter().map(crossed).fold(0.0, f64::max)
     });
-    let above = most * (-scaled * limit - sum.ln_rate).exp() / (2.0 * PI * scaled);
+    let above =
+        most * rgsafemath_core::exp_certified(-scaled * limit - sum.ln_rate) / (2.0 * PI * scaled);
     let found = DecayWidthRate {
-        rate_zr: sum.ln_rate.exp() * omega,
+        rate_zr: rgsafemath_core::exp_certified(sum.ln_rate) * omega,
         mesh_error: sum.mesh_error,
         end_error: sum.end_error,
         level_error: sum.level_error + above,

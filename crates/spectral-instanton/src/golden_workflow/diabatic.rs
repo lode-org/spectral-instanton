@@ -719,7 +719,8 @@ impl Diabatic {
         let parts = curvatures.iter().enumerate().map(|(k, curvature)| {
             let mode: Vec<f64> = modes.iter().skip(k).step_by(d).copied().collect();
             let frequency = curvature.sqrt();
-            let square = 0.5 / (frequency * (0.5 * beta * frequency).tanh());
+            let square =
+                0.5 / (frequency * rgsafemath_core::tanh_certified(0.5 * beta * frequency));
             exact_dot_f64(&mode, &slope).powi(2) * square
         });
         let change = exact_sum_f64(&parts.collect::<Vec<_>>()).sqrt();
@@ -1937,7 +1938,7 @@ impl Diabatic {
             match line.and_then(|line| line.log_ratio(beta)) {
                 Ok(log_ratio) => {
                     parts.push(share * exp_certified(-log_ratio));
-                    highest.push(share * log_ratio.abs().exp_m1());
+                    highest.push(share * rgsafemath_core::expm1_certified(log_ratio.abs()));
                     check.on_line[place] = Some(exp_certified(log_ratio));
                 }
                 Err(_) if normal && quanta >= HIGH_CROSSING => parts.push(share),
@@ -1965,7 +1966,7 @@ impl Diabatic {
         }
         parts.push(rest.max(0.0));
         let log_ratio = -ln_certified(exact_sum_f64(&parts));
-        check.error = exact_sum_f64(&highest).ln_1p();
+        check.error = rgsafemath_core::ln1p_certified(exact_sum_f64(&highest));
         check.good = within(WRONG_ON_LINE, log_ratio);
         check.warning = (!within(FAR_FROM_EXACT, log_ratio)).then(|| {
             let ratio = exp_certified(log_ratio);
@@ -2270,7 +2271,7 @@ impl Total {
         highest.extend(
             estimated
                 .iter()
-                .map(|(log, more)| log + more + 2.0_f64.ln()),
+                .map(|(log, more)| log + more + rgsafemath_core::ln_certified(2.0_f64)),
         );
         let log = log_sum(&logs);
         let limits = wells.iter().filter(|own| own.log.is_none());

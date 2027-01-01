@@ -154,7 +154,7 @@ impl Onset {
     ) -> Result<OnsetStep, SiError> {
         let a = self.amplitude;
         let saddle = machine.saddle;
-        let beta = lam_target.exp();
+        let beta = rgsafemath_core::exp_certified(lam_target);
         let omega = 2.0 * PI / beta;
         let d = machine.system.masses.len();
         let grid = ChirpGrid::new(from.map, 2.0 * PI, dealias_m(from.k_count))?;
@@ -164,10 +164,11 @@ impl Onset {
             let shift = -0.25 * self.cubic[k] * a * a;
             for t in 0..grid.nodes() {
                 let theta = grid.tau[t];
-                let mut q =
-                    shift / lambda + shift * (2.0 * theta).cos() / (4.0 * omega * omega + lambda);
+                let mut q = shift / lambda
+                    + shift * rgsafemath_core::cos_certified(2.0 * theta)
+                        / (4.0 * omega * omega + lambda);
                 if k == at {
-                    q += a * theta.cos();
+                    q += a * rgsafemath_core::cos_certified(theta);
                 }
                 for i in 0..d {
                     samples[t * d + i] += q * vector[i];
@@ -280,7 +281,8 @@ fn balance(
     // that a vanishing amplitude gives F = −½ β Δ a on every basis.
     let (mut amplitude, mut pull) = (0.0, 0.0);
     for t in 0..grid.nodes() {
-        let weight = grid.weights[t] / grid.rate[t] * (omega * grid.tau[t]).cos();
+        let weight =
+            grid.weights[t] / grid.rate[t] * rgsafemath_core::cos_certified(omega * grid.tau[t]);
         for i in 0..d {
             let root = masses[i].sqrt();
             amplitude += weight * mode[i] * root * (path[t * d + i] - system.x_ts[i]);

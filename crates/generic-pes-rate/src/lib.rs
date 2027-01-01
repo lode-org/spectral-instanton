@@ -10,6 +10,9 @@
 //! determinant of the ring at the same number of beads. The ring is factored
 //! bead by bead, which reaches hundreds of coordinates.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::fmt;
 
 use gauss_jacobi_quad::SpectralError;
@@ -164,12 +167,11 @@ pub fn harmonic_bead_log_q(omega: f64, beta: f64, beads: usize) -> f64 {
         let lam = omega * omega
             + 4.0
                 * spring
-                * (std::f64::consts::PI * j as f64 / beads as f64)
-                    .sin()
+                * rgsafemath_core::sin_certified(std::f64::consts::PI * j as f64 / beads as f64)
                     .powi(2);
-        log_det += lam.ln();
+        log_det += rgsafemath_core::ln_certified(lam);
     }
-    -(beads as f64) * beta_n.ln() - 0.5 * log_det
+    -(beads as f64) * rgsafemath_core::ln_certified(beta_n) - 0.5 * log_det
 }
 
 #[cfg(test)]

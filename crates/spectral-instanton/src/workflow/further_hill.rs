@@ -1131,7 +1131,11 @@ impl Search<'_> {
         let behind = behind(&profiles, hills);
         let terms = self.terms(row);
         let beta = terms.ratio * terms.beta_c;
-        let heat = |omega: f64| -(-(-(beta * omega).max(SOFTEST)).exp()).ln_1p();
+        let heat = |omega: f64| {
+            -rgsafemath_core::ln1p_certified(-rgsafemath_core::exp_certified(
+                -(beta * omega).max(SOFTEST),
+            ))
+        };
         let of_saddle: f64 = self.frequencies().map(heat).sum();
         let thermal = (hills.iter())
             .map(|known| known.top.iter().copied().map(heat).sum::<f64>() - of_saddle)

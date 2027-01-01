@@ -315,7 +315,7 @@ fn matsubara_j_cut(beta: f64, power_sum: f64, eta: f64) -> usize {
     if pref <= eta {
         return 2;
     }
-    let j = (pref / eta).powf(1.0 / 3.0).ceil() as usize;
+    let j = rgsafemath_core::pow_certified(pref / eta, 1.0 / 3.0).ceil() as usize;
     j.max(2)
 }
 
@@ -324,22 +324,24 @@ fn sinh_tail(omega2: f64, beta: f64, modes: usize) -> f64 {
     for k in 1..=modes {
         let nu = 2.0 * PI * k as f64 / beta;
         let nu2 = nu * nu;
-        partial += (nu2 + omega2).abs().ln() - nu2.ln();
+        partial += rgsafemath_core::ln_certified((nu2 + omega2).abs())
+            - rgsafemath_core::ln_certified(nu2);
     }
     let full = if omega2 > 0.0 {
         let arg = 0.5 * beta * omega2.sqrt();
-        let sinh = arg.sinh();
+        let sinh = rgsafemath_core::sinh_certified(arg);
         if sinh.is_finite() {
-            (sinh / arg).ln()
+            rgsafemath_core::ln_certified(sinh / arg)
         } else {
             // sinh overflows past arg ~ 710 (a stiff mode at low temperature);
             // ln(sinh(x) / x) = ln(2 sinh x) - ln 2 - ln x stays finite.
-            crate::spectral::log_two_sinh(arg)
-                .map_or(f64::NAN, |value| value - std::f64::consts::LN_2 - arg.ln())
+            crate::spectral::log_two_sinh(arg).map_or(f64::NAN, |value| {
+                value - std::f64::consts::LN_2 - rgsafemath_core::ln_certified(arg)
+            })
         }
     } else if omega2 < 0.0 {
         let arg = 0.5 * beta * (-omega2).sqrt();
-        (arg.sin() / arg).abs().ln()
+        rgsafemath_core::ln_certified((rgsafemath_core::sin_certified(arg) / arg).abs())
     } else {
         0.0
     };
@@ -380,10 +382,10 @@ fn curvature_weight(u: f64) -> Option<f64> {
             return Some(1.0 / u + PI * PI / 3.0);
         }
         let coth = if y > 40.0 {
-            let e = (-2.0 * y).exp();
+            let e = rgsafemath_core::exp_certified(-2.0 * y);
             1.0 + 2.0 * e / (1.0 - e)
         } else {
-            y.cosh() / y.sinh()
+            rgsafemath_core::cosh_certified(y) / rgsafemath_core::sinh_certified(y)
         };
         let weight = PI * coth / s;
         if weight.is_finite() {
@@ -394,11 +396,11 @@ fn curvature_weight(u: f64) -> Option<f64> {
     } else {
         let s = (-u).sqrt();
         let y = PI * s;
-        let sine = y.sin();
+        let sine = rgsafemath_core::sin_certified(y);
         if sine.abs() <= 1.0e-10 {
             return None;
         }
-        let weight = -PI * y.cos() / sine / s;
+        let weight = -PI * rgsafemath_core::cos_certified(y) / sine / s;
         if weight.is_finite() {
             Some(weight)
         } else {
@@ -434,25 +436,28 @@ fn equal_square(u: f64) -> Option<f64> {
             1.0 / (u * u) + PI.powi(4) / 45.0
         } else {
             let (coth, csch2) = if y > 40.0 {
-                let e = (-y).exp();
+                let e = rgsafemath_core::exp_certified(-y);
                 let e2 = e * e;
                 let coth = 1.0 + 2.0 * e2 / (1.0 - e2);
                 let csch = 2.0 * e / (1.0 - e2);
                 (coth, csch * csch)
             } else {
-                let sinh = y.sinh();
-                (y.cosh() / sinh, 1.0 / (sinh * sinh))
+                let sinh = rgsafemath_core::sinh_certified(y);
+                (
+                    rgsafemath_core::cosh_certified(y) / sinh,
+                    1.0 / (sinh * sinh),
+                )
             };
             PI * coth / (2.0 * s.powi(3)) + PI * PI * csch2 / (2.0 * s * s)
         }
     } else {
         let t = (-u).sqrt();
         let y = PI * t;
-        let sine = y.sin();
+        let sine = rgsafemath_core::sin_certified(y);
         if sine.abs() <= 1.0e-10 {
             return None;
         }
-        let cot = y.cos() / sine;
+        let cot = rgsafemath_core::cos_certified(y) / sine;
         PI * cot / (2.0 * t.powi(3)) + PI * PI / (sine * sine * 2.0 * t * t)
     };
     if sum.is_finite() {
@@ -490,7 +495,7 @@ fn pair_omitting_zero(n2: f64, other: f64) -> Option<f64> {
 
 fn sincospi(x: f64) -> (f64, f64) {
     let k = x.round();
-    let (s, c) = (PI * (x - k)).sin_cos();
+    let (s, c) = rgsafemath_core::sincos_certified(PI * (x - k));
     if k % 2.0 == 0.0 {
         (s, c)
     } else {
@@ -522,7 +527,11 @@ fn dimensionless_pair_neg_neg(n: i32, u: f64, v: f64) -> Option<f64> {
         let d = x - nf;
         let ratio = if d.abs() <= 0.5 {
             let t = PI * d;
-            let sinc = if t == 0.0 { 1.0 } else { t.sin() / t };
+            let sinc = if t == 0.0 {
+                1.0
+            } else {
+                rgsafemath_core::sin_certified(t) / t
+            };
             if ni % 2 == 0 {
                 PI * sinc
             } else {
@@ -2480,7 +2489,7 @@ fn geometric_mode(
     if !(ratio > 0.0 && ratio < 1.0) {
         return None;
     }
-    let steps = (tol / a1).ln() / ratio.ln();
+    let steps = rgsafemath_core::ln_certified(tol / a1) / rgsafemath_core::ln_certified(ratio);
     if steps <= 0.0 {
         return None;
     }
@@ -3210,7 +3219,10 @@ fn signed_sector_perturbation(
     }
     linear *= -0.5;
     let remainder = delta * delta / (4.0 * (1.0 - delta));
-    let logdet_a: f64 = lam.iter().map(|v| v.abs().ln()).sum();
+    let logdet_a: f64 = lam
+        .iter()
+        .map(|v| rgsafemath_core::ln_certified(v.abs()))
+        .sum();
     let (logdet_apd, neg_apd) = linalg::ldl_logabs_inertia_in_place(&mut apd_sym, m, zero_bar)?;
     if neg_apd != neg {
         return Err(SiError::runtime(
@@ -3504,7 +3516,7 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
     third = (third.abs() + section.core.error()).copysign(third);
     logdet_inst += coupling;
     let log_ratio = logdet_inst - free + tail;
-    let raw = -0.5 * log_ratio - (d as f64 - n_remove as f64) * beta.ln();
+    let raw = -0.5 * log_ratio - (d as f64 - n_remove as f64) * rgsafemath_core::ln_certified(beta);
     if !(log_ratio.is_finite() && raw.is_finite() && third.is_finite()) {
         return Err(SiError::runtime("the Hill ratio is not finite"));
     }
@@ -4277,7 +4289,8 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
     // directly with Euler--Maclaurin closure: completely free of `sinh` overflow and
     // of `sin(a)/a` poles for negative curvature at deep T.
     if a2.abs() < 0.25 * mp1 * mp1 {
-        let asymptotic_extension = f64::EPSILON.powf(-1.0 / 6.0).ceil() as usize;
+        let asymptotic_extension =
+            rgsafemath_core::pow_certified(f64::EPSILON, -1.0 / 6.0).ceil() as usize;
         let k_cut = modes
             .checked_mul(8)
             .and_then(|scaled| scaled.checked_add(asymptotic_extension))
@@ -4285,7 +4298,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
         let mut sum = 0.0;
         for k in (modes + 1)..=k_cut {
             let kf = k as f64;
-            sum += (a2 / (kf * kf)).ln_1p();
+            sum += rgsafemath_core::ln1p_certified(a2 / (kf * kf));
         }
         let [s2, s4, s6, s8] = inverse_power_tails(k_cut);
         let a4 = a2 * a2;
@@ -4304,7 +4317,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
         let nu2 = nu * nu;
         let ratio = omega2 / nu2;
         if omega2 > 0.0 {
-            partial += ratio.ln_1p();
+            partial += rgsafemath_core::ln1p_certified(ratio);
         } else {
             let shifted = (nu2 + omega2).abs();
             if !shifted.is_finite() || shifted <= 0.0 {
@@ -4312,7 +4325,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
                     "negative curvature hit a Matsubara resonance in sinh_tail_stable",
                 ));
             }
-            partial += shifted.ln() - nu2.ln();
+            partial += rgsafemath_core::ln_certified(shifted) - rgsafemath_core::ln_certified(nu2);
         }
     }
     let full = if omega2 > 0.0 {
@@ -4321,7 +4334,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
             let a2 = arg * arg;
             a2 * (1.0 / 6.0 + a2 * (-1.0 / 180.0 + a2 / 2835.0))
         } else {
-            crate::spectral::log_two_sinh(arg)? - (2.0 * arg).ln()
+            crate::spectral::log_two_sinh(arg)? - rgsafemath_core::ln_certified(2.0 * arg)
         }
     } else {
         let arg = 0.5 * beta * (-omega2).sqrt();
@@ -4329,7 +4342,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
             let a2 = arg * arg;
             1.0 - a2 / 6.0 + a2 * a2 / 120.0
         } else {
-            arg.sin() / arg
+            rgsafemath_core::sin_certified(arg) / arg
         };
         let mag = ratio.abs();
         if !mag.is_finite() || mag <= 0.0 {
@@ -4337,7 +4350,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
                 "negative curvature hit a sin(a)/a zero in sinh_tail_stable",
             ));
         }
-        mag.ln()
+        rgsafemath_core::ln_certified(mag)
     };
     let tail = 2.0 * (full - partial);
     if !tail.is_finite() {
@@ -4364,7 +4377,8 @@ pub(crate) fn exterior_green_sum(omega2: f64, beta: f64, modes: usize) -> Result
     let a2 = omega2 * fac;
     let pole = || prefactor_invalid("the exterior Green function has a pole");
     if omega2 == 0.0 || a < 0.25 * modes as f64 {
-        let asymptotic_extension = f64::EPSILON.powf(-1.0 / 6.0).ceil() as usize;
+        let asymptotic_extension =
+            rgsafemath_core::pow_certified(f64::EPSILON, -1.0 / 6.0).ceil() as usize;
         let k_cut = modes
             .checked_mul(8)
             .and_then(|scaled| scaled.checked_add(asymptotic_extension))
@@ -4392,19 +4406,19 @@ pub(crate) fn exterior_green_sum(omega2: f64, beta: f64, modes: usize) -> Result
     let full = if omega2 > 0.0 {
         let arg = 0.5 * beta * magnitude;
         let coth = if arg > 20.0 {
-            1.0 + 2.0 * (-2.0 * arg).exp()
+            1.0 + 2.0 * rgsafemath_core::exp_certified(-2.0 * arg)
         } else {
-            arg.cosh() / arg.sinh()
+            rgsafemath_core::cosh_certified(arg) / rgsafemath_core::sinh_certified(arg)
         };
         0.5 * beta * coth / magnitude - 1.0 / omega2
     } else {
         // `coth(i phi) = -i cot(phi)` continues the positive sum to `-w^2`.
         let phi = 0.5 * beta * magnitude;
-        let sine = phi.sin();
+        let sine = rgsafemath_core::sin_certified(phi);
         if !(sine.is_finite() && sine.abs() > 1.0e-10) {
             return Err(pole());
         }
-        -0.5 * beta * (phi.cos() / sine) / magnitude - 1.0 / omega2
+        -0.5 * beta * (rgsafemath_core::cos_certified(phi) / sine) / magnitude - 1.0 / omega2
     };
     let mut partial = 0.0;
     for k in 1..=modes {
@@ -4565,7 +4579,7 @@ fn hill_section(
     };
     let (mut free, mut size) = (Acc::new(), 0.0);
     for k in 1..=modes {
-        let term = 2.0 * frequency_sq(k).ln();
+        let term = 2.0 * rgsafemath_core::ln_certified(frequency_sq(k));
         free.add(term);
         size += term.abs();
     }
@@ -4729,7 +4743,7 @@ pub(crate) fn hill_harmonic_tail_from_fourier(
     let (_, v_nmax, _) = vertex_shell(hat, nq, d);
     let third = third_order(hat, nq, &ref_omega, &rot, beta, modes, v_nmax);
     let log_ratio = logdet_inst - free + harmonic_tail + first_order_tail + coupling_tail;
-    let beta_term = (d as f64 - n_remove as f64) * beta.ln();
+    let beta_term = (d as f64 - n_remove as f64) * rgsafemath_core::ln_certified(beta);
     let core_raw = -0.5 * (logdet_inst - free) - beta_term;
     let raw = -0.5 * log_ratio - beta_term;
     let total_tail_shift = -0.5 * (harmonic_tail + first_order_tail + coupling_tail);
@@ -4864,7 +4878,7 @@ pub fn hill_log_ratio_local_harmonic(
         0.5 * ((0.25 * deriv_power * sum_nu6).abs() + section.core.error());
 
     let log_ratio = logdet_inst - free + local_tail + residual_coupling;
-    let beta_term = (d as f64 - n_remove as f64) * beta.ln();
+    let beta_term = (d as f64 - n_remove as f64) * rgsafemath_core::ln_certified(beta);
     let core_raw = -0.5 * (logdet_inst - free) - beta_term;
     let raw = -0.5 * log_ratio - beta_term;
     let total_tail_shift = -0.5 * (local_tail + residual_coupling);

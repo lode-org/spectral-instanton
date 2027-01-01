@@ -399,7 +399,10 @@ impl BoundToFree<'_> {
             .sqrt();
         let width = number.sqrt().recip();
         let widening = -0.5 * width / number * first / (2.0 * number);
-        Some((wave / width).hypot(width * slope - widening * wave))
+        Some(rgsafemath_core::hypot_certified(
+            wave / width,
+            width * slope - widening * wave,
+        ))
     }
 
     /// Behind a barrier above the crossing the higher levels can carry the rate. So the sum goes on

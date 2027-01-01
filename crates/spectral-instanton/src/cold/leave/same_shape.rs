@@ -281,7 +281,7 @@ impl Orbit<'_, '_> {
                 }
             }
             // It goes with the fourth power of the amplitude.
-            let by = (TRUSTED / gain.abs()).powf(0.25);
+            let by = rgsafemath_core::pow_certified(TRUSTED / gain.abs(), 0.25);
             if by < 1.0 {
                 amplitude *= by.min(0.8);
                 continue;

@@ -36,16 +36,17 @@ pub fn well(v0: f64) -> Well {
 }
 
 pub fn splitting(phi: f64, action: f64) -> f64 {
-    let theta = (1.0 / phi) * (action / (2.0 * PI)).sqrt() * (-action).exp();
+    let theta =
+        (1.0 / phi) * (action / (2.0 * PI)).sqrt() * rgsafemath_core::exp_certified(-action);
     2.0 * theta
 }
 
 fn half_length_omega() -> f64 {
-    (6.0 / LN_KAPPA_TARGET).ln()
+    rgsafemath_core::ln_certified(6.0 / LN_KAPPA_TARGET)
 }
 
 fn u_of(tau: f64, info: &Well) -> f64 {
-    let x = info.x0 * (0.5 * info.omega * tau).tanh();
+    let x = info.x0 * rgsafemath_core::tanh_certified(0.5 * info.omega * tau);
     (4.0 * info.v0 / info.x0.powi(4)) * (3.0 * x * x - info.x0 * info.x0)
 }
 
@@ -89,7 +90,7 @@ pub fn spectral_splitting(v0: f64) -> Result<Split, SiError> {
     let hw = hill::hill_log_ratio_with_index::<0>(&constant, nq, 1, beta, 0, Some(modes), true)?;
     let logdet_k = hk.logdet_inst + hk.tail;
     let logdet_w = hw.logdet_inst + hw.tail;
-    let phi2 = (logdet_k - logdet_w).exp();
+    let phi2 = rgsafemath_core::exp_certified(logdet_k - logdet_w);
     let phi = phi2.sqrt();
     Ok(Split {
         phi2,
@@ -1413,8 +1414,9 @@ fn coarse_jacobian(
                 for b in 0..d {
                     let mut sum = 0.0;
                     for t in 0..nodes {
-                        let weight =
-                            weights[t] * (theta[t] * k as f64).cos() * (theta[t] * l as f64).cos();
+                        let weight = weights[t]
+                            * rgsafemath_core::cos_certified(theta[t] * k as f64)
+                            * rgsafemath_core::cos_certified(theta[t] * l as f64);
                         sum += weight * columns[(t * d + a) * d + b];
                     }
                     block[(k * d + a) * n_c + (l * d + b)] = sum;
@@ -1697,11 +1699,11 @@ fn sample_coupled(well: &CoupledWell, gamma: f64, panels: usize) -> Vec<f64> {
     let alpha = well.alpha();
     for j in 0..panels {
         let theta = 2.0 * PI * j as f64 / panels as f64;
-        let x = x0 * (gamma * theta.cos()).tanh();
+        let x = x0 * rgsafemath_core::tanh_certified(gamma * rgsafemath_core::cos_certified(theta));
         let y = alpha * x * x;
         let point = [x, y];
         for k in 0..modes {
-            let weight = (k as f64 * theta).cos();
+            let weight = rgsafemath_core::cos_certified(k as f64 * theta);
             for a in 0..2 {
                 coeff[k * 2 + a] += point[a] * weight;
             }
@@ -1736,11 +1738,11 @@ fn transverse_response(
         let theta = 2.0 * PI * j as f64 / panels as f64;
         let mut x = 0.0;
         for k in 0..modes {
-            x += coeff[k * 2] * (k as f64 * theta).cos();
+            x += coeff[k * 2] * rgsafemath_core::cos_certified(k as f64 * theta);
         }
         let value = x * x;
         for k in 0..modes {
-            square[k] += value * (k as f64 * theta).cos();
+            square[k] += value * rgsafemath_core::cos_certified(k as f64 * theta);
         }
     }
     let inv = 1.0 / panels as f64;

@@ -608,7 +608,8 @@ impl LowestLevels {
             for one in &self.levels {
                 let above = energy - one.energy;
                 if above > 0.0 {
-                    let density = scale * above.powf(power - 1.0) / libm::tgamma(power);
+                    let density = scale * rgsafemath_core::pow_certified(above, power - 1.0)
+                        / libm::tgamma(power);
                     let error = one.error + self.change_of_shape;
                     let part = CountedPart::new(one.log, one.log_factor.unwrap_or(0.0), error);
                     sum = sum.plus(density, part);

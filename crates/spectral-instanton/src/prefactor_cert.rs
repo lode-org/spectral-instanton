@@ -246,7 +246,7 @@ pub fn derived_tail_fraction_limit(
         }));
     }
     let exponent = f64::from(tail_order) / f64::from(tail_order + 1);
-    let raw = (tolerance / result_scale).powf(exponent);
+    let raw = rgsafemath_core::pow_certified(tolerance / result_scale, exponent);
     if !raw.is_finite() || raw <= 0.0 {
         return Err(SiError::prefactor(PrefactorRefusal::InvalidInput {
             detail: "derived tail fraction was not finite and positive",
@@ -269,7 +269,7 @@ fn solve_observed_order(
     let r01 = h0 / h1;
     let r12 = h1 / h2;
     if (r01 - r12).abs() <= 1.0e-12 * r01 {
-        let p = (d1_abs / d2_abs).ln() / r12.ln();
+        let p = rgsafemath_core::ln_certified(d1_abs / d2_abs) / rgsafemath_core::ln_certified(r12);
         return if p.is_finite() && p > 0.0 {
             Some(p)
         } else {
@@ -278,8 +278,9 @@ fn solve_observed_order(
     }
     let target = d1_abs / d2_abs;
     let eval = |p: f64| -> f64 {
-        let num = (h0 / h2).powf(p) - r12.powf(p);
-        let den = r12.powf(p) - 1.0;
+        let num =
+            rgsafemath_core::pow_certified(h0 / h2, p) - rgsafemath_core::pow_certified(r12, p);
+        let den = rgsafemath_core::pow_certified(r12, p) - 1.0;
         num / den - target
     };
     let mut lo = 1.0e-6;
@@ -343,12 +344,13 @@ fn observed_order_tolerance(
     if !(q > 1.0 && q.is_finite() && d_coarse_abs > roundoff_floor && d_fine_abs > roundoff_floor) {
         return None;
     }
-    let attenuation = q.powf(theoretical_order) - 1.0;
+    let attenuation = rgsafemath_core::pow_certified(q, theoretical_order) - 1.0;
     if !(attenuation > 0.0 && attenuation.is_finite()) {
         return None;
     }
     let model = ORDER_WINDOW_FACTOR * theoretical_order / attenuation;
-    let numerical = roundoff_floor * (d_coarse_abs.recip() + d_fine_abs.recip()) / q.ln();
+    let numerical = roundoff_floor * (d_coarse_abs.recip() + d_fine_abs.recip())
+        / rgsafemath_core::ln_certified(q);
     let tolerance = model + numerical;
     if tolerance.is_finite() && tolerance > 0.0 {
         Some(tolerance)
@@ -571,8 +573,8 @@ pub fn certify_prefactor_sequence(
         }
     }
 
-    let ratio_finest = (h1 / h2).powf(policy.theoretical_order);
-    let ratio_previous = (h0 / h1).powf(policy.theoretical_order);
+    let ratio_finest = rgsafemath_core::pow_certified(h1 / h2, policy.theoretical_order);
+    let ratio_previous = rgsafemath_core::pow_certified(h0 / h1, policy.theoretical_order);
     if !(ratio_finest > 1.0
         && ratio_previous > 1.0
         && ratio_finest.is_finite()
@@ -970,7 +972,7 @@ pub fn build_clustered_half_period_edges(
             let (theta_l, _, _) = gauss_jacobi_quad::half_period_grid(left_count, 2.0 * half)?;
             let mut left = Vec::with_capacity(left_count + 1);
             for &th in &theta_l {
-                left.push(0.5 * tau_star * (1.0 - th.cos()));
+                left.push(0.5 * tau_star * (1.0 - rgsafemath_core::cos_certified(th)));
             }
             left[0] = 0.0;
             left[left_count] = tau_star;
@@ -979,7 +981,7 @@ pub fn build_clustered_half_period_edges(
             let span_r = half - tau_star;
             let mut right = Vec::with_capacity(right_count + 1);
             for &th in &theta_r {
-                right.push(tau_star + 0.5 * span_r * (1.0 - th.cos()));
+                right.push(tau_star + 0.5 * span_r * (1.0 - rgsafemath_core::cos_certified(th)));
             }
             right[0] = tau_star;
             right[right_count] = half;
@@ -1099,7 +1101,8 @@ pub fn gauss_jacobi_fourier_blocks<P: Pes>(
         hat[i].re = frac_l * w0[i] + frac_r * wh[i];
     }
     for n in 1..=n_limit {
-        let coeff_step = (omega * n as f64 * tau_star).sin() / (PI * n as f64);
+        let coeff_step =
+            rgsafemath_core::sin_certified(omega * n as f64 * tau_star) / (PI * n as f64);
         let dst = n * d * d;
         for i in 0..d * d {
             hat[dst + i].re = coeff_step * (w0[i] - wh[i]);
@@ -1127,7 +1130,7 @@ pub fn gauss_jacobi_fourier_blocks<P: Pes>(
         }
         let norm_w = 2.0 * weight / beta;
         let phi = omega * tau;
-        let c1 = phi.cos();
+        let c1 = rgsafemath_core::cos_certified(phi);
         let two_c1 = 2.0 * c1;
         let mut c_prev = 1.0;
         let mut c_curr = c1;
@@ -1408,11 +1411,19 @@ fn constant_curvature_transfer(
         let (diag, upper, lower) = if lam > 0.0 {
             let rate = lam.sqrt();
             let arg = dt * rate;
-            (arg.cosh(), arg.sinh() / rate, rate * arg.sinh())
+            (
+                rgsafemath_core::cosh_certified(arg),
+                rgsafemath_core::sinh_certified(arg) / rate,
+                rate * rgsafemath_core::sinh_certified(arg),
+            )
         } else if lam < 0.0 {
             let rate = (-lam).sqrt();
             let arg = dt * rate;
-            (arg.cos(), arg.sin() / rate, -rate * arg.sin())
+            (
+                rgsafemath_core::cos_certified(arg),
+                rgsafemath_core::sin_certified(arg) / rate,
+                -rate * rgsafemath_core::sin_certified(arg),
+            )
         } else {
             (1.0, dt, 0.0)
         };
@@ -1541,7 +1552,7 @@ where
     let low = (3.0 - 2.0 * root3) / 6.0;
     // Bound transfer growth by `eps^(-1/2)`: `cosh(phase)` then leaves
     // at least a square-root-epsilon relative margin before each QR.
-    let max_micro_phase = -0.5 * f64::EPSILON.ln();
+    let max_micro_phase = -0.5 * rgsafemath_core::ln_certified(f64::EPSILON);
     // QR frames stored for one half-step. A larger count is refused before
     // the loop allocates them.
     const MAX_GY_MICRO_STEPS: usize = 1 << 20;
@@ -1701,7 +1712,7 @@ fn apply_inv_r_chain(
     if init_norm == 0.0 {
         return Ok((vec![0.0; dim], 0.0));
     }
-    let mut log_scale = init_norm.ln();
+    let mut log_scale = rgsafemath_core::ln_certified(init_norm);
     let inv0 = init_norm.recip();
     for entry in &mut w {
         *entry *= inv0;
@@ -1731,7 +1742,7 @@ fn apply_inv_r_chain(
                 "backward Wronskian sweep vector collapsed",
             ));
         }
-        log_scale += norm.ln();
+        log_scale += rgsafemath_core::ln_certified(norm);
         let inv = norm.recip();
         for entry in &mut w {
             *entry *= inv;
@@ -1766,12 +1777,12 @@ impl SignedLog {
         } else if value > 0.0 {
             Self {
                 sign: 1.0,
-                log_abs: log_scale + value.ln(),
+                log_abs: log_scale + rgsafemath_core::ln_certified(value),
             }
         } else {
             Self {
                 sign: -1.0,
-                log_abs: log_scale + (-value).ln(),
+                log_abs: log_scale + rgsafemath_core::ln_certified(-value),
             }
         }
     }
@@ -1799,18 +1810,18 @@ impl SignedLog {
             (other, self)
         };
         let shift = lo.log_abs - hi.log_abs;
-        let combined = hi.sign + lo.sign * shift.exp();
+        let combined = hi.sign + lo.sign * rgsafemath_core::exp_certified(shift);
         if combined == 0.0 {
             Self::zero()
         } else if combined > 0.0 {
             Self {
                 sign: 1.0,
-                log_abs: hi.log_abs + combined.ln(),
+                log_abs: hi.log_abs + rgsafemath_core::ln_certified(combined),
             }
         } else {
             Self {
                 sign: -1.0,
-                log_abs: hi.log_abs + (-combined).ln(),
+                log_abs: hi.log_abs + rgsafemath_core::ln_certified(-combined),
             }
         }
     }
@@ -1851,11 +1862,11 @@ impl SignedLog {
                 stage: "non-finite signed-log value",
             }));
         }
-        let min_subnormal_log = f64::from_bits(1).ln();
+        let min_subnormal_log = rgsafemath_core::ln_certified(f64::from_bits(1));
         if self.log_abs < min_subnormal_log {
             return Ok(0.0);
         }
-        let value = self.sign * self.log_abs.exp();
+        let value = self.sign * rgsafemath_core::exp_certified(self.log_abs);
         if !value.is_finite() {
             return Err(SiError::prefactor(PrefactorRefusal::NumericalFailure {
                 stage: "signed-log conversion overflowed",
@@ -2045,7 +2056,7 @@ fn log_abs_det_dense(a: &[f64], n: usize) -> Result<f64, SiError> {
         if !(mag > 0.0 && mag.is_finite()) {
             return Err(prefactor_numerical("scalar matched Wronskian vanished"));
         }
-        return Ok(mag.ln());
+        return Ok(rgsafemath_core::ln_certified(mag));
     }
     let sv = linalg::svd_values(a, n, n)?;
     let mut acc = 0.0;
@@ -2055,7 +2066,7 @@ fn log_abs_det_dense(a: &[f64], n: usize) -> Result<f64, SiError> {
                 "matched Wronskian lost a nonzero direction",
             ));
         }
-        acc += s.ln();
+        acc += rgsafemath_core::ln_certified(s);
     }
     Ok(acc)
 }
@@ -2207,7 +2218,7 @@ fn neumann_kink_schur_correction(
             if s.sign == 0.0 {
                 0.0
             } else {
-                s.sign * (s.log_abs - max_row_log).exp()
+                s.sign * rgsafemath_core::exp_certified(s.log_abs - max_row_log)
             }
         })
         .collect();
@@ -2217,7 +2228,7 @@ fn neumann_kink_schur_correction(
             if s.sign == 0.0 {
                 0.0
             } else {
-                s.sign * (s.log_abs - max_col_log).exp()
+                s.sign * rgsafemath_core::exp_certified(s.log_abs - max_col_log)
             }
         })
         .collect();
@@ -2298,7 +2309,7 @@ where
     let ln_d = f64::from(fwd.ln_d + bwd.ln_d)
         + ln_sigma_d
         + problem.dirichlet.log_ratio(dim)?
-        + problem.free as f64 * half.ln();
+        + problem.free as f64 * rgsafemath_core::ln_certified(half);
 
     // 2. Neumann sector with exact Wronskian factorization.
     let r_n = problem.neumann.count;
@@ -2552,14 +2563,14 @@ where
                     "Neumann Wronskian lost a nonzero direction",
                 ));
             }
-            ln_det += s.ln();
+            ln_det += rgsafemath_core::ln_certified(s);
             if s < smallest {
                 smallest = s;
             }
         }
         (
             ln_det,
-            smallest.ln(),
+            rgsafemath_core::ln_certified(smallest),
             determinant_sign,
             determinant_sign,
             false,
@@ -2569,9 +2580,9 @@ where
     let ln_n = f64::from(fwd.ln_n + bwd.ln_n)
         + ln_sigma_n
         + problem.neumann.log_ratio(dim)?
-        + problem.free as f64 * half.ln();
-    let raw =
-        -0.5 * (d as f64 * 4.0_f64.ln() + ln_d + ln_n) + problem.removed as f64 * problem.beta.ln();
+        + problem.free as f64 * rgsafemath_core::ln_certified(half);
+    let raw = -0.5 * (d as f64 * rgsafemath_core::ln_certified(4.0_f64) + ln_d + ln_n)
+        + problem.removed as f64 * rgsafemath_core::ln_certified(problem.beta);
     if !(raw.is_finite() && ln_d.is_finite() && ln_n.is_finite()) {
         return Err(prefactor_numerical(
             "clustered Gel'fand--Yaglom prefactor was not finite",
@@ -2675,9 +2686,9 @@ fn eval_cosine_order(
         let kf = k as f64;
         let w = kf * omega;
         let factor = match order {
-            0 => (kf * theta).cos(),
-            1 => -w * (kf * theta).sin(),
-            _ => -w * w * (kf * theta).cos(),
+            0 => rgsafemath_core::cos_certified(kf * theta),
+            1 => -w * rgsafemath_core::sin_certified(kf * theta),
+            _ => -w * w * rgsafemath_core::cos_certified(kf * theta),
         };
         for a in 0..d {
             out[a] += coeff[k * d + a] * factor;

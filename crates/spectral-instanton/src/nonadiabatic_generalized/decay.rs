@@ -177,8 +177,9 @@ pub fn biased_decay_width_rate(
     let open = |end: f64, step: f64| start.refined(&followed, &at(coupling, end, step), 1.0);
     let sum = ThermalSum::new(beta, product, open);
     let found = DecayWidthRate {
-        rate_zr: (sum.ln_rate - beta * (-model.bias / channels.energy).max(0.0)).exp()
-            * model.omega,
+        rate_zr: rgsafemath_core::exp_certified(
+            sum.ln_rate - beta * (-model.bias / channels.energy).max(0.0),
+        ) * model.omega,
         mesh_error: sum.mesh_error,
         end_error: sum.end_error,
         level_error: sum.level_error,
@@ -216,7 +217,7 @@ impl ThermalSum {
             .into_iter()
             .fold(0.0, f64::max);
         Self {
-            ln_rate: rate.ln() - beta * scale,
+            ln_rate: rgsafemath_core::ln_certified(rate) - beta * scale,
             mesh_error: (rough / rate - 1.0).abs(),
             end_error,
             level_error: level_error(&found[2], part) / fine,
@@ -233,7 +234,7 @@ fn adiabatic_minimum(well: f64, bias: f64, coupling: f64, start: f64) -> f64 {
     let mut x = start;
     for _ in 0..100_000 {
         let half = x * well + 0.5 * bias;
-        let next = well * half / half.hypot(coupling);
+        let next = well * half / rgsafemath_core::hypot_certified(half, coupling);
         if (next - x).abs() <= 1e-14 * well {
             break;
         }
@@ -429,7 +430,10 @@ impl Mesh {
     /// Energies and wave functions of the harmonic levels of the reactant below `highest`.
     fn harmonic_levels(&self, highest: f64) -> Vec<(f64, Vec<Pair>)> {
         let zero = c64::new(0.0, 0.0);
-        let ground = self.from_well.iter().map(|d| (-0.5 * d * d).exp());
+        let ground = self
+            .from_well
+            .iter()
+            .map(|d| rgsafemath_core::exp_certified(-0.5 * d * d));
         let mut state: Vec<f64> = ground.collect();
         let mut below = vec![0.0; state.len()];
         let mut out = Vec::new();

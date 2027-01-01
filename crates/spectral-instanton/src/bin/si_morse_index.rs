@@ -8,6 +8,9 @@
 //! `--temperature` is the nominal pre-CODATA i-PI 3.3.1 referee temperature.
 //! The solver rescales it so CODATA 2018 `k_B` produces the referee's `beta`.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::env;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -190,7 +193,7 @@ fn morse_on_cold_orbit<P: Pes>(
     let mut path = vec![0.0; nodes * d];
     for (node, phase) in phases.iter().enumerate() {
         for mode in 0..row.k_count {
-            let weight = (mode as f64 * phase).cos();
+            let weight = rgsafemath_core::cos_certified(mode as f64 * phase);
             for coordinate in 0..d {
                 path[node * d + coordinate] += weight * row.coeff[mode * d + coordinate];
             }

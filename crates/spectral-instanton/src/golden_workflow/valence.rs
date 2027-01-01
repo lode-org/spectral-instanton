@@ -143,7 +143,7 @@ fn atom(x: &[f64], index: usize) -> Vector {
 
 fn angle(ends: [Vector; 2], middle: Vector) -> f64 {
     let [(a, _), (b, _)] = ends.map(|end| unit(sub(end, middle)));
-    blue_norm2(&cross(a, b)).atan2(dot(a, b))
+    rgsafemath_core::atan2_certified(blue_norm2(&cross(a, b)), dot(a, b))
 }
 
 /// What a coordinate measures, with the numbers of its atoms.
@@ -194,7 +194,10 @@ impl Kind {
                 let first = times(sub(times(u, cos), v), 1.0 / (a * sin));
                 let last = times(sub(times(v, cos), u), 1.0 / (b * sin));
                 let middle = times(add(first, last), -1.0);
-                (sin.atan2(cos), vec![first, middle, last])
+                (
+                    rgsafemath_core::atan2_certified(sin, cos),
+                    vec![first, middle, last],
+                )
             }
             Self::Cosine(_) => {
                 let (u, a) = unit(sub(x[0], x[1]));
@@ -220,7 +223,8 @@ impl Kind {
                 let (a, b) = (cross(f, g), cross(h, g));
                 let length = blue_norm2(&g);
                 let (aa, bb) = (dot(a, a), dot(b, b));
-                let value = (dot(cross(b, a), g) / length).atan2(dot(a, b));
+                let value =
+                    rgsafemath_core::atan2_certified(dot(cross(b, a), g) / length, dot(a, b));
                 let first = times(a, -length / aa);
                 let last = times(b, length / bb);
                 let middle = sub(
@@ -285,7 +289,7 @@ impl Coordinate {
                 (change, gradient)
             }
             Kind::Bond(_) => {
-                let slope = (-BOND_EXPONENT * change).exp();
+                let slope = rgsafemath_core::exp_certified(-BOND_EXPONENT * change);
                 gradient.iter_mut().for_each(|g| *g = times(*g, slope));
                 ((1.0 - slope) / BOND_EXPONENT, gradient)
             }
@@ -299,7 +303,7 @@ impl Coordinate {
                     })
                     .collect();
                 let longer: f64 = bonds.iter().map(|(.., longer)| longer).sum();
-                let factor = (-0.5 * ANGLE_DECAY * longer).exp();
+                let factor = rgsafemath_core::exp_certified(-0.5 * ANGLE_DECAY * longer);
                 let scaled = change * factor;
                 gradient.iter_mut().for_each(|g| *g = times(*g, factor));
                 for (i, j, u, _) in bonds {

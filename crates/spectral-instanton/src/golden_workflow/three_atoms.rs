@@ -478,7 +478,8 @@ fn legendre(k: usize, cosines: &[f64], weights: &[f64]) -> Array2<f64> {
         / 2.0;
     for (node, (z, w)) in cosines.iter().zip(weights).enumerate() {
         let mut last = 0.0;
-        let mut own = (first * w).sqrt() * (1.0 - z * z).powf(0.5 * k as f64);
+        let mut own =
+            (first * w).sqrt() * rgsafemath_core::pow_certified(1.0 - z * z, 0.5 * k as f64);
         for row in 0..count {
             table[[row, node]] = own;
             let (j, k) = ((row + k + 1) as f64, k as f64);
@@ -775,7 +776,7 @@ impl Strengths {
         let mut whole = [0.0; 2];
         for (step, strength) in self.gaps.iter().enumerate().filter(|(_, own)| **own != 0.0) {
             let gap = step as f64 * GAP_STEP - Self::reach();
-            let (sin, cos) = (gap * time).sin_cos();
+            let (sin, cos) = rgsafemath_core::sincos_certified(gap * time);
             let passed = if (gap * time).abs() < 1e-6 {
                 time
             } else {
@@ -2058,7 +2059,7 @@ impl ThreeAtoms<'_> {
         };
         let vibrations = self.frequencies.iter().map(|frequency| {
             let half = 0.5 * beta * frequency;
-            -half - ln_certified(-(-2.0 * half).exp_m1())
+            -half - ln_certified(-rgsafemath_core::expm1_certified(-2.0 * half))
         });
         Ok(rotation + exact_sum_f64(&vibrations.collect::<Vec<_>>()))
     }
@@ -2254,7 +2255,11 @@ impl ThreeAtoms<'_> {
                     // The classical flux with the coupling of the projections over that without it is
                     // the square root of this, and the flux has the square of the matrix element.
                     let factor = (1.0 + ratio) * (1.0 + ratio * grid.cosines[node].powi(2));
-                    let power = if coupled { factor.powf(0.25) } else { 1.0 };
+                    let power = if coupled {
+                        rgsafemath_core::pow_certified(factor, 0.25)
+                    } else {
+                        1.0
+                    };
                     row *= power * values[2][point];
                 }
                 let left = surfaces[0].states.slice(s![.., from.clone()]);

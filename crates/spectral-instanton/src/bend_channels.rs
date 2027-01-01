@@ -758,7 +758,10 @@ fn read_off(known: &[Station], station: &Station) -> Result<Station, SiError> {
 fn lowest_state(station: &Station) -> f64 {
     let (w2, c) = (station.bend, station.quartic.max(0.0));
     // The exponent `a` makes `a/2 + w²/(2a) + 2c/a²` least: `a³ = w² a + 8c`.
-    let (mut low, mut high) = (0.0, w2.abs().sqrt() + 2.0 * c.cbrt() + f64::MIN_POSITIVE);
+    let (mut low, mut high) = (
+        0.0,
+        w2.abs().sqrt() + 2.0 * rgsafemath_core::cbrt_certified(c) + f64::MIN_POSITIVE,
+    );
     for _ in 0..60 {
         let a = 0.5 * (low + high);
         if a.powi(3) > w2 * a + 8.0 * c {
@@ -855,7 +858,7 @@ fn downhill(
     let (mut time, mut covered) = (0.0, 0.0);
     while covered < length {
         let speed = (force.iter().zip(&values))
-            .map(|(c, w)| (c * (-w * (time + 0.5 * h)).exp()).powi(2))
+            .map(|(c, w)| (c * rgsafemath_core::exp_certified(-w * (time + 0.5 * h))).powi(2))
             .sum::<f64>()
             .sqrt();
         let piece = h * speed;
@@ -871,9 +874,9 @@ fn downhill(
     }
     let (mut end, mut rest) = (y.to_vec(), vec![0.0; d]);
     for k in 0..d {
-        let left = force[k] * (-values[k] * time).exp();
+        let left = force[k] * rgsafemath_core::exp_certified(-values[k] * time);
         let reached = if (values[k] * time).abs() > 1e-9 {
-            -(-values[k] * time).exp_m1() / values[k]
+            -rgsafemath_core::expm1_certified(-values[k] * time) / values[k]
         } else {
             time
         };
@@ -1169,7 +1172,7 @@ impl Momentum {
                 let u = numerov(energy - self.levels[i][a]);
                 matrix[a * n + a] += u;
                 if u.abs() < 2.0 {
-                    phase += (0.5 * u).acos();
+                    phase += rgsafemath_core::acos_certified(0.5 * u);
                 }
                 if i == last {
                     matrix[a * n + a] -= ends[1][a];
@@ -1193,7 +1196,7 @@ impl Momentum {
             }
             let top = top.sqrt();
             carried[..n * n].iter_mut().for_each(|q| *q /= top);
-            size += top.ln();
+            size += rgsafemath_core::ln_certified(top);
         }
         let mut flux = 0.0;
         for a in 0..n {
@@ -1202,7 +1205,10 @@ impl Momentum {
                 flux += carried[a * n + b].norm_sqr() * open(ends[1][a]) * open(ends[0][b]);
             }
         }
-        ((self.weight * flux).max(1e-300).ln() + 2.0 * size, phase)
+        (
+            rgsafemath_core::ln_certified((self.weight * flux).max(1e-300)) + 2.0 * size,
+            phase,
+        )
     }
 
     /// `ln` of the integral over the energies for each of `betas`, with the `n`
@@ -1219,23 +1225,32 @@ impl Momentum {
                 .map(|i| {
                     let energy = start + (i as f64 + 0.5) * step;
                     let twice = 2.0 * self.action(a, energy);
-                    (energy, -twice.exp().ln_1p())
+                    (
+                        energy,
+                        -rgsafemath_core::ln1p_certified(rgsafemath_core::exp_certified(twice)),
+                    )
                 })
                 .collect();
             (betas.iter())
-                .map(|beta| ln_sum(passed.iter().map(|(e, ln)| ln - beta * e)) + step.ln())
+                .map(|beta| {
+                    ln_sum(passed.iter().map(|(e, ln)| ln - beta * e))
+                        + rgsafemath_core::ln_certified(step)
+                })
                 .collect()
         };
         let channels: Vec<Vec<f64>> = (0..n).into_par_iter().map(of_channel).collect();
         (0..betas.len())
-            .map(|i| self.weight.ln() + ln_sum(channels.iter().map(|channel| channel[i])))
+            .map(|i| {
+                rgsafemath_core::ln_certified(self.weight)
+                    + ln_sum(channels.iter().map(|channel| channel[i]))
+            })
             .collect()
     }
 
     /// `∫ √(2(V - E)) ds` of channel `a` where it lies above `energy`, linear between
     /// the grid points.
     fn action(&self, a: usize, energy: f64) -> f64 {
-        let area = |x: f64| (2.0 * x.max(0.0)).powf(1.5) / 3.0;
+        let area = |x: f64| rgsafemath_core::pow_certified(2.0 * x.max(0.0), 1.5) / 3.0;
         (self.levels.windows(2))
             .map(|pair| {
                 let (from, to) = (pair[0][a] - energy, pair[1][a] - energy);
@@ -1320,12 +1335,13 @@ impl Momentum {
                 let line = part * points[j - 1].1 + (1.0 - part) * points[j + 1].1;
                 let off = (points[j].1 - line).abs().min(3.0);
                 let width = 0.5 * (x[j + 1] - x[j - 1]) * WAVENUMBER;
-                rest[j] = rest[j].max(off * width * (log[j] - total).exp());
+                rest[j] = rest[j].max(off * width * rgsafemath_core::exp_certified(log[j] - total));
             }
             for j in 0..count - 1 {
                 let width = (x[j + 1] - x[j]) * WAVENUMBER;
                 let most = -beta * x[j] * WAVENUMBER + shift - total;
-                room[j] = room[j].max(self.weight * width * most.min(600.0).exp());
+                room[j] = room[j]
+                    .max(self.weight * width * rgsafemath_core::exp_certified(most.min(600.0)));
             }
         }
         (0..count - 1)
@@ -1359,7 +1375,7 @@ fn first_energies(top: f64) -> Vec<f64> {
 
 fn geometric(from: f64, to: f64, count: usize) -> Vec<f64> {
     (0..count)
-        .map(|i| from * (to / from).powf(i as f64 / (count - 1) as f64))
+        .map(|i| from * rgsafemath_core::pow_certified(to / from, i as f64 / (count - 1) as f64))
         .collect()
 }
 
@@ -1507,7 +1523,11 @@ impl Spectrum {
 
 fn ln_sum(values: impl Iterator<Item = f64> + Clone) -> f64 {
     let top = values.clone().fold(f64::NEG_INFINITY, f64::max);
-    top + values.map(|v| (v - top).exp()).sum::<f64>().ln()
+    top + rgsafemath_core::ln_certified(
+        values
+            .map(|v| rgsafemath_core::exp_certified(v - top))
+            .sum::<f64>(),
+    )
 }
 
 /// `ln ∫ e^y dE` of a `y` that is linear between the points `x`, in cm⁻¹.
@@ -1519,12 +1539,12 @@ fn ln_integral(x: &[f64], y: &[f64]) -> f64 {
             let mean = if rise.abs() < 1e-8 {
                 1.0
             } else {
-                rise.exp_m1() / rise
+                rgsafemath_core::expm1_certified(rise) / rise
             };
-            (y[0] - top).exp() * mean * (x[1] - x[0]) * WAVENUMBER
+            rgsafemath_core::exp_certified(y[0] - top) * mean * (x[1] - x[0]) * WAVENUMBER
         })
         .sum();
-    top + sum.ln()
+    top + rgsafemath_core::ln_certified(sum)
 }
 
 /// The largest part of the rate in a window of [`WINDOW`], and the middle of that
@@ -1568,7 +1588,9 @@ fn richest_window(spectra: &[Spectrum], beta: f64) -> (f64, f64) {
     let top = total.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let mut sum = vec![0.0; x.len()];
     for i in 1..x.len() {
-        let mean = 0.5 * ((total[i - 1] - top).exp() + (total[i] - top).exp());
+        let mean = 0.5
+            * (rgsafemath_core::exp_certified(total[i - 1] - top)
+                + rgsafemath_core::exp_certified(total[i] - top));
         sum[i] = sum[i - 1] + mean * (x[i] - x[i - 1]);
     }
     let whole = sum[sum.len() - 1];
@@ -1618,7 +1640,7 @@ pub(crate) fn channel_rates(path: &BendPath, betas: &[f64]) -> Result<Vec<Channe
             for (sum, &beta) in sums.iter_mut().zip(betas) {
                 let more = spectrum.ln_integral(beta);
                 *sum = ln_sum([*sum, more].into_iter());
-                small &= more - *sum < LAST_MOMENTUM.ln();
+                small &= more - *sum < rgsafemath_core::ln_certified(LAST_MOMENTUM);
             }
             found.push(spectrum);
             if small {
@@ -1652,9 +1674,12 @@ pub(crate) fn channel_rates(path: &BendPath, betas: &[f64]) -> Result<Vec<Channe
         .enumerate()
         .map(|(i, ((&beta, value), step))| {
             let (share, energy) = richest_window(&spectra, beta);
-            let bend = 2.0 * (2.0 * (0.5 * beta * path.bend).sinh()).ln();
+            let bend = 2.0
+                * rgsafemath_core::ln_certified(
+                    2.0 * rgsafemath_core::sinh_certified(0.5 * beta * path.bend),
+                );
             ChannelRate {
-                ln_kappa: beta.ln() + value + beta * path.others + bend,
+                ln_kappa: rgsafemath_core::ln_certified(beta) + value + beta * path.others + bend,
                 step,
                 share,
                 energy,

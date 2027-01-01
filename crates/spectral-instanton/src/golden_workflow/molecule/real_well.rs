@@ -291,7 +291,9 @@ impl<'a> Directions<'a> {
 /// With 3 vibrations the mean over 90 pairs scatters by a third of that of random directions, with 9
 /// or more as much as that.
 fn directions(size: usize) -> impl Iterator<Item = Vec<f64>> {
-    let root = (0..64).fold(2.0_f64, |x, _| (1.0 + x).powf(1.0 / (size + 1) as f64));
+    let root = (0..64).fold(2.0_f64, |x, _| {
+        rgsafemath_core::pow_certified(1.0 + x, 1.0 / (size + 1) as f64)
+    });
     let steps: Vec<f64> = (1..=size).map(|k| root.powi(-(k as i32))).collect();
     (1..).filter_map(move |k| {
         let place = |step: &f64| (0.5 + f64::from(k) * step).fract();
@@ -304,7 +306,7 @@ fn directions(size: usize) -> impl Iterator<Item = Vec<f64>> {
 /// Where the normal distribution has reached this share, within 5e-4.
 fn quantile(share: f64) -> f64 {
     // Hastings' approximation, 26.2.23 in Abramowitz and Stegun.
-    let t = (-2.0 * share.min(1.0 - share).max(1e-12).ln()).sqrt();
+    let t = (-2.0 * rgsafemath_core::ln_certified(share.min(1.0 - share).max(1e-12))).sqrt();
     let above = 2.515517 + t * (0.802853 + t * 0.010328);
     let below = 1.0 + t * (1.432788 + t * (0.189269 + t * 0.001308));
     (t - above / below).copysign(share - 0.5)
@@ -341,7 +343,7 @@ fn turned_about(
     angle: f64,
 ) -> Vec<f64> {
     let mut turned = x.to_vec();
-    let (sine, cosine) = angle.sin_cos();
+    let (sine, cosine) = rgsafemath_core::sincos_certified(angle);
     for &atom in atoms {
         let arm = [0, 1, 2].map(|k| x[3 * atom + k] - x[3 * center + k]);
         let along = exact_dot_f64(&arm, axis);
@@ -446,7 +448,8 @@ impl RealWell {
                 continue;
             };
             if let Some(atoms) = behind(&bound, middle, one) {
-                let angle = exact_dot_f64(&a, &b).clamp(-1.0, 1.0).acos() - PI;
+                let angle =
+                    rgsafemath_core::acos_certified(exact_dot_f64(&a, &b).clamp(-1.0, 1.0)) - PI;
                 let straight = energy(&turned_about(x, &atoms, middle, &axis, angle));
                 self.between = self.between.min(straight);
                 calls += 1;
@@ -571,7 +574,9 @@ impl RealWell {
     ) -> f64 {
         let parts = rule.nodes.iter().zip(&rule.weights).map(|(node, weight)| {
             let (height, turns) = at(0.5 * (1.0 + node) * end);
-            weight * turns * ((energy - height).max(0.0) / (1.0 - node)).powf(power)
+            weight
+                * turns
+                * rgsafemath_core::pow_certified((energy - height).max(0.0) / (1.0 - node), power)
         });
         end.powi(self.vibrations as i32) * exact_sum_f64(&parts.collect::<Vec<_>>())
     }

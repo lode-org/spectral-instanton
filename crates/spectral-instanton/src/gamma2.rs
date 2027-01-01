@@ -267,7 +267,7 @@ pub fn eckart_penetration(mass: f64, width: f64, height: f64, b: f64) -> Result<
     if !strictly_positive(gamma) || !strictly_greater(b, 1.0) {
         return Err(SiError::runtime("the Eckart parameter is not positive"));
     }
-    let correction = -0.5 * (b - 1.0).ln() + PI * PI / (4.0 * gamma);
+    let correction = -0.5 * rgsafemath_core::ln_certified(b - 1.0) + PI * PI / (4.0 * gamma);
     if !correction.is_finite() {
         return Err(SiError::runtime(
             "the Eckart penetration correction was not finite",
@@ -354,7 +354,7 @@ fn kink_coefficient(half: f64, points: usize) -> Result<f64, SiError> {
     let mut acceleration = vec![0.0; m];
     for i in 0..m {
         let t = -half + dt * (i as f64 + 1.0);
-        let shape = 1.0 / (1.0 + (-t).exp());
+        let shape = 1.0 / (1.0 + rgsafemath_core::exp_certified(-t));
         let (curve, cube, quad) = quartic_derivatives(shape);
         curvature[i] = curve;
         third[i] = cube;
@@ -619,7 +619,7 @@ pub fn eckart_quadrature_estimate_ln_kappa(
         return Err(SiError::runtime("the Eckart barrier transmission vanished"));
     }
     let half_tol = 0.5 * tol;
-    let log_tail_ratio = -half_tol.ln() - log_t_top;
+    let log_tail_ratio = -rgsafemath_core::ln_certified(half_tol) - log_t_top;
     let mut emax = if log_tail_ratio > 0.0 {
         height + log_tail_ratio / beta
     } else {
@@ -641,7 +641,11 @@ pub fn eckart_quadrature_estimate_ln_kappa(
                 }
                 let log_transmission = eckart_log_transmission(energy, mass, width, height)?;
                 Ok::<Option<f64>, SiError>(Some(
-                    log_spacing + log_weight + jacobian.ln() + log_transmission - beta * energy,
+                    log_spacing
+                        + log_weight
+                        + rgsafemath_core::ln_certified(jacobian)
+                        + log_transmission
+                        - beta * energy,
                 ))
             },
         )?
@@ -649,16 +653,16 @@ pub fn eckart_quadrature_estimate_ln_kappa(
         if !log_integral.is_finite() {
             return Err(SiError::runtime("the Eckart rate vanished"));
         }
-        let log_kappa = beta.ln() + beta * height + log_integral;
+        let log_kappa = rgsafemath_core::ln_certified(beta) + beta * height + log_integral;
         if let Some(coarse) = previous_log_integral {
-            let relative_step = (coarse - log_integral).exp_m1().abs();
+            let relative_step = rgsafemath_core::expm1_certified(coarse - log_integral).abs();
             let quad_err = relative_step / 3.0;
             if quad_err <= half_tol {
                 let log_tail_bound = -beta * (emax - height) - log_kappa;
-                if log_tail_bound <= half_tol.ln() {
+                if log_tail_bound <= rgsafemath_core::ln_certified(half_tol) {
                     return Ok(log_kappa);
                 }
-                emax = height + (-half_tol.ln() - log_kappa) / beta;
+                emax = height + (-rgsafemath_core::ln_certified(half_tol) - log_kappa) / beta;
                 previous_log_integral = None;
                 continue;
             }
@@ -796,8 +800,8 @@ pub fn cumulant_resummed_first_order(
     Ok(CumulantCorrection {
         expansion_parameter,
         first_order_factor,
-        first_order_log: expansion_parameter.ln_1p(),
-        resummed_factor: expansion_parameter.exp(),
+        first_order_log: rgsafemath_core::ln1p_certified(expansion_parameter),
+        resummed_factor: rgsafemath_core::exp_certified(expansion_parameter),
         resummed_log: expansion_parameter,
     })
 }
@@ -2754,7 +2758,7 @@ fn static_scalar_diagrams<P: Pes>(
         let mut sum = TwoFloat::from(0.0);
         for (mode, inverse) in inverse_eigenvalues.iter().enumerate() {
             let angle = 2.0 * PI * (mode * separation) as f64 / beads as f64;
-            sum += TwoFloat::from(angle.cos()) * *inverse;
+            sum += TwoFloat::from(rgsafemath_core::cos_certified(angle)) * *inverse;
         }
         green.push(sum / TwoFloat::from(beads as f64));
     }
@@ -3759,8 +3763,8 @@ fn fourier_modes(beads: usize, k_max: usize) -> Vec<Vec<f64>> {
         let mut vs = vec![0.0; beads];
         for bead in 0..beads {
             let angle = 2.0 * PI * (k * bead) as f64 / beads as f64;
-            vc[bead] = scale * angle.cos();
-            vs[bead] = scale * angle.sin();
+            vc[bead] = scale * rgsafemath_core::cos_certified(angle);
+            vs[bead] = scale * rgsafemath_core::sin_certified(angle);
         }
         modes.push(vc);
         modes.push(vs);
@@ -4646,7 +4650,7 @@ pub fn eckart_semiclassical(mass: f64, width: f64, height: f64, b: f64) -> Resul
     if !strictly_positive(kinetic) {
         return Err(SiError::runtime("the Eckart orbit has no kinetic weight"));
     }
-    let phase = 0.5 * (2.0 * PI * kinetic).ln();
+    let phase = 0.5 * rgsafemath_core::ln_certified(2.0 * PI * kinetic);
     let rate = phase - action;
     if !rate.is_finite() {
         return Err(SiError::runtime(

@@ -184,7 +184,7 @@ fn on_line(x_ts: &[f64], line: &[f64], bow: &[f64], s: f64) -> Vec<f64> {
     let (share, aside) = if is_straight(bow) {
         (s, 0.0)
     } else {
-        let (sine, cosine) = (PI * s).sin_cos();
+        let (sine, cosine) = rgsafemath_core::sincos_certified(PI * s);
         (0.5 * (1.0 - cosine), sine)
     };
     (x_ts.iter().zip(line).zip(bow))
@@ -197,7 +197,7 @@ fn along_line(line: &[f64], bow: &[f64], s: f64) -> Vec<f64> {
     if is_straight(bow) {
         return line.to_vec();
     }
-    let (sine, cosine) = (PI * s).sin_cos();
+    let (sine, cosine) = rgsafemath_core::sincos_certified(PI * s);
     (line.iter().zip(bow))
         .map(|(a, b)| PI * (0.5 * sine * a + cosine * b))
         .collect()

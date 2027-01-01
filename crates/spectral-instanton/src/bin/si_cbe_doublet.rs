@@ -25,6 +25,9 @@
 //! harmonic doublet integral; they are a local fluctuation factor of the
 //! finite ring, not a rate.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use ndarray::{Array1, Array2};
 use serde_json::json;
 use spectral_instanton::cbe_ring::{bead_hessians, ring_rung, ring_saddle};
@@ -138,8 +141,11 @@ impl Ring {
                 let mut weight = 0.0;
                 for k in 1..n / 2 {
                     let w = 2.0 * PI * k as f64 / period;
-                    weight -=
-                        2.0 * w * (2.0 * PI * k as f64 * (i as f64 - j as f64) / n as f64).sin();
+                    weight -= 2.0
+                        * w
+                        * rgsafemath_core::sin_certified(
+                            2.0 * PI * k as f64 * (i as f64 - j as f64) / n as f64,
+                        );
                 }
                 weight /= n as f64;
                 // d/dτ q_i = Σ_j D_ij q_j, D_ij = −(2/N) Σ_k ω_k sin(2πk(i−j)/N).
@@ -201,7 +207,7 @@ fn slogdet(a: &[f64], n: usize) -> (f64, f64) {
             return (0.0, f64::NEG_INFINITY);
         }
         sign *= p.signum();
-        log += p.abs().ln();
+        log += rgsafemath_core::ln_certified(p.abs());
         for r in c + 1..n {
             let f = m[r * n + c] / p;
             for k in c..n {
@@ -445,8 +451,11 @@ fn main() {
         rep_mirror[1][1],
         0.5 * (rep_mirror[1][2] + rep_mirror[2][1]),
     );
-    let half_angle = 0.5 * m12.atan2(m11);
-    let (c, s) = (half_angle.cos(), half_angle.sin());
+    let half_angle = 0.5 * rgsafemath_core::atan2_certified(m12, m11);
+    let (c, s) = (
+        rgsafemath_core::cos_certified(half_angle),
+        rgsafemath_core::sin_certified(half_angle),
+    );
     let e1: Vec<f64> = low[1]
         .iter()
         .zip(&low[2])
@@ -470,7 +479,10 @@ fn main() {
         }
     }
     let lam_hard: Vec<f64> = hard.iter().map(|&k| lam[k]).collect();
-    let log_hard: f64 = lam_hard.iter().map(|v| v.abs().ln()).sum();
+    let log_hard: f64 = lam_hard
+        .iter()
+        .map(|v| rgsafemath_core::ln_certified(v.abs()))
+        .sum();
     let hard_solve = |t: &[f64]| -> Vec<f64> {
         let mut y = f.t().dot(&Array1::from(t.to_vec()));
         for (v, l) in y.iter_mut().zip(&lam_hard) {
@@ -481,7 +493,10 @@ fn main() {
     let direction = |theta: f64| -> Vec<f64> {
         e1.iter()
             .zip(&e2)
-            .map(|(a, b)| theta.cos() * a + theta.sin() * b)
+            .map(|(a, b)| {
+                rgsafemath_core::cos_certified(theta) * a
+                    + rgsafemath_core::sin_certified(theta) * b
+            })
             .collect()
     };
     let shifted = |q: &[f64], step: f64, v: &[f64]| -> Vec<f64> {
@@ -676,7 +691,9 @@ fn main() {
                     .map(|&ia| {
                         let fs: Vec<f64> = ri
                             .iter()
-                            .map(|&ir| radii[ir] * weight(&table[ia][ir]).exp())
+                            .map(|&ir| {
+                                radii[ir] * rgsafemath_core::exp_certified(weight(&table[ia][ir]))
+                            })
                             .collect();
                         simpson_uniform(&fs, hs).expect("radial Simpson")
                     })

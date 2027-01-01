@@ -107,7 +107,7 @@ fn straight_orbit<P: Pes>(
     let orbit = orbit.ok_or_else(|| SiError::runtime("the cold solver returned no orbit"))?;
     let (left, error) = bend.along(pes, system, beta, stiffest, &orbit)?;
     // The pair adds half of the logarithm of its curvature for each direction.
-    rate.log_kappa += left.abs().ln();
+    rate.log_kappa += rgsafemath_core::ln_certified(left.abs());
     rate.bar += error / left.abs();
     if rate.log_kappa.is_finite() {
         Ok((rate, orbit, left))
@@ -160,7 +160,7 @@ fn is_soft<P: Pes>(
     let stiffest = stiffest_of(saddle);
     let mut at = |ratio: f64| {
         let (rate, _, left) = straight_orbit(pes, system, ratio * beta_c, bend, stiffest, options)?;
-        let harmonic = rate.log_kappa - left.abs().ln();
+        let harmonic = rate.log_kappa - rgsafemath_core::ln_certified(left.abs());
         Ok(fails(left, transverse_share(ratio, harmonic, -rate.action)))
     };
     at(1.0 + FARTHEST_SOFT).or_else(|_: SiError| at(1.0 + FAMILY[0]))

@@ -372,7 +372,7 @@ pub(crate) fn product_noise(order: i32) -> f64 {
         return (45.0_f64.powi(2) + 9.0_f64.powi(2) + 1.0).sqrt() * 2.0_f64.sqrt() / 60.0;
     }
     // `(4 a - b) / 3`, where `b` has twice the step of `a`.
-    (4.0 * central).hypot(0.5 * central) / 3.0
+    rgsafemath_core::hypot_certified(4.0 * central, 0.5 * central) / 3.0
 }
 
 fn finite(error: f64) -> Result<f64, SiError> {
@@ -668,7 +668,7 @@ pub(crate) fn saddle_response(
             continue;
         }
         let omega = value.sqrt();
-        let slope = beta / (4.0 * omega * (0.5 * beta * omega).tanh());
+        let slope = beta / (4.0 * omega * rgsafemath_core::tanh_certified(0.5 * beta * omega));
         for a in 0..d {
             for b in 0..d {
                 out[a * d + b] += slope * v[a] * v[b];
@@ -722,7 +722,10 @@ impl Field {
             for (i, w) in row.iter_mut().enumerate() {
                 let at = PI * (i as f64 + 0.5) / points as f64;
                 let series: f64 = (1..points)
-                    .map(|k| 2.0 * (k as f64 * at).cos() * (k as f64 * phi).cos())
+                    .map(|k| {
+                        2.0 * rgsafemath_core::cos_certified(k as f64 * at)
+                            * rgsafemath_core::cos_certified(k as f64 * phi)
+                    })
                     .sum();
                 *w = (1.0 + series) / points as f64;
             }
@@ -731,7 +734,10 @@ impl Field {
         for (m, harmonic) in harmonics.chunks_exact_mut(d * d).enumerate() {
             for (i, hessian) in hessians.iter().enumerate() {
                 let c = (0..n)
-                    .map(|j| (m as f64 * theta[j]).cos() * weights[j * points + i])
+                    .map(|j| {
+                        rgsafemath_core::cos_certified(m as f64 * theta[j])
+                            * weights[j * points + i]
+                    })
                     .sum::<f64>()
                     / n as f64;
                 for (h, v) in harmonic.iter_mut().zip(*hessian) {
@@ -778,8 +784,8 @@ impl Parity {
         let angle = self.wave(k) as f64 * theta;
         match self {
             Self::Even if k == 0 => 1.0,
-            Self::Even => SQRT_2 * angle.cos(),
-            Self::Odd => SQRT_2 * angle.sin(),
+            Self::Even => SQRT_2 * rgsafemath_core::cos_certified(angle),
+            Self::Odd => SQRT_2 * rgsafemath_core::sin_certified(angle),
         }
     }
 }
@@ -986,7 +992,7 @@ fn zero_modes(
                 // into the sines of its velocity.
                 Parity::Odd => {
                     let wave = parity.wave(k) as f64;
-                    wave * (wave * theta).cos()
+                    wave * rgsafemath_core::cos_certified(wave * theta)
                 }
             };
             for (out, field) in rows.iter_mut().zip(field) {

@@ -76,12 +76,12 @@ fn part_above(at: f64, here: &Tilt, level_at: f64, level: &Tilt) -> Result<f64, 
         let w = u.signum() * square.sqrt();
         (w, 1.0 / w - 1.0 / u)
     };
-    let density = (-0.5 * w * w).exp() / (2.0 * PI).sqrt();
+    let density = rgsafemath_core::exp_certified(-0.5 * w * w) / (2.0 * PI).sqrt();
     let x = w / 2.0_f64.sqrt();
     let above = if x > 0.0 {
-        0.5 * (ln_erfcx(x)? - x * x).exp()
+        0.5 * rgsafemath_core::exp_certified(ln_erfcx(x)? - x * x)
     } else {
-        1.0 - 0.5 * (ln_erfcx(-x)? - x * x).exp()
+        1.0 - 0.5 * rgsafemath_core::exp_certified(ln_erfcx(-x)? - x * x)
     };
     let part = above - density * bracket;
     if part > LEAST && part.is_finite() {
@@ -95,7 +95,8 @@ fn part_above(at: f64, here: &Tilt, level_at: f64, level: &Tilt) -> Result<f64, 
 impl Threshold {
     fn ln_thermal(&self, source: &Source, way: usize, ratio: f64) -> Result<f64, SiError> {
         let beta = ratio * self.beta_c;
-        Ok(self.ln_harmonic(beta)? + source.ln_kappa(way, ratio)? - beta.ln())
+        Ok(self.ln_harmonic(beta)? + source.ln_kappa(way, ratio)?
+            - rgsafemath_core::ln_certified(beta))
     }
 
     /// Past the coldest temperature of `source` the mean energy goes on falling as it
@@ -205,7 +206,10 @@ impl Threshold {
             let level_at = self.reaches_level(source, way, ratio)?;
             let level = self.tilt(source, way, level_at)?;
             let here = self.tilt(source, way, ratio)?;
-            Ok((part_above(ratio, &here, level_at, &level)?.ln(), level_at))
+            Ok((
+                rgsafemath_core::ln_certified(part_above(ratio, &here, level_at, &level)?),
+                level_at,
+            ))
         };
         let (above, level_at) = match ln_above(0) {
             Ok(found) => found,
@@ -215,7 +219,7 @@ impl Threshold {
             }
         };
         let (wave, bound) = self.wave_above(source, [ratio, level_at], outside)?;
-        let factor = (wave[0] / wave[1]).ln();
+        let factor = rgsafemath_core::ln_certified(wave[0] / wave[1]);
         // No orbit has shown how the energy falls on to a level past the coldest one.
         let shown = |level_at: f64| level_at <= source.coldest();
         let mut change = if shown(level_at) { 0.0 } else { above.abs() };
@@ -266,7 +270,8 @@ impl Threshold {
             if energy <= 0.0 {
                 continue;
             }
-            let weight = (tilt.ln - here.ln + (at - ratio) * energy).exp() * variance.sqrt();
+            let weight = rgsafemath_core::exp_certified(tilt.ln - here.ln + (at - ratio) * energy)
+                * variance.sqrt();
             let half = 0.5 * variance * width;
             let [from, to] = [energy - half, energy + half].map(|energy| energy / self.beta_c);
             // The uniform rate has the top of the barrier itself. The table can go on far
@@ -290,7 +295,7 @@ impl Threshold {
         let open = if outside.is_some() {
             widest(sums)
         } else {
-            2.0 * (bound / plain).ln()
+            2.0 * rgsafemath_core::ln_certified(bound / plain)
         };
         Ok(([sums[0], plain], open))
     }

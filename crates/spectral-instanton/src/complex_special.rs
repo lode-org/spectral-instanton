@@ -62,9 +62,10 @@ pub(crate) fn zeta(k: usize) -> f64 {
     let n = 12.0f64;
     let mut sum = 0.0;
     for m in 1..12 {
-        sum += (m as f64).powf(-s);
+        sum += rgsafemath_core::pow_certified(m as f64, -s);
     }
-    sum += n.powf(1.0 - s) / (s - 1.0) + 0.5 * n.powf(-s);
+    sum += rgsafemath_core::pow_certified(n, 1.0 - s) / (s - 1.0)
+        + 0.5 * rgsafemath_core::pow_certified(n, -s);
     let bernoulli = [
         1.0 / 6.0,
         -1.0 / 30.0,
@@ -75,7 +76,7 @@ pub(crate) fn zeta(k: usize) -> f64 {
     ];
     let mut rising = s;
     let mut factorial = 2.0;
-    let mut power = n.powf(-s - 1.0);
+    let mut power = rgsafemath_core::pow_certified(n, -s - 1.0);
     for (j, b) in bernoulli.iter().enumerate() {
         sum += b / factorial * rising * power;
         let next = 2 * j + 2;
@@ -95,7 +96,7 @@ pub fn digamma_real(mut x: f64) -> f64 {
     }
     let inv = 1.0 / x;
     let inv2 = inv * inv;
-    acc + x.ln()
+    acc + rgsafemath_core::ln_certified(x)
         - 0.5 * inv
         - inv2
             * (1.0 / 12.0
@@ -112,8 +113,8 @@ pub(crate) fn digamma_complex(mut re: f64, im: f64) -> (f64, f64) {
         re += 1.0;
     }
     let r2 = re * re + im * im;
-    let ln_re = 0.5 * r2.ln();
-    let ln_im = im.atan2(re);
+    let ln_re = 0.5 * rgsafemath_core::ln_certified(r2);
+    let ln_im = rgsafemath_core::atan2_certified(im, re);
     let cmul = |(a, b): (f64, f64), (c, d): (f64, f64)| (a * c - b * d, a * d + b * c);
     let inv = (re / r2, -im / r2);
     let inv2 = cmul(inv, inv);

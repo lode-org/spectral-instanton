@@ -145,7 +145,7 @@ struct Time {
 fn slopes_in_cosine(n: usize) -> Vec<f64> {
     let last = n - 1;
     let u: Vec<f64> = (0..n)
-        .map(|j| (PI * j as f64 / last as f64).cos())
+        .map(|j| rgsafemath_core::cos_certified(PI * j as f64 / last as f64))
         .collect();
     let weight = |j: usize| {
         let end = if j == 0 || j == last { 2.0 } else { 1.0 };
@@ -247,7 +247,7 @@ fn faded(k: usize, most: usize) -> f64 {
     } else if place >= 1.0 {
         0.0
     } else {
-        1.0 / (1.0 + (1.0 / (1.0 - place) - 1.0 / place).exp())
+        1.0 / (1.0 + rgsafemath_core::exp_certified(1.0 / (1.0 - place) - 1.0 / place))
     }
 }
 
@@ -413,7 +413,7 @@ impl<'m> PathDerivatives<'m> {
         if let Some(most) = self.cosines {
             let end = |m: usize| if m == 0 || m == last { 0.5 } else { 1.0 };
             let cosines: Vec<f64> = (0..2 * last)
-                .map(|m| (PI * m as f64 / last as f64).cos())
+                .map(|m| rgsafemath_core::cos_certified(PI * m as f64 / last as f64))
                 .collect();
             let views: Vec<&[f64]> = values.iter().map(|value| &value[..]).collect();
             values = (0..=last)
@@ -1340,7 +1340,12 @@ fn bead_angle(k: usize, n: usize) -> f64 {
 pub(crate) fn cosine_weights(angle: f64, n: usize) -> Vec<f64> {
     barycentric(
         angle,
-        (0..n).map(|k| (bead_angle(k, n), bead_angle(k, n).sin())),
+        (0..n).map(|k| {
+            (
+                bead_angle(k, n),
+                rgsafemath_core::sin_certified(bead_angle(k, n)),
+            )
+        }),
     )
 }
 
@@ -1349,7 +1354,10 @@ pub(crate) fn cosine_weights(angle: f64, n: usize) -> Vec<f64> {
 /// doi:10.1137/S0036144502417715).
 fn barycentric(angle: f64, nodes: impl Iterator<Item = (f64, f64)> + Clone) -> Vec<f64> {
     // `cos node − cos angle` without cancellation.
-    let gap = |node: f64| 2.0 * (0.5 * (angle + node)).sin() * (0.5 * (angle - node)).sin();
+    let gap = |node: f64| {
+        2.0 * rgsafemath_core::sin_certified(0.5 * (angle + node))
+            * rgsafemath_core::sin_certified(0.5 * (angle - node))
+    };
     if let Some(hit) = nodes.clone().position(|(node, _)| gap(node) == 0.0) {
         return nodes
             .enumerate()

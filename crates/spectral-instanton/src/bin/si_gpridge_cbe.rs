@@ -13,6 +13,9 @@
 //! si-gpridge-cbe --capi /path/libgpr_optim.so --cbe build/libcbe.so \
 //!     --saddle testdata/cbe_saddle_x.f64 --temperature 300 --hill true
 //! ```
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::path::PathBuf;
 use std::time::Instant;
 

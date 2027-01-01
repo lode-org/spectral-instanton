@@ -23,6 +23,9 @@
 //! Energy loops run in parallel under rayon; `RAYON_NUM_THREADS=1` gives the
 //! single-thread timings.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::ffi::{c_char, c_int, CString};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -798,7 +801,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|i| lo + (hi - lo) * i as f64 / panels as f64)
                 .collect();
             let node = |a: f64, b: f64, d: usize, i: usize| {
-                0.5 * (a + b) + 0.5 * (b - a) * (std::f64::consts::PI * i as f64 / d as f64).cos()
+                0.5 * (a + b)
+                    + 0.5
+                        * (b - a)
+                        * rgsafemath_core::cos_certified(std::f64::consts::PI * i as f64 / d as f64)
             };
             let mut energies = Vec::new();
             for w in edges.windows(2) {
@@ -829,7 +835,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .get(&e.to_bits())
                                 .copied()
                                 .ok_or("node outside the sampled set")?;
-                            Ok::<_, &str>((pe * (-beta * (e - lo)).exp() * fac, 0.0))
+                            Ok::<_, &str>((
+                                pe * rgsafemath_core::exp_certified(-beta * (e - lo)) * fac,
+                                0.0,
+                            ))
                         })
                         .map_err(|e| format!("Clenshaw-Curtis panel: {e:?}"))?;
                         total[slot] += panel.value;
@@ -1146,7 +1155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ];
                 // Newton steps shrink quadratically until roundoff in the
                 // analytic gradient; stop at the first step that does not.
-                let step = dq[0].hypot(dq[1]);
+                let step = rgsafemath_core::hypot_certified(dq[0], dq[1]);
                 if step >= last_step || step == 0.0 || newton == 50 {
                     break (jet.energy[0], h);
                 }

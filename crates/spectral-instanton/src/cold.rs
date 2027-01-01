@@ -1294,7 +1294,8 @@ struct Point {
 
 impl Point {
     fn beta(&self) -> f64 {
-        self.beta_exact.unwrap_or_else(|| self.lam.exp())
+        self.beta_exact
+            .unwrap_or_else(|| rgsafemath_core::exp_certified(self.lam))
     }
 }
 
@@ -1823,7 +1824,7 @@ fn rotor_model_from_inertia(
             ));
         }
         axes.push([vectors[mode], vectors[3 + mode], vectors[6 + mode]]);
-        log_inertia += values[mode].ln();
+        log_inertia += rgsafemath_core::ln_certified(values[mode]);
         let part = crate::outward::div_up(eigen_bar, values[mode]);
         log_bar = crate::outward::add_up(log_bar, crate::outward::neg_ln_one_minus_up(part));
     }
@@ -1989,7 +1990,7 @@ fn other_rotor_piece(
     beta: f64,
 ) -> Result<RotationalPiece, SiError> {
     let averaged = rotor_model_from_inertia(average, average_bar, kind)?;
-    let turn = 0.5 * (2.0 * PI / beta).ln();
+    let turn = 0.5 * rgsafemath_core::ln_certified(2.0 * PI / beta);
     let turn = match kind {
         RotorKind::Nonlinear => turn,
         RotorKind::Linear => -turn,
@@ -2121,7 +2122,10 @@ fn molecular_ts_axes(
             ts_rot_rank: rotations,
         });
     }
-    let log_i_ts: f64 = active.iter().map(|value| value.ln()).sum();
+    let log_i_ts: f64 = active
+        .iter()
+        .map(|value| rgsafemath_core::ln_certified(*value))
+        .sum();
     let m_atom: Vec<f64> = (0..layout.n_atoms)
         .map(|atom| masses[atom * layout.spatial])
         .collect();
@@ -2847,7 +2851,9 @@ fn rigid_shifted_root(
     for r in 0..n {
         project(&mut a[r * n..(r + 1) * n], rigid);
     }
-    let shift = a.iter().fold(0.0_f64, |sum, v| sum.hypot(*v));
+    let shift = a
+        .iter()
+        .fold(0.0_f64, |sum, v| rgsafemath_core::hypot_certified(sum, *v));
     for q in rigid {
         for r in 0..n {
             for c in 0..n {
@@ -7456,13 +7462,13 @@ fn spectrum_condition_number(values: &[f64]) -> Result<f64, SiError> {
     // `max/min` overflows to `+∞` when both eigenvalues are finite. The ratio
     // is formed in logs, and a non-finite result is a typed refusal: an
     // accepted rate must not carry a non-finite condition diagnostic.
-    let log_ratio = max_abs.ln() - min_abs.ln();
+    let log_ratio = rgsafemath_core::ln_certified(max_abs) - rgsafemath_core::ln_certified(min_abs);
     if !log_ratio.is_finite() {
         return Err(SiError::runtime(
             "the reduced cosine Hessian condition number overflowed",
         ));
     }
-    let ratio = log_ratio.exp();
+    let ratio = rgsafemath_core::exp_certified(log_ratio);
     if !ratio.is_finite() {
         return Err(SiError::runtime(
             "the reduced cosine Hessian condition number overflowed",
@@ -8295,7 +8301,7 @@ fn saddle_spectrum_bar(values: &[f64], enclosure: f64, beta: f64) -> Result<f64,
             ));
         }
         let root = low.sqrt();
-        bar += enclosure * beta / (4.0 * root * (0.5 * beta * root).tanh());
+        bar += enclosure * beta / (4.0 * root * rgsafemath_core::tanh_certified(0.5 * beta * root));
     }
     let bar = bar * (1.0 + rounding_gamma(8 * sorted.len() + 8)?);
     if !bar.is_finite() {
@@ -8323,7 +8329,7 @@ fn saddle_spread(
         .filter(|(value, _)| **value > 0.0)
         .map(|(value, vector)| {
             let root = value.sqrt();
-            let slope = beta / (4.0 * root * (0.5 * beta * root).tanh());
+            let slope = beta / (4.0 * root * rgsafemath_core::tanh_certified(0.5 * beta * root));
             let cartesian = vector.iter().zip(masses).map(|(v, m)| v / m.sqrt());
             (slope, cartesian.collect())
         })
@@ -8350,7 +8356,7 @@ fn null_direction(map: ChirpMap, k_count: usize, mode: &[f64]) -> Result<Vec<f64
     let grid = ChirpGrid::new(map, 2.0 * PI, m)?;
     let mut samples = vec![0.0; grid.nodes() * d];
     for t in 0..grid.nodes() {
-        let c = grid.tau[t].cos();
+        let c = rgsafemath_core::cos_certified(grid.tau[t]);
         for a in 0..d {
             samples[t * d + a] = c * mode[a];
         }
@@ -10237,7 +10243,10 @@ fn correct_seeded_orbit<P: Pes>(
         return Err(SiError::runtime("the saddle has no unstable curvature"));
     }
     let omega_b = (-lowest).sqrt();
-    if beta.ln().partial_cmp(&(2.0 * PI / omega_b).ln()) != Some(std::cmp::Ordering::Greater) {
+    if rgsafemath_core::ln_certified(beta)
+        .partial_cmp(&rgsafemath_core::ln_certified(2.0 * PI / omega_b))
+        != Some(std::cmp::Ordering::Greater)
+    {
         return Err(SiError::value("the target beta is not below the crossover"));
     }
     let _ = molecular_ts_axes(system.x_ts, system.masses, molecular_axes(pes, system)?)?;
@@ -10273,12 +10282,12 @@ fn correct_seeded_orbit<P: Pes>(
     let mut point = Point {
         coeff: coeff.to_vec(),
         k_count,
-        lam: seed_beta.ln(),
+        lam: rgsafemath_core::ln_certified(seed_beta),
         map,
         beta_exact: None,
     };
     let target = machine.residual_limit(tol, point.coeff.len());
-    let delta_lam = beta.ln() - point.lam;
+    let delta_lam = rgsafemath_core::ln_certified(beta) - point.lam;
     if delta_lam != 0.0 {
         let local = machine.local(&point)?;
         let pre = machine.precond(&local, point.k_count)?;
@@ -10301,7 +10310,7 @@ fn correct_seeded_orbit<P: Pes>(
         for (coefficient, tangent) in point.coeff.iter_mut().zip(delta_coeff) {
             *coefficient += delta_lam * tangent;
         }
-        point.lam = beta.ln();
+        point.lam = rgsafemath_core::ln_certified(beta);
         machine.solve_guess = Some(tangent);
     }
     let step = if delta_lam == 0.0 {
@@ -10396,7 +10405,7 @@ fn correct_seeded_orbit<P: Pes>(
     let final_point = Point {
         coeff,
         k_count,
-        lam: beta.ln(),
+        lam: rgsafemath_core::ln_certified(beta),
         map: corrected.local.grid.map,
         beta_exact: None,
     };
@@ -11635,7 +11644,7 @@ fn asymptotic_overlap_step(
             "the asymptotic overlap is not a finite step in beta",
         ));
     }
-    let progress = -2.0 * (-overlap).exp_m1() / (omega_tail * beta_from);
+    let progress = -2.0 * rgsafemath_core::expm1_certified(-overlap) / (omega_tail * beta_from);
     if !progress.is_finite() {
         return Err(SiError::runtime(
             "the asymptotic continuation distance is not finite",
@@ -11727,14 +11736,14 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         omega_b,
         motion,
     )?;
-    let lam_c = (2.0 * PI / omega_b).ln();
-    let lam_target = beta.ln();
+    let lam_c = rgsafemath_core::ln_certified(2.0 * PI / omega_b);
+    let lam_target = rgsafemath_core::ln_certified(beta);
     if lam_target.partial_cmp(&lam_c) != Some(std::cmp::Ordering::Greater) {
         return Err(SiError::value(
             "the asymptotic ladder target is not below the crossover",
         ));
     }
-    let lam_seed = seed_beta.ln();
+    let lam_seed = rgsafemath_core::ln_certified(seed_beta);
     let delta_lam = lam_target - lam_seed;
     if delta_lam.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return Err(SiError::value(
@@ -11809,11 +11818,15 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         let delta_coeff = machine.scaled(&tangent, point.k_count);
         let last = stage == stages;
         let stage_lam = if last {
-            beta.ln()
+            rgsafemath_core::ln_certified(beta)
         } else {
             lam_seed + stage as f64 * delta_lam / stages as f64
         };
-        let beta_to = if last { beta } else { stage_lam.exp() };
+        let beta_to = if last {
+            beta
+        } else {
+            rgsafemath_core::exp_certified(stage_lam)
+        };
         asymptotic_overlap_step(
             &mut point.coeff,
             &delta_coeff,
@@ -12066,12 +12079,12 @@ fn cold_ln_kappa_tangent<P: Pes>(
         return Err(SiError::runtime("the saddle has no unstable curvature"));
     }
     let omega_b = (-lowest).sqrt();
-    let lam_c = (2.0 * PI / omega_b).ln();
-    let lam_target = beta.ln();
+    let lam_c = rgsafemath_core::ln_certified(2.0 * PI / omega_b);
+    let lam_target = rgsafemath_core::ln_certified(beta);
     if lam_target.partial_cmp(&lam_c) != Some(std::cmp::Ordering::Greater) {
         return Err(SiError::value(format!(
             "β {beta:.6e} is not below the crossover {:.6e}; the saddle is the only orbit",
-            lam_c.exp()
+            rgsafemath_core::exp_certified(lam_c)
         )));
     }
     pes.set_phase(Phase::Orbit);
@@ -12126,7 +12139,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         let mut point = Point {
             coeff: seed.coeff.clone(),
             k_count: seed.k_count,
-            lam: seed_beta.ln(),
+            lam: rgsafemath_core::ln_certified(seed_beta),
             map,
             beta_exact: None,
         };
@@ -12393,7 +12406,7 @@ pub(super) fn opening_map(options: &ColdOptions) -> Result<ChirpMap, SiError> {
     ChirpMap::from_parts(
         options.map == ColdMap::Plain,
         0.5 * PI,
-        (2.0 * PI / 3.0).sin(),
+        rgsafemath_core::sin_certified(2.0 * PI / 3.0),
         options.amplitude,
         options.amplitude_coefficient,
     )
@@ -12687,7 +12700,7 @@ fn march_to<P: Pes>(
     // after the march, and a target below the action's rounding makes every
     // tighter basis a longer solve of a rate that will be refused.
     if matches!(stop, MarchStop::Fixed) {
-        let rate_beta = lam_target.exp();
+        let rate_beta = rgsafemath_core::exp_certified(lam_target);
         let nodes = ChirpGrid::new(point.map, rate_beta, dealias_m(point.k_count))?.nodes();
         if let Some(floor) =
             action_rounding_floor(point.k_count, nodes, rate_beta, machine.system.e_ts)
@@ -13235,7 +13248,7 @@ fn crossover<P: Pes>(pes: &mut P, system: &ColdSystem<'_>) -> Result<Crossover, 
         return Err(SiError::runtime("the saddle has no unstable curvature"));
     }
     let omega_b = (-lowest).sqrt();
-    let lam_c = (2.0 * PI / omega_b).ln();
+    let lam_c = rgsafemath_core::ln_certified(2.0 * PI / omega_b);
     Ok(Crossover {
         saddle,
         at,
@@ -13350,12 +13363,12 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         Ok(crossover) => crossover,
         Err(error) => return Err(refuse(error, linear)),
     };
-    let lam_target = beta.ln();
+    let lam_target = rgsafemath_core::ln_certified(beta);
     if !(lam_target > lam_c) {
         return Err(refuse(
             SiError::value(format!(
                 "β {beta:.6e} is not below the crossover {:.6e}; the saddle is the only orbit",
-                lam_c.exp()
+                rgsafemath_core::exp_certified(lam_c)
             )),
             linear,
         ));
@@ -15677,7 +15690,8 @@ fn finish_with_hill<P: Pes>(
     let (det_bar, noise_bar) = match pes.product_noise() {
         Some(size) => {
             let spread = saddle_spread(&saddle.values, &saddle.vectors, masses, beta)?;
-            let noise = noise_bar.hypot(sector_det::NOISE_ROOM * size * spread);
+            let noise =
+                rgsafemath_core::hypot_certified(noise_bar, sector_det::NOISE_ROOM * size * spread);
             sector_det::within_noise_limit(det_levels, noise, sector_options.noise_limit())?;
             (det_bar + (noise - noise_bar), noise)
         }
@@ -16037,7 +16051,8 @@ fn cosine_series(
 fn half_period_angle(beta: f64, tau: f64) -> f64 {
     let theta = 2.0 * PI / beta * tau;
     let end = theta.clamp(0.0, PI);
-    if (theta - end).abs() <= (4.0 + beta.ln().abs()) * f64::EPSILON * PI {
+    if (theta - end).abs() <= (4.0 + rgsafemath_core::ln_certified(beta).abs()) * f64::EPSILON * PI
+    {
         end
     } else {
         theta
@@ -16292,7 +16307,8 @@ fn certify_cold_bar(
         if lam > 0.0 {
             let w = lam.sqrt();
             let u = 0.5 * beta * w;
-            let coth = (1.0 + (-2.0 * u).exp()) / -((-2.0 * u).exp_m1());
+            let coth = (1.0 + rgsafemath_core::exp_certified(-2.0 * u))
+                / -(rgsafemath_core::expm1_certified(-2.0 * u));
             let term = (beta / (4.0 * w)) * coth * saddle_round;
             saddle_roundoff = crate::bound::add_bar(saddle_roundoff, crate::bound::widen_bar(term));
         }
@@ -17281,7 +17297,7 @@ fn read_dtn_record(inp: &mut Get<'_>, bounds: bool) -> Result<DtnDet, SiError> {
     } else {
         let mut log_abs = 0.0;
         for _ in 0..get_usize(inp)? {
-            log_abs += inp.f64()?.abs().ln();
+            log_abs += rgsafemath_core::ln_certified(inp.f64()?.abs());
         }
         log_abs
     };
@@ -24338,7 +24354,8 @@ pub(crate) mod tests {
                 dirichlet_curvature_error: 0.0,
                 neumann_curvature_error: 0.0,
                 dirichlet_schur: vec![0.5, -0.25],
-                gauged_schur_ln: 0.125_f64.ln() + 2.0_f64.ln(),
+                gauged_schur_ln: rgsafemath_core::ln_certified(0.125_f64)
+                    + rgsafemath_core::ln_certified(2.0_f64),
             },
         };
         match rows.as_slice() {
@@ -27779,7 +27796,7 @@ pub(crate) mod tests {
         let point = Point {
             coeff,
             k_count: times * k_count,
-            lam: from.lam + (times as f64).ln(),
+            lam: from.lam + rgsafemath_core::ln_certified(times as f64),
             map,
             beta_exact: None,
         };
@@ -28461,7 +28478,7 @@ pub(crate) mod tests {
             coeff: vec![1.0, 15.0, 0.0, 0.0, 0.0, 0.0],
             k_count: 3,
             lam: 0.0,
-            map: ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?,
+            map: ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?,
             beta_exact: None,
         };
         let two_mode_local = two_mode_machine.local(&two_mode_start)?;
@@ -28977,7 +28994,7 @@ pub(crate) mod tests {
         };
         let k_count = 3usize;
         let n = k_count * masses.len();
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let coeff = vec![0.0; n];
         let from = Point {
             coeff: coeff.clone(),
@@ -29185,7 +29202,7 @@ pub(crate) mod tests {
             molecule: false,
             periodic: false,
         };
-        let target = (1.0 / (spectral::KB_DEFAULT * 100.0)).ln();
+        let target = rgsafemath_core::ln_certified(1.0 / (spectral::KB_DEFAULT * 100.0));
         let orbit = cold_orbit(
             &mut well,
             &system,
@@ -29280,7 +29297,7 @@ pub(crate) mod tests {
         fn jet(&self, x: f64) -> [f64; 5] {
             let u = x / self.width;
             let q = self.quartic;
-            let value = (-u * u - q * u.powi(4)).exp();
+            let value = rgsafemath_core::exp_certified(-u * u - q * u.powi(4));
             // Derivatives of the exponent.
             let one = -2.0 * u - 4.0 * q * u.powi(3);
             let two = -2.0 - 12.0 * q * u * u;
@@ -29726,7 +29743,7 @@ pub(crate) mod tests {
             &model,
             model.log_inertia,
         )?;
-        let expected = (model.rotations() as f64) * scale.ln();
+        let expected = (model.rotations() as f64) * rgsafemath_core::ln_certified(scale);
         assert!(
             (piece.value - expected).abs() <= piece.bar,
             "linear value {} expected {expected} bar {}",
@@ -29779,7 +29796,7 @@ pub(crate) mod tests {
             transition_log,
         )?;
         assert_eq!(piece.value.to_bits(), legacy.to_bits());
-        let expected = (model.rotations() as f64) * scale.ln();
+        let expected = (model.rotations() as f64) * rgsafemath_core::ln_certified(scale);
         assert!(
             (piece.value - expected).abs() <= piece.bar,
             "nonlinear value {} expected {expected} bar {}",
@@ -30097,10 +30114,13 @@ pub(crate) mod tests {
             for matrix_bar in [1.0e-3, 0.0] {
                 let model = rotor_model_from_inertia(&tensor, matrix_bar, kind)?;
                 let eigen_bar = matrix_bar + rounding_gamma(90)? * 2.0 * frob;
-                let log_inertia: f64 = moments[first..].iter().map(|m| m.ln()).sum();
+                let log_inertia: f64 = moments[first..]
+                    .iter()
+                    .map(|m| rgsafemath_core::ln_certified(*m))
+                    .sum();
                 let log_bar: f64 = moments[first..]
                     .iter()
-                    .map(|m| -(-eigen_bar / m).ln_1p())
+                    .map(|m| -rgsafemath_core::ln1p_certified(-eigen_bar / m))
                     .sum();
                 let log_bar =
                     log_bar + rounding_gamma(2 * (3 - first) + 1)? * (log_inertia + log_bar);
@@ -30135,7 +30155,7 @@ pub(crate) mod tests {
         let averaged = rotor_model_from_inertia(&wide, 0.0, RotorKind::Linear)?;
         let piece = rotational_piece(&wide, 0.0, RotorKind::Linear, &linear, f64::NAN)?;
         let reference = 0.5 * (averaged.log_inertia - linear.log_inertia);
-        assert!(close(piece.value, 2.0_f64.ln()));
+        assert!(close(piece.value, rgsafemath_core::ln_certified(2.0_f64)));
         assert!(close(
             piece.bar,
             0.5 * (averaged.log_bar + linear.log_bar)
@@ -31619,7 +31639,7 @@ pub(crate) mod tests {
             coeff,
             k_count,
             lam: 0.0,
-            map: ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?,
+            map: ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?,
             beta_exact: None,
         };
         let mut asked = Vec::new();
@@ -34614,7 +34634,7 @@ pub(crate) mod tests {
         assert_eq!(coeff, [0.0, 1.0]);
         asymptotic_overlap_step(&mut coeff, &direction, 1.0, 1.0, 2.0)
             .expect("a finite overlap must advance");
-        let progress = -2.0 * (-0.5_f64).exp_m1();
+        let progress = -2.0 * rgsafemath_core::expm1_certified(-0.5_f64);
         assert_eq!(coeff[0].to_bits(), progress.to_bits());
         assert_eq!(coeff[1].to_bits(), (1.0 - progress).to_bits());
     }
@@ -36749,7 +36769,7 @@ pub(crate) mod tests {
         assert_eq!(index(on_half(&|_| -2.0)?), None, "two are negative");
         assert_eq!(index(on_half(&|_| 0.5)?), None, "none is negative");
         assert_eq!(index(on_half(&|_| -1.0)?), None, "one is zero");
-        let bent = |phase: f64| -0.5 + 3.0 * (6.0 * phase).cos();
+        let bent = |phase: f64| -0.5 + 3.0 * rgsafemath_core::cos_certified(6.0 * phase);
         assert_eq!(index(on_half(&bent)?), None, "the sixth cosine moves it");
         Ok(())
     }
@@ -36949,7 +36969,7 @@ pub(crate) mod tests {
             h: [1.0, 0.0, 0.0, soft],
         };
         let masses = [1.0, 1.0];
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let k_count = 1usize;
         let grid = ChirpGrid::new(map, 1.0, dealias_m(k_count))?;
         let nodes = grid.nodes();
@@ -36959,7 +36979,7 @@ pub(crate) mod tests {
             coeff: vec![0.0; k_count * masses.len()],
             k_count,
             lam: 0.0,
-            map: ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?,
+            map: ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?,
             beta_exact: None,
         };
         let local = Local {
@@ -37049,7 +37069,7 @@ pub(crate) mod tests {
             shorten_overshoot: false,
             trace: None,
         };
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let point = Point {
             coeff: vec![0.0; 6],
             k_count: 3,
@@ -37968,9 +37988,9 @@ pub(crate) mod tests {
     #[test]
     fn a_length_needs_no_root_of_the_preconditioner() -> Result<(), SiError> {
         let (k_count, d) = (24, 3);
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let grid = ChirpGrid::new(map, 90.0, 2 * k_count)?;
-        let (sin, cos) = 0.7_f64.sin_cos();
+        let (sin, cos) = rgsafemath_core::sincos_certified(0.7_f64);
         let mut saddle = SaddleModes {
             mode: vec![cos, sin, 0.0],
             values: vec![-0.02, 0.3],
@@ -37979,7 +37999,7 @@ pub(crate) mod tests {
             enclosure: None,
         };
         let v: Vec<f64> = (0..k_count * d)
-            .map(|i| (1.7 * i as f64).sin() / (1 + i / d) as f64)
+            .map(|i| rgsafemath_core::sin_certified(1.7 * i as f64) / (1 + i / d) as f64)
             .collect();
         let mut lengths = vec![];
         for rigid in [true, false] {
@@ -38138,7 +38158,7 @@ pub(crate) mod tests {
         let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
         let k_count = 4usize;
         let d = 2usize;
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let grid = ChirpGrid::new(map, 1.0, dealias_m(k_count))?;
         let mut coeff = vec![0.0; k_count * d];
         coeff[d] = 0.1;
@@ -38226,10 +38246,10 @@ pub(crate) mod tests {
             }
         }
         let omega_b = (-saddle.values[at]).sqrt();
-        let lam_c = (2.0 * PI / omega_b).ln();
+        let lam_c = rgsafemath_core::ln_certified(2.0 * PI / omega_b);
         let k0 = 6usize;
         let d = masses.len();
-        let map0 = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map0 = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let point = Point {
             coeff: lift(&x_ts, 1, d, k0),
             k_count: k0,
@@ -38582,10 +38602,10 @@ pub(crate) mod tests {
             }
         }
         let omega_b = (-saddle.values[at]).sqrt();
-        let lam_c = (2.0 * PI / omega_b).ln();
+        let lam_c = rgsafemath_core::ln_certified(2.0 * PI / omega_b);
         let k0 = 6usize;
         let d = masses.len();
-        let map0 = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map0 = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let point = Point {
             coeff: lift(&x_ts, 1, d, k0),
             k_count: k0,
@@ -38870,10 +38890,10 @@ pub(crate) mod tests {
             }
         }
         let omega_b = (-saddle.values[at]).sqrt();
-        let lam_c = (2.0 * PI / omega_b).ln();
+        let lam_c = rgsafemath_core::ln_certified(2.0 * PI / omega_b);
         let k0 = 6usize;
         let d = masses.len();
-        let map0 = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map0 = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let saddle_point = Point {
             coeff: lift(&x_ts, 1, d, k0),
             k_count: k0,
@@ -39101,7 +39121,8 @@ pub(crate) mod tests {
         fn jet(&self, x: f64) -> [f64; 5] {
             let u = x / self.width;
             let (p, s) = (self.quartic, self.skew);
-            let value = self.height * (-u * u - p * u.powi(4) + s * u.powi(3)).exp();
+            let value = self.height
+                * rgsafemath_core::exp_certified(-u * u - p * u.powi(4) + s * u.powi(3));
             // Derivatives of the exponent.
             let a = -2.0 * u - 4.0 * p * u.powi(3) + 3.0 * s * u * u;
             let b = -2.0 - 12.0 * p * u * u + 6.0 * s * u;
@@ -39162,12 +39183,12 @@ pub(crate) mod tests {
 
     impl TurnedBarrier {
         fn into_valley(&self, q: &[f64]) -> [f64; 2] {
-            let (sin, cos) = self.angle.sin_cos();
+            let (sin, cos) = rgsafemath_core::sincos_certified(self.angle);
             [cos * q[0] + sin * q[1], cos * q[1] - sin * q[0]]
         }
 
         fn out_of_valley(&self, q: [f64; 2]) -> [f64; 2] {
-            let (sin, cos) = self.angle.sin_cos();
+            let (sin, cos) = rgsafemath_core::sincos_certified(self.angle);
             [cos * q[0] - sin * q[1], sin * q[0] + cos * q[1]]
         }
 
@@ -39450,7 +39471,12 @@ pub(crate) mod tests {
             let (omega, half) = (2.0 * PI / beta, 0.5 * beta);
             for panels in [12, 24, 96] {
                 // The orbit is solved at the logarithm of the period.
-                let last = ChirpGrid::new(map, beta.ln().exp(), panels)?.tau[panels];
+                let last = ChirpGrid::new(
+                    map,
+                    rgsafemath_core::exp_certified(rgsafemath_core::ln_certified(beta)),
+                    panels,
+                )?
+                .tau[panels];
                 for (tau, end) in [(half - last, 0.0), (last, PI)] {
                     refused_by_the_map += usize::from(map.forward(omega * tau).is_err());
                     let phi = map.forward(half_period_angle(beta, tau))?;
@@ -39540,7 +39566,7 @@ pub(crate) mod tests {
         let x_ts = vec![-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0];
         let transition = rotor_model(&x_ts, &masses)?;
         let k_count = 3usize;
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let beta = 2.0 * PI + 0.5;
         let grid = ChirpGrid::new(map, beta, dealias_m(k_count))?;
         let mut coeff = vec![0.0; k_count * 9];
@@ -39574,14 +39600,14 @@ pub(crate) mod tests {
         let masses = vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0];
         let x_ts = vec![-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         let transition = rotor_model(&x_ts, &masses)?;
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let beta = 2.0 * PI + 0.5;
         let grid = ChirpGrid::new(map, beta, dealias_m(3))?;
         let straight = x_ts.repeat(grid.nodes());
         let bent = |by: f64| {
             let mut path = straight.clone();
             for (at, frame) in path.chunks_exact_mut(9).enumerate() {
-                frame[4] += by * (at as f64).sin();
+                frame[4] += by * rgsafemath_core::sin_certified(at as f64);
             }
             path
         };
@@ -39611,7 +39637,7 @@ pub(crate) mod tests {
         let masses = vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0];
         let x_ts = vec![-1.0, 0.0, 0.0, 0.0, 0.1, 0.0, 1.0, 0.0, 0.0];
         let transition = rotor_model(&x_ts, &masses)?;
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let beta = 2.0 * PI + 0.5;
         let grid = ChirpGrid::new(map, beta, dealias_m(3))?;
         let orbit = |by: f64| {
@@ -39678,7 +39704,7 @@ pub(crate) mod tests {
         let x_ts = vec![-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.3, 0.0, 0.0];
         let frame = [-1.1, 0.0, 0.0, 0.05, 0.0, 0.0, 1.2, 0.0, 0.0];
         let transition = rotor_model(&x_ts, &masses)?;
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let beta = 2.0 * PI + 0.5;
         let half = 0.5 * beta;
         let grid = ChirpGrid::new(map, beta, dealias_m(3))?;
@@ -39864,10 +39890,10 @@ pub(crate) mod tests {
             }
         }
         let omega_b = (-saddle.values[at]).sqrt();
-        let lam_c = (2.0 * PI / omega_b).ln();
+        let lam_c = rgsafemath_core::ln_certified(2.0 * PI / omega_b);
         let k0 = 6usize;
         let d = masses.len();
-        let map0 = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map0 = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let point = Point {
             coeff: lift(&x_ts, 1, d, k0),
             k_count: k0,
@@ -40058,7 +40084,8 @@ pub(crate) mod tests {
             lam_c,
         } = crossover(&mut well, &system)?;
         well.set_phase(Phase::Orbit);
-        let lam_at = |kelvin: f64| (1.0 / (spectral::KB_DEFAULT * kelvin)).ln();
+        let lam_at =
+            |kelvin: f64| rgsafemath_core::ln_certified(1.0 / (spectral::KB_DEFAULT * kelvin));
         let lam_target = lam_at(150.0);
         let k0 = native_cosines(ColdOptions::default().minimum_cosines, masses.len())?;
         let d = masses.len();
@@ -40144,7 +40171,7 @@ pub(crate) mod tests {
     }
 
     fn lam_past_crossover(omega_b: f64) -> f64 {
-        (2.0 * PI / omega_b).ln() + 1.0
+        rgsafemath_core::ln_certified(2.0 * PI / omega_b) + 1.0
     }
 
     /// A constraint row much larger than the orbit residual. The linear solve
@@ -40507,7 +40534,7 @@ pub(crate) mod tests {
         };
         let k_count = 3usize;
         let n = k_count * masses.len();
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let grid = ChirpGrid::new(map, 3.0, dealias_m(k_count))?;
         let coeff: Vec<f64> = (0..n)
             .map(|i| 0.1 * (((i * 5 + 2) % 7) as f64 - 3.0))
@@ -40668,7 +40695,7 @@ pub(crate) mod tests {
         let masses = [1.0, 2.0];
         let (k_count, d) = (5usize, 2usize);
         let n = k_count * d;
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let grid = ChirpGrid::new(map, 3.0, dealias_m(k_count))?;
         let coeff: Vec<f64> = (0..n)
             .map(|i| 0.3 * (((i * 7 + 3) % 11) as f64 / 11.0 - 0.4))
@@ -40770,7 +40797,7 @@ pub(crate) mod tests {
         let masses = [1.0, 2.0];
         let heavier = [1.5, 2.0];
         let d = masses.len();
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let mut pes = Bowl;
         let mut counter = CallCounter::default();
         let anchors = vec![crate::bordered::Anchor {
@@ -41486,7 +41513,8 @@ pub(crate) mod tests {
             molecule: false,
             periodic: false,
         };
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin()).expect("map");
+        let map =
+            ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0)).expect("map");
         let grid = ChirpGrid::new(map, 4.0, dealias_m(3)).expect("grid");
         let orbit = ColdOrbit {
             saddle: SaddleModes {
@@ -41500,7 +41528,7 @@ pub(crate) mod tests {
             point: Point {
                 coeff: vec![0.0; 3],
                 k_count: 3,
-                lam: 4.0_f64.ln(),
+                lam: rgsafemath_core::ln_certified(4.0_f64),
                 map,
                 beta_exact: None,
             },
@@ -41735,7 +41763,7 @@ pub(crate) mod tests {
         let beta = 7.0;
         let omega = 2.0 * PI / beta;
         for map in [
-            ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?,
+            ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?,
             ChirpMap::new(1.2, 0.45)?,
         ] {
             for tau in [0.4, 1.3, 2.9] {
@@ -41931,10 +41959,10 @@ pub(crate) mod tests {
             }
         }
         let omega_b = (-saddle.values[at]).sqrt();
-        let lam_c = (2.0 * PI / omega_b).ln();
+        let lam_c = rgsafemath_core::ln_certified(2.0 * PI / omega_b);
         let k0 = 6usize;
         let d = masses.len();
-        let map0 = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map0 = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let point = Point {
             coeff: lift(&x_ts, 1, d, k0),
             k_count: k0,
@@ -42247,17 +42275,22 @@ pub(crate) mod tests {
 
         fn new() -> Self {
             let half_span = 3.0_f64;
-            let morse = (-Self::MORSE_ALPHA * (half_span - Self::EQUILIBRIUM)).exp();
+            let morse = rgsafemath_core::exp_certified(
+                -Self::MORSE_ALPHA * (half_span - Self::EQUILIBRIUM),
+            );
             let slope = 2.0 * Self::DISSOCIATION * Self::MORSE_ALPHA * morse * (1.0 - morse);
             Self {
-                repulsion_scale: slope * (2.0 * Self::REPULSION_DECAY * half_span).exp()
+                repulsion_scale: slope
+                    * rgsafemath_core::exp_certified(2.0 * Self::REPULSION_DECAY * half_span)
                     / Self::REPULSION_DECAY,
             }
         }
 
         fn pair_derivatives(&self, kind: usize, distance: f64) -> (f64, f64, f64) {
             if kind < 2 {
-                let morse = (-Self::MORSE_ALPHA * (distance - Self::EQUILIBRIUM)).exp();
+                let morse = rgsafemath_core::exp_certified(
+                    -Self::MORSE_ALPHA * (distance - Self::EQUILIBRIUM),
+                );
                 (
                     Self::DISSOCIATION * (1.0 - morse) * (1.0 - morse),
                     2.0 * Self::DISSOCIATION * Self::MORSE_ALPHA * morse * (1.0 - morse),
@@ -42268,7 +42301,8 @@ pub(crate) mod tests {
                         * (2.0 * morse - 1.0),
                 )
             } else {
-                let repulsion = self.repulsion_scale * (-Self::REPULSION_DECAY * distance).exp();
+                let repulsion = self.repulsion_scale
+                    * rgsafemath_core::exp_certified(-Self::REPULSION_DECAY * distance);
                 (
                     repulsion,
                     -Self::REPULSION_DECAY * repulsion,
@@ -42373,7 +42407,7 @@ pub(crate) mod tests {
         let half_span = 3.0_f64;
         let x_ts = vec![-half_span, 0.0, 0.0, 0.0, 0.0, 0.0, half_span, 0.0, 0.0];
         let expected_moment = 2.0 * heavy * half_span * half_span;
-        let expected_log_inertia = 2.0 * expected_moment.ln();
+        let expected_log_inertia = 2.0 * rgsafemath_core::ln_certified(expected_moment);
 
         let model = rotor_model(&x_ts, &masses)?;
         assert_eq!(model.kind, RotorKind::Linear);
@@ -42487,7 +42521,10 @@ pub(crate) mod tests {
         };
         let axis = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
         let angle = 0.7_f64;
-        let (cos_a, sin_a) = (angle.cos(), angle.sin());
+        let (cos_a, sin_a) = (
+            rgsafemath_core::cos_certified(angle),
+            rgsafemath_core::sin_certified(angle),
+        );
         let rotate = |point: [f64; 3]| -> [f64; 3] {
             let proj = axis[0] * point[0] + axis[1] * point[1] + axis[2] * point[2];
             let cross = [
@@ -42912,11 +42949,12 @@ pub(crate) mod tests {
                 for g in 0..n_geom {
                     let x = &xs[g * n_dof..(g + 1) * n_dof];
                     let rel = [x[3] - x[0] - 1.0, x[4] - x[1], x[5] - x[2]];
-                    let c = (rel[0] / A).cosh();
+                    let c = rgsafemath_core::cosh_certified(rel[0] / A);
                     let e = VB / (c * c) + 0.5 * k * (rel[1] * rel[1] + rel[2] * rel[2]);
                     energy.push(e);
                     if deriv >= 1 {
-                        let gx = -2.0 * VB * (rel[0] / A).tanh() / (A * c * c);
+                        let gx =
+                            -2.0 * VB * rgsafemath_core::tanh_certified(rel[0] / A) / (A * c * c);
                         let gy = k * rel[1];
                         let gz = k * rel[2];
                         gradient.extend([-gx, -gy, -gz, gx, gy, gz]);
@@ -42937,8 +42975,8 @@ pub(crate) mod tests {
                 let k = M * OMEGA * OMEGA;
                 let rel = [x[3] - x[0] - 1.0, x[4] - x[1], x[5] - x[2]];
                 let dv = [v[3] - v[0], v[4] - v[1], v[5] - v[2]];
-                let t = (rel[0] / A).tanh();
-                let c = (rel[0] / A).cosh();
+                let t = rgsafemath_core::tanh_certified(rel[0] / A);
+                let c = rgsafemath_core::cosh_certified(rel[0] / A);
                 let cx = 2.0 * VB / (A * A * c * c) * (3.0 * t * t - 1.0) * dv[0];
                 let cy = k * dv[1];
                 let cz = k * dv[2];
@@ -42957,7 +42995,7 @@ pub(crate) mod tests {
         };
         let rigid = system_rigid_modes(&system)?;
         assert_eq!((rigid.translations, rigid.rotations), (3, 0));
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let grid = ChirpGrid::new(map, 2.0, 4)?;
         let saddle = SaddleModes {
             mode: vec![1.0],
@@ -43147,9 +43185,10 @@ pub(crate) mod tests {
                 let mut gradient = Vec::new();
                 for g in 0..n_geom {
                     let x = &xs[g * n_dof..(g + 1) * n_dof];
-                    let c = (x[0] / A).cosh();
+                    let c = rgsafemath_core::cosh_certified(x[0] / A);
                     let mut e = VB / (c * c);
-                    let mut grad = vec![-2.0 * VB * (x[0] / A).tanh() / (A * c * c)];
+                    let mut grad =
+                        vec![-2.0 * VB * rgsafemath_core::tanh_certified(x[0] / A) / (A * c * c)];
                     for (i, w) in self.omegas.iter().enumerate() {
                         let k = M * w * w;
                         e += 0.5 * k * x[i + 1] * x[i + 1];
@@ -43172,8 +43211,8 @@ pub(crate) mod tests {
             }
 
             fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-                let t = (x[0] / A).tanh();
-                let c = (x[0] / A).cosh();
+                let t = rgsafemath_core::tanh_certified(x[0] / A);
+                let c = rgsafemath_core::cosh_certified(x[0] / A);
                 let curv = 2.0 * VB / (A * A * c * c) * (3.0 * t * t - 1.0);
                 let mut out = vec![curv * v[0]];
                 for (i, w) in self.omegas.iter().enumerate() {
@@ -43225,7 +43264,7 @@ pub(crate) mod tests {
         let beta = 4.0;
         let map = ChirpMap::new(
             0.5 * std::f64::consts::PI,
-            (2.0 * std::f64::consts::PI / 3.0).sin(),
+            rgsafemath_core::sin_certified(2.0 * std::f64::consts::PI / 3.0),
         )
         .expect("chirp map");
         let coarse = ChirpGrid::new(map, beta, 8).expect("coarse grid");
@@ -43254,7 +43293,12 @@ pub(crate) mod tests {
     fn spectrum_condition_number_refuses_a_non_finite_ratio() {
         let finite = spectrum_condition_number(&[-1.0e-10, 1.0e10]).expect("a representable ratio");
         assert!(finite.is_finite());
-        assert!((finite.ln() - 20.0 * 10.0_f64.ln()).abs() < 1e-8);
+        assert!(
+            (rgsafemath_core::ln_certified(finite)
+                - 20.0 * rgsafemath_core::ln_certified(10.0_f64))
+            .abs()
+                < 1e-8
+        );
         assert!((1.0e200_f64 / 1.0e-200).is_infinite());
         let lost = "the reduced cosine Hessian lost a nonzero eigenvalue";
         assert_eq!(
@@ -43330,7 +43374,8 @@ pub(crate) mod tests {
         .expect_err("a sector flag reaches the log-domain refusal");
         assert_eq!(from_sector.to_string(), from_estimate.to_string());
 
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin()).expect("map");
+        let map =
+            ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0)).expect("map");
         let grid = ChirpGrid::new(map, 4.0, dealias_m(3)).expect("grid");
         let orbit = ColdOrbit {
             saddle: SaddleModes {
@@ -43345,7 +43390,7 @@ pub(crate) mod tests {
             point: Point {
                 coeff: vec![0.0; 3],
                 k_count: 3,
-                lam: 4.0_f64.ln(),
+                lam: rgsafemath_core::ln_certified(4.0_f64),
                 map,
                 beta_exact: None,
             },
@@ -43715,7 +43760,11 @@ pub(crate) mod tests {
                 .collect()
         };
         let mut turns = vec![0.0, 0.5, 1.0];
-        turns.extend((0..60).map(|step| 10.0_f64.powf(-16.0 + 0.25 * f64::from(step))));
+        turns.extend(
+            (0..60).map(|step| {
+                rgsafemath_core::pow_certified(10.0_f64, -16.0 + 0.25 * f64::from(step))
+            }),
+        );
         for far in [0.0, 1.0, 97.3, 1234.5] {
             for turn in &turns {
                 let (sin, cos) = f64::sin_cos(*turn);
@@ -43854,7 +43903,7 @@ pub(crate) mod tests {
 
     #[test]
     fn zero_coefficient_resolution_guard_refuses_stalled_continuation() -> Result<(), SiError> {
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let masses = [4.0, 9.0];
         let omega_b = 0.25;
         let lam_c = -0.02;
@@ -44033,7 +44082,7 @@ pub(crate) mod tests {
     /// branch scale or with `ε|λ|` when `λ` is already nonzero.
     #[test]
     fn branch_step_shape_scale_and_lambda_difference() -> Result<(), SiError> {
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let map = ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0))?;
         let point_of = |coeff: Vec<f64>, lam: f64| Point {
             coeff,
             k_count: 1,
@@ -44471,7 +44520,7 @@ pub(crate) mod tests {
             let phi = map.forward(folded)?;
             let expected =
                 map.basis(0, phi, 0) * rate.coeff[0] + map.basis(1, phi, 0) * rate.coeff[1];
-            let plain = rate.coeff[0] + phi.cos() * rate.coeff[1];
+            let plain = rate.coeff[0] + rgsafemath_core::cos_certified(phi) * rate.coeff[1];
             let got = orbit(tau)?;
             if got[0].to_bits() != expected.to_bits() {
                 return Err(SiError::runtime(format!(
@@ -44508,7 +44557,8 @@ pub(crate) mod tests {
                 theta
             };
             let phi = none.forward(folded)?;
-            let expected = plain_rate.coeff[0] + phi.cos() * plain_rate.coeff[1];
+            let expected =
+                plain_rate.coeff[0] + rgsafemath_core::cos_certified(phi) * plain_rate.coeff[1];
             let got = plain_orbit(tau)?;
             if got[0].to_bits() != expected.to_bits() {
                 return Err(SiError::runtime(format!(
@@ -44527,7 +44577,7 @@ pub(crate) mod tests {
         let map = ChirpMap::from_parts(
             false,
             0.5 * PI,
-            (2.0 * PI / 3.0).sin(),
+            rgsafemath_core::sin_certified(2.0 * PI / 3.0),
             AmplitudeMode::Envelope,
             0.5,
         )?;
@@ -44549,7 +44599,7 @@ pub(crate) mod tests {
         let narrow = ChirpMap::from_parts(
             false,
             0.5 * PI,
-            (2.0 * PI / 3.0).sin(),
+            rgsafemath_core::sin_certified(2.0 * PI / 3.0),
             AmplitudeMode::Envelope,
             -0.5,
         )?;
@@ -47212,7 +47262,7 @@ pub(crate) mod tests {
                 };
                 let cross = crossover(&mut pes, &system)
                     .unwrap_or_else(|err| panic!("the quartic crossover: {err}"));
-                cross.lam_c.exp() * 2.0
+                rgsafemath_core::exp_certified(cross.lam_c) * 2.0
             };
             let orbit = {
                 let system = ColdSystem {
@@ -47339,7 +47389,8 @@ pub(crate) mod tests {
             if lam > 0.0 {
                 let w = lam.sqrt();
                 let u = 0.5 * beta * w;
-                let coth = (1.0 + (-2.0 * u).exp()) / -((-2.0 * u).exp_m1());
+                let coth = (1.0 + rgsafemath_core::exp_certified(-2.0 * u))
+                    / -(rgsafemath_core::expm1_certified(-2.0 * u));
                 let term = (beta / (4.0 * w)) * coth * saddle_round;
                 saddle_roundoff =
                     crate::bound::add_bar(saddle_roundoff, crate::bound::widen_bar(term));
@@ -47982,8 +48033,11 @@ pub(crate) mod tests {
                         let model = secant.apply(t, &direction)?;
                         for a in 0..d {
                             let scale = (masses[a] * masses[b]).sqrt();
-                            diff = diff.hypot((model[a] - truth[a]) / scale);
-                            norm = norm.hypot(truth[a] / scale);
+                            diff = rgsafemath_core::hypot_certified(
+                                diff,
+                                (model[a] - truth[a]) / scale,
+                            );
+                            norm = rgsafemath_core::hypot_certified(norm, truth[a] / scale);
                         }
                     }
                     block_ratios.push(nodal_model_ratio(diff, norm)?);
@@ -48012,11 +48066,12 @@ pub(crate) mod tests {
                         &v,
                         |t, dx| secant.apply(t, dx),
                     )?;
-                    let diff = truth
+                    let diff = truth.iter().zip(&model).fold(0.0_f64, |s, (a, b)| {
+                        rgsafemath_core::hypot_certified(s, a - b)
+                    });
+                    let norm = truth
                         .iter()
-                        .zip(&model)
-                        .fold(0.0_f64, |s, (a, b)| s.hypot(a - b));
-                    let norm = truth.iter().fold(0.0_f64, |s, a| s.hypot(*a));
+                        .fold(0.0_f64, |s, a| rgsafemath_core::hypot_certified(s, *a));
                     probe_ratios.push(nodal_model_ratio(diff, norm)?);
                 }
                 let matvec_error = supremum_of_nodal_ratios(&probe_ratios)?;
@@ -48164,7 +48219,7 @@ pub(crate) mod tests {
                 omega2.map(|o| o + nu2)
             })
             .filter(|value| *value != 0.0)
-            .map(|value| -(1.0 - spectrum.eta / value.abs()).ln())
+            .map(|value| -rgsafemath_core::ln_certified(1.0 - spectrum.eta / value.abs()))
             .sum();
         assert!(
             spectrum.resolution >= exact,
@@ -48358,7 +48413,8 @@ pub(crate) mod tests {
             Some(modes),
             coupling_tail,
         )?;
-        let analytic = -(2.0 * 0.5_f64.sinh()).ln();
+        let analytic =
+            -rgsafemath_core::ln_certified(2.0 * rgsafemath_core::sinh_certified(0.5_f64));
         assert!(
             (constant_ratio.raw - analytic).abs() < 1.0e-9,
             "constant raw {} analytic {analytic}",
@@ -48366,7 +48422,8 @@ pub(crate) mod tests {
         );
         let mut curved = vec![0.0; nq];
         for (t, sample) in curved.iter_mut().enumerate() {
-            let cosine = (2.0 * crate::spectral::PI * t as f64 / nq as f64).cos();
+            let cosine =
+                rgsafemath_core::cos_certified(2.0 * crate::spectral::PI * t as f64 / nq as f64);
             *sample =
                 -(2.0 * crate::spectral::PI).powi(2) * (1.0 + 0.8 * cosine) / (1.0 + 0.2 * cosine);
         }
@@ -48433,7 +48490,8 @@ pub(crate) mod tests {
         }
         let mut samples = vec![0.0; nq * d * d];
         for t in 0..nq {
-            let cosine = (2.0 * crate::spectral::PI * t as f64 / nq as f64).cos();
+            let cosine =
+                rgsafemath_core::cos_certified(2.0 * crate::spectral::PI * t as f64 / nq as f64);
             let along =
                 -(2.0 * crate::spectral::PI).powi(2) * (1.0 + 0.8 * cosine) / (1.0 + 0.2 * cosine);
             let block = &mut samples[t * d * d..(t + 1) * d * d];
@@ -48519,7 +48577,8 @@ pub(crate) mod tests {
         spread: f64,
         resolution: f64,
     ) -> Result<ColdSecantRate, SiError> {
-        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin()).expect("map");
+        let map =
+            ChirpMap::new(0.5 * PI, rgsafemath_core::sin_certified(2.0 * PI / 3.0)).expect("map");
         let grid = ChirpGrid::new(map, 1.0, 4).expect("grid");
         let system = ColdSystem {
             masses,

@@ -403,7 +403,7 @@ pub(crate) fn coupling_with_temperature<P: Pes>(
                 orbit,
                 held: Held::Nothing,
             };
-            let beta = beta * (-shift).exp();
+            let beta = beta * rgsafemath_core::exp_certified(-shift);
             let mut ring = Loop::new(&mut *pes, system, beta, n, motions, &path, along)?;
             Ok::<f64, SiError>(ring.sum(along)?.0.total())
         };
@@ -1827,10 +1827,10 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
                     beta / 12.0
                 } else if lambda[a] > 0.0 {
                     let w = lambda[a].sqrt();
-                    own * 0.5 / (w * (0.5 * beta * w).tanh())
+                    own * 0.5 / (w * rgsafemath_core::tanh_certified(0.5 * beta * w))
                 } else {
                     let w = (-lambda[a]).sqrt();
-                    -own * 0.5 / (w * (0.5 * beta * w).tan())
+                    -own * 0.5 / (w * rgsafemath_core::tan_certified(0.5 * beta * w))
                 }
             })
             .collect();
@@ -2085,7 +2085,8 @@ pub(crate) mod tests {
             let mut gamma = Vec::new();
             let mut change = None;
             for shift in [0.0, -0.01, 0.01_f64] {
-                let beta = 1.0 / (crate::KB_DEFAULT * kelvin * shift.exp());
+                let beta =
+                    1.0 / (crate::KB_DEFAULT * kelvin * rgsafemath_core::exp_certified(shift));
                 let orbit = orbit_of(&mut tube, &system, beta).1;
                 let (sum, mut along) =
                     coupling_sum(&mut tube, &system, beta, stiffest, &[], &orbit, &settings)
@@ -2129,9 +2130,9 @@ pub(crate) mod tests {
         /// The unit vectors out of the bend and along it, and what the derivatives of
         /// the energy by `r`, `s` and `z` are made of.
         fn at(&self, x: &[f64]) -> Place {
-            let r = x[0].hypot(x[1]);
-            let u = self.radius * x[1].atan2(x[0]) / self.width;
-            let top = u.cosh().powi(-2);
+            let r = rgsafemath_core::hypot_certified(x[0], x[1]);
+            let u = self.radius * rgsafemath_core::atan2_certified(x[1], x[0]) / self.width;
+            let top = rgsafemath_core::cosh_certified(u).powi(-2);
             let across = [r - self.radius, x[2]];
             let square = 0.5 * (across[0].powi(2) + across[1].powi(2));
             let swell = self.spring * self.swell;
@@ -2141,9 +2142,13 @@ pub(crate) mod tests {
                 out: [x[0] / r, x[1] / r],
                 across,
                 spring: self.spring + swell * top,
-                change: -2.0 * swell * top * u.tanh() / self.width,
+                change: -2.0 * swell * top * rgsafemath_core::tanh_certified(u) / self.width,
                 height: self.barrier * top + (self.spring + swell * top) * square,
-                slope: -2.0 * (self.barrier + swell * square) * top * u.tanh() / self.width,
+                slope: -2.0
+                    * (self.barrier + swell * square)
+                    * top
+                    * rgsafemath_core::tanh_certified(u)
+                    / self.width,
                 bend: (self.barrier + swell * square) * top * (4.0 - 6.0 * top)
                     / self.width.powi(2),
             }
@@ -2549,8 +2554,8 @@ pub(crate) mod tests {
     impl CurvedValley {
         /// `sech²` with its first four derivatives.
         fn hump(x: f64) -> [f64; 5] {
-            let s = x.cosh().powi(-2);
-            let first = -2.0 * s * x.tanh();
+            let s = rgsafemath_core::cosh_certified(x).powi(-2);
+            let first = -2.0 * s * rgsafemath_core::tanh_certified(x);
             let second = (4.0 - 6.0 * s) * s;
             let fourth = (4.0 - 12.0 * s) * second - 12.0 * first * first;
             [s, first, second, (4.0 - 12.0 * s) * first, fourth]
@@ -2594,7 +2599,7 @@ pub(crate) mod tests {
                 cubic: vec![xxx * a * a + 2.0 * xxy * a * b, xxy * a * a],
                 quartic: vec![xxxx * a.powi(3) + 3.0 * xxxy * a * a * b, xxxy * a.powi(3)],
                 ops: 40,
-                scale: k * a.hypot(b),
+                scale: k * rgsafemath_core::hypot_certified(a, b),
             })
         }
     }
@@ -2719,9 +2724,11 @@ pub(crate) mod tests {
             .map(|at| {
                 let (k, i) = (at / 12, at % 12);
                 let angle = std::f64::consts::PI * (k as f64 + 0.5) / n as f64;
-                let far = 0.12 * (1.3 * i as f64 + 0.4).sin();
-                let twice = 0.03 * (2.1 * i as f64).cos();
-                let x = rest[i] + far * angle.cos() + twice * (2.0 * angle).cos();
+                let far = 0.12 * rgsafemath_core::sin_certified(1.3 * i as f64 + 0.4);
+                let twice = 0.03 * rgsafemath_core::cos_certified(2.1 * i as f64);
+                let x = rest[i]
+                    + far * rgsafemath_core::cos_certified(angle)
+                    + twice * rgsafemath_core::cos_certified(2.0 * angle);
                 x * masses[i].sqrt()
             })
             .collect();
@@ -2803,8 +2810,9 @@ pub(crate) mod tests {
         let x = [turned, [0, 1, 2].map(|i| turned[i] + axis[i])].concat();
         for beta in [200.0, 1500.0] {
             let sum = at_rest(k, &x, &[m1, m2], beta);
-            let exact =
-                beta * b / 3.0 - 3.0 * b / w / (0.5 * beta * w).tanh() + 8.0 * b / (beta * w * w);
+            let exact = beta * b / 3.0
+                - 3.0 * b / w / rgsafemath_core::tanh_certified(0.5 * beta * w)
+                + 8.0 * b / (beta * w * w);
             println!("{beta} {sum:?} {exact}");
             assert!((sum.gamma - exact).abs() < 2e-5, "{} {exact}", sum.gamma);
         }

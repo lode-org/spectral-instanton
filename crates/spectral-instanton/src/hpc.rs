@@ -1030,14 +1030,15 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
                         dphi[(k, m)] = 0.0;
                     } else {
                         let kf = k as f64;
-                        phi[(k, m)] = sqrt2 * (kf * pi * u).cos();
-                        dphi[(k, m)] = -sqrt2 * kf * pi * (kf * pi * u).sin();
+                        phi[(k, m)] = sqrt2 * rgsafemath_core::cos_certified(kf * pi * u);
+                        dphi[(k, m)] =
+                            -sqrt2 * kf * pi * rgsafemath_core::sin_certified(kf * pi * u);
                     }
                 }
                 HillSector::OddDirichlet => {
                     let kf = (k + 1) as f64;
-                    phi[(k, m)] = sqrt2 * (kf * pi * u).sin();
-                    dphi[(k, m)] = sqrt2 * kf * pi * (kf * pi * u).cos();
+                    phi[(k, m)] = sqrt2 * rgsafemath_core::sin_certified(kf * pi * u);
+                    dphi[(k, m)] = sqrt2 * kf * pi * rgsafemath_core::cos_certified(kf * pi * u);
                 }
             }
         }
@@ -1413,7 +1414,10 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
         is_deflated[idx] = true;
     }
 
-    let log_det_h0: f64 = h0_tilde_evals.iter().map(|&ev| ev.ln()).sum();
+    let log_det_h0: f64 = h0_tilde_evals
+        .iter()
+        .map(|&ev| rgsafemath_core::ln_certified(ev))
+        .sum();
     let (log_det_h_kept, neg_h) = match factored {
         Some(pair) => pair,
         None => {
@@ -1425,7 +1429,7 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
             }
             let kept: f64 = (0..total_dim)
                 .filter(|&i| !is_deflated[i])
-                .map(|i| eigenvalues[i].abs().ln())
+                .map(|i| rgsafemath_core::ln_certified(eigenvalues[i].abs()))
                 .sum();
             (kept, negatives)
         }
@@ -1651,12 +1655,14 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
     let log_det2 = log_abs_det_ratio_raw - trace_discrete;
     let log_abs_det_ratio_fredholm = log_det2 + trace_continuum + wkb_tail_order2;
     let sign = if neg_h % 2 == 1 { -1.0 } else { 1.0 };
-    let signed_det_ratio_fredholm = sign * log_abs_det_ratio_fredholm.exp();
+    let signed_det_ratio_fredholm =
+        sign * rgsafemath_core::exp_certified(log_abs_det_ratio_fredholm);
 
     let log_det3 = log_det2 + 0.5 * trace_sq_discrete;
     let log_abs_det_ratio_fredholm_det3 =
         log_det3 + trace_continuum - 0.5 * trace_sq_continuum + wkb_tail_order3;
-    let signed_det_ratio_fredholm_det3 = sign * log_abs_det_ratio_fredholm_det3.exp();
+    let signed_det_ratio_fredholm_det3 =
+        sign * rgsafemath_core::exp_certified(log_abs_det_ratio_fredholm_det3);
 
     let hill = ChirpedHillResult {
         eigenvalues,
@@ -1838,7 +1844,7 @@ pub(crate) fn symmetric_eigenvalues_only_par(
                 ));
             }
             let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            let r = g.hypot(1.0);
+            let r = rgsafemath_core::hypot_certified(g, 1.0);
             let signed_r = if g >= 0.0 { r } else { -r };
             g = d[m] - d[l] + e[l] / (g + signed_r);
             let mut s = 1.0;
@@ -1848,7 +1854,7 @@ pub(crate) fn symmetric_eigenvalues_only_par(
             for i in (l..m).rev() {
                 let f = s * e[i];
                 let b = c * e[i];
-                let r_i = f.hypot(g);
+                let r_i = rgsafemath_core::hypot_certified(f, g);
                 e[i + 1] = r_i;
                 if r_i == 0.0 {
                     d[i + 1] -= p;
@@ -2001,7 +2007,7 @@ where
                         let p = if n == 0 {
                             1.0
                         } else {
-                            sqrt2 * ((n as f64) * pi * u).cos()
+                            sqrt2 * rgsafemath_core::cos_certified((n as f64) * pi * u)
                         };
                         for alpha in 0..d {
                             q_nodes[m * d + alpha] += c_modes[n * d + alpha] * p;

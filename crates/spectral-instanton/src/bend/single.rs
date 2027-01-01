@@ -242,9 +242,11 @@ fn of_places(places: &[&Place], curvature: f64) -> Result<Option<Change>, SiErro
     let places = between(places)?;
     let sum = |fall: &dyn Fn(&Place) -> f64| -> f64 {
         let ends = places.windows(2).map(|pair| {
-            0.5 * (pair[1].z - pair[0].z) * ((-fall(&pair[0])).exp() + (-fall(&pair[1])).exp())
+            0.5 * (pair[1].z - pair[0].z)
+                * (rgsafemath_core::exp_certified(-fall(&pair[0]))
+                    + rgsafemath_core::exp_certified(-fall(&pair[1])))
         });
-        ends.sum::<f64>().ln()
+        rgsafemath_core::ln_certified(ends.sum::<f64>())
     };
     let harmonic = sum(&|place| 0.5 * curvature * place.z.powi(2));
     let found = Change {
@@ -316,12 +318,12 @@ impl Shape {
             let along: f64 = (0..beads)
                 .map(|i| self.amplitude[i.min(beads - 1 - i)] * vectors[i * beads + k])
                 .sum();
-            logarithm += value.abs().ln();
+            logarithm += rgsafemath_core::ln_certified(value.abs());
             sign *= value.signum();
             inverse += 0.5 * along * along / value;
         }
         let known = sign * inverse > 0.0 && logarithm.is_finite();
-        Ok(known.then(|| 0.5 * (logarithm + inverse.abs().ln())))
+        Ok(known.then(|| 0.5 * (logarithm + rgsafemath_core::ln_certified(inverse.abs()))))
     }
 
     /// Change of `ln κ` when the particle has the potential of `places`, which are
@@ -340,7 +342,7 @@ impl Shape {
         let beta = 2.0 * n as f64 * self.step;
         let moment = |power: i32| {
             let sum: f64 = self.amplitude.iter().map(|a| a.powi(power)).sum();
-            (sum / n as f64).powf(1.0 / f64::from(power))
+            rgsafemath_core::pow_certified(sum / n as f64, 1.0 / f64::from(power))
         };
         let at: Vec<f64> = places.iter().map(|place| place.z * moment(4)).collect();
         let near: Vec<f64> = places.iter().map(|place| place.z * moment(2)).collect();
@@ -414,7 +416,11 @@ impl Shape {
         if harmonic.iter().any(|value| !(*value > 0.0)) {
             return Ok(None);
         }
-        let harmonic = 0.5 * harmonic.iter().map(|value| value.ln()).sum::<f64>();
+        let harmonic = 0.5
+            * harmonic
+                .iter()
+                .map(|value| rgsafemath_core::ln_certified(*value))
+                .sum::<f64>();
         let change = |parts: &[&Potential]| -> Result<f64, SiError> {
             Ok(self.trace(&curvatures, parts, beta)? + harmonic)
         };
@@ -471,7 +477,8 @@ impl Shape {
         let mut free = vec![0.0; GRID * GRID];
         for i in 0..GRID {
             for (k, value) in values.iter().enumerate() {
-                let left = vectors[i * GRID + k] * (-self.step * value).exp();
+                let left =
+                    vectors[i * GRID + k] * rgsafemath_core::exp_certified(-self.step * value);
                 for j in 0..GRID {
                     free[i * GRID + j] += left * vectors[j * GRID + k];
                 }
@@ -486,7 +493,9 @@ impl Shape {
         let mut logarithm = 0.0;
         for k in curvatures {
             let weight: Vec<f64> = (grid.iter().zip(&bent))
-                .map(|(x, bent)| (-0.5 * self.step * (0.5 * k * x * x + bent)).exp())
+                .map(|(x, bent)| {
+                    rgsafemath_core::exp_certified(-0.5 * self.step * (0.5 * k * x * x + bent))
+                })
                 .collect();
             let mut next = vec![0.0; GRID * GRID];
             for (row, out) in half.chunks_exact(GRID).zip(next.chunks_exact_mut(GRID)) {
@@ -502,10 +511,10 @@ impl Shape {
             }
             let largest = next.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
             next.iter_mut().for_each(|v| *v /= largest);
-            logarithm += largest.ln();
+            logarithm += rgsafemath_core::ln_certified(largest);
             half = next;
         }
-        Ok(2.0 * logarithm + dot(&half, &half).ln())
+        Ok(2.0 * logarithm + rgsafemath_core::ln_certified(dot(&half, &half)))
     }
 }
 
@@ -1106,7 +1115,7 @@ fn measure<P: Pes>(
             let ends = valley
                 .ways
                 .iter()
-                .map(|way| (-way.last().1).exp())
+                .map(|way| rgsafemath_core::exp_certified(-way.last().1))
                 .sum::<f64>();
             found.shift = Some(shift);
             found.error = Some(places + ends);

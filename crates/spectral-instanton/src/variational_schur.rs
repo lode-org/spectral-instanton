@@ -359,7 +359,7 @@ pub fn open_channel_unitarity_bound(beta: f64, omitted_thresholds: &[f64]) -> Re
     }
     Ok(omitted_thresholds
         .iter()
-        .map(|&eps| (-beta * eps).exp())
+        .map(|&eps| rgsafemath_core::exp_certified(-beta * eps))
         .sum::<f64>()
         / beta)
 }

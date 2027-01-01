@@ -250,7 +250,11 @@ impl Left {
                         let frequency = curvature.abs().sqrt();
                         let half = 0.5 * beta * frequency;
                         let by_frequency = 0.5 * beta * curvature.signum();
-                        let bound = if *curvature > 0.0 { half.tanh() } else { 1.0 };
+                        let bound = if *curvature > 0.0 {
+                            rgsafemath_core::tanh_certified(half)
+                        } else {
+                            1.0
+                        };
                         by_frequency / (bound * 2.0 * frequency)
                     })
                     .collect();
@@ -457,7 +461,7 @@ fn step_to(
 /// Distance from the stationary point along a mode with this slope and frequency
 /// in mass-weighted coordinates, in widths `(2ω)^-½` of its ground state.
 fn widths(slope: f64, frequency: f64) -> f64 {
-    slope.abs() * std::f64::consts::SQRT_2 / frequency.powf(1.5)
+    slope.abs() * std::f64::consts::SQRT_2 / rgsafemath_core::pow_certified(frequency, 1.5)
 }
 
 /// Whether the harmonic surface has its stationary point here, as far as a rate

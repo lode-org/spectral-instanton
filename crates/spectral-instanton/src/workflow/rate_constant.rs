@@ -208,7 +208,7 @@ impl RateConstant {
         let range =
             bar.map(|bar| Interval::new(sub_down(ln_value, bar), add_up(ln_value, bar)).exp());
         Ok(Self {
-            value: ln_value.exp(),
+            value: rgsafemath_core::exp_certified(ln_value),
             ln_value,
             bar,
             lower: range.map(|range| range.inf()),
@@ -227,7 +227,7 @@ impl RateConstant {
         uncounted: f64,
     ) -> Result<Self, SiError> {
         Self::new(
-            ln_tst + kappa.ln_kappa + orbits.map_or(0.0, f64::ln),
+            ln_tst + kappa.ln_kappa + orbits.map_or(0.0, rgsafemath_core::ln_certified),
             (kappa.bar)
                 .map(|bar| add_up(add_up(reactants, bar), uncounted))
                 .filter(|bar| bar.is_finite()),
@@ -579,7 +579,7 @@ impl Body {
     fn stretch_bar(&self, beta: f64, moved: f64) -> f64 {
         let slopes: f64 = (self.curvatures.iter().filter(|value| **value > 0.0))
             .map(|curvature| 0.5 * beta * curvature.sqrt())
-            .map(|x| x / x.tanh())
+            .map(|x| x / rgsafemath_core::tanh_certified(x))
             .sum();
         STRETCH * moved * (slopes + 1.0)
     }
@@ -598,7 +598,8 @@ impl Body {
             }
             // The slope falls with the curvature, so its value at the lower
             // end bounds it.
-            bar += error * beta / (4.0 * frequency * (0.5 * beta * frequency).tanh());
+            bar += error * beta
+                / (4.0 * frequency * rgsafemath_core::tanh_certified(0.5 * beta * frequency));
         }
         Ok(bar)
     }
@@ -609,11 +610,12 @@ impl Body {
             return Ok(0.0);
         }
         let moments = spectral::principal_inertia(&self.x, &self.masses)?.moments;
-        let log_axis = |moment: f64| (2.0 * moment / beta).ln();
+        let log_axis = |moment: f64| rgsafemath_core::ln_certified(2.0 * moment / beta);
         let value = if self.linear {
             log_axis(moments.iter().copied().fold(0.0, f64::max))
         } else {
-            0.5 * (PI.ln() + moments.iter().map(|moment| log_axis(*moment)).sum::<f64>())
+            0.5 * (rgsafemath_core::ln_certified(PI)
+                + moments.iter().map(|moment| log_axis(*moment)).sum::<f64>())
         };
         if value.is_finite() {
             Ok(value)
@@ -797,7 +799,11 @@ impl Reaction {
             };
             if let (Some(own), Some(integrated)) = (own, integrated) {
                 if own != integrated {
-                    crossover::settle_counts(config, row, (integrated / own).ln());
+                    crossover::settle_counts(
+                        config,
+                        row,
+                        rgsafemath_core::ln_certified(integrated / own),
+                    );
                 }
             }
         }
@@ -894,14 +900,18 @@ impl Reaction {
                     .filter(|other| crossover::plain(other).is_some())
                     .max_by(|a, b| a.temperature_k.total_cmp(&b.temperature_k))
                     .and_then(|other| self.own_counts(config, geometry, other).0);
-                (colder, colder.map_or(0.0, |count| count.ln().abs()))
+                (
+                    colder,
+                    colder.map_or(0.0, |count| rgsafemath_core::ln_certified(count).abs()),
+                )
             }
         };
         // The bar of the plain rate holds its distance from the recommended one,
         // without the counts.
         let kappas = crossover::plain(row).zip(crossover::recommended(row));
         let apart = kappas.map_or(0.0, |(plain, best)| plain.ln_kappa - best.ln_kappa);
-        let counts = (own.zip(recommended)).map_or(0.0, |(own, best)| (own / best).ln());
+        let counts = (own.zip(recommended))
+            .map_or(0.0, |(own, best)| rgsafemath_core::ln_certified(own / best));
         let farther = (apart + counts).abs() - apart.abs();
         Counted {
             orbits: [recommended, own],
@@ -936,13 +946,13 @@ impl Reaction {
         counted: Counted,
     ) -> Result<RowRateConstants, SiError> {
         let mut terms = vec![
-            self.summary.symmetry_factor.ln(),
-            self.summary.electronic_factor.ln(),
-            -(2.0 * PI * beta).ln(),
+            rgsafemath_core::ln_certified(self.summary.symmetry_factor),
+            rgsafemath_core::ln_certified(self.summary.electronic_factor),
+            -rgsafemath_core::ln_certified(2.0 * PI * beta),
             -beta * self.summary.barrier_hartree,
             -saddle_log_2sinh(&self.saddle.curvatures, beta)?,
             self.saddle.log_rotation(beta)?,
-            -ATOMIC_UNIT_OF_TIME_S.ln(),
+            -rgsafemath_core::ln_certified(ATOMIC_UNIT_OF_TIME_S),
         ];
         for body in &self.reactants {
             for curvature in &body.curvatures {
@@ -952,8 +962,8 @@ impl Reaction {
         }
         if let [first, second] = self.reactants.as_slice() {
             let reduced = first.mass() * second.mass() / (first.mass() + second.mass());
-            terms.push(1.5 * (2.0 * PI * beta / reduced).ln());
-            terms.push(3.0 * (BOHR_TO_ANGSTROM * 1.0e-8).ln());
+            terms.push(1.5 * rgsafemath_core::ln_certified(2.0 * PI * beta / reduced));
+            terms.push(3.0 * rgsafemath_core::ln_certified(BOHR_TO_ANGSTROM * 1.0e-8));
         }
         let ln_tst = exact_sum_f64(&terms);
         let magnitude: f64 = terms.iter().map(|term| term.abs()).sum();

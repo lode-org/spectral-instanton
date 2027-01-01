@@ -103,7 +103,7 @@ fn descent(surface: fn(&[f64]) -> Jet, start: [f64; 2], steps: usize) -> Vec<[f6
     let mut x = start;
     for _ in 0..steps {
         let (_, gradient, _) = surface(&x);
-        let size = gradient[0].hypot(gradient[1]);
+        let size = rgsafemath_core::hypot_certified(gradient[0], gradient[1]);
         if size < 1e-4 {
             break;
         }
@@ -182,7 +182,7 @@ fn sweep(crossing: [f64; 2]) -> Result<Vec<Value>, SiError> {
             "kappa_inst": found.rate / limits.na_tst_rate,
             "kappa_wc": limits.kappa_wc,
             "corner_cutting_distance":
-                (orbit.hop()[0] - crossing[0]).hypot(orbit.hop()[1] - crossing[1]),
+                rgsafemath_core::hypot_certified(orbit.hop()[0] - crossing[0], orbit.hop()[1] - crossing[1]),
         }));
         (hop, split) = (orbit.hop().to_vec(), orbit.tau() / beta);
         turning = [orbit.turning_reactant(), orbit.turning_product()].map(<[f64]>::to_vec);

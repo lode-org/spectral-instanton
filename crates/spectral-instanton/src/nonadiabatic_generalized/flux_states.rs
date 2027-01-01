@@ -354,7 +354,7 @@ impl FluxStates {
             }
         }
 
-        let time = mean.hypot(width);
+        let time = rgsafemath_core::hypot_certified(mean, width);
         let (flux, integral) = (flux2.sqrt(), integral2.sqrt());
         // Errors of the projection from the overlaps of the states and from its own sums.
         let (left, right) = (first.overlap, last.overlap);

@@ -5,6 +5,9 @@
 //! bounce-orbit family, each orbit with its Hill-determinant instanton
 //! factor. Every line is `key value` pairs for the record scripts.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use spectral_instanton::{
     cbe_masses, dunham_family, matched_leading, pes_normal_form, pre_codata_kelvin, spectral_kappa,
     CbePes, ColdSystem, FamilyNode, LeadingPrimitive, Pes, SiError, KB_DEFAULT,
@@ -166,7 +169,8 @@ fn main() -> Result<(), SiError> {
             nf.thermal.thermal_ratio(tau).ok().map(|(log_k0, ratio)| {
                 (
                     log_k0 - nf.log_partition(tau).unwrap_or(f64::NAN),
-                    log_k0 - nf.log_partition(tau).unwrap_or(f64::NAN) + ratio.ln_1p(),
+                    log_k0 - nf.log_partition(tau).unwrap_or(f64::NAN)
+                        + rgsafemath_core::ln1p_certified(ratio),
                     ratio,
                 )
             })

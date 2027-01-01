@@ -380,10 +380,11 @@ impl Barrier {
         for i in 0..LEVELS {
             let at = 1.0 + (farthest - 1.0) * i as f64 / (LEVELS - 1) as f64;
             let ln_a = orbit.ln_a - slope * orbit.ratio.powi(2) * (1.0 / at - 1.0 / orbit.ratio);
-            let gap = ln_a.exp() * (at - 1.0).powi(2) / at;
+            let exp_ln_a = rgsafemath_core::exp_certified(ln_a);
+            let gap = exp_ln_a * (at - 1.0).powi(2) / at;
             // `d ln A/dρ` times the gap, and the derivative of `(ρ-1)²/ρ`.
             let turned = gap * slope * (orbit.ratio / at).powi(2)
-                + ln_a.exp() * (1.0 - 1.0 / (at * at))
+                + exp_ln_a * (1.0 - 1.0 / (at * at))
                 + across;
             let below = turned / beta_c;
             if depth.last().is_some_and(|last| below <= *last) {
@@ -417,15 +418,15 @@ impl Barrier {
 
 fn ln_one_plus(x: f64) -> f64 {
     if x > 0.0 {
-        x + (-x).exp().ln_1p()
+        x + rgsafemath_core::ln1p_certified(rgsafemath_core::exp_certified(-x))
     } else {
-        x.exp().ln_1p()
+        rgsafemath_core::ln1p_certified(rgsafemath_core::exp_certified(x))
     }
 }
 
 /// `ln(e^a + e^b)`.
 fn ln_sum(a: f64, b: f64) -> f64 {
-    a.max(b) + (-(a - b).abs()).exp().ln_1p()
+    a.max(b) + rgsafemath_core::ln1p_certified(rgsafemath_core::exp_certified(-(a - b).abs()))
 }
 
 /// `change` acts on the action of each hill and what is not certain of it.
@@ -470,14 +471,18 @@ fn mean(
     }
     let ln_mean = |values: &[f64]| {
         let most = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        most + values
-            .iter()
-            .map(|value| (value - most).exp())
-            .sum::<f64>()
-            .ln()
+        most + rgsafemath_core::ln_certified(
+            values
+                .iter()
+                .map(|value| rgsafemath_core::exp_certified(*value - most))
+                .sum::<f64>(),
+        )
     };
     let (of_into, of_over) = (ln_mean(&into), ln_mean(&over));
-    let weights: Vec<f64> = over.iter().map(|value| (value - of_over).exp()).collect();
+    let weights: Vec<f64> = over
+        .iter()
+        .map(|value| rgsafemath_core::exp_certified(*value - of_over))
+        .collect();
     let centre: f64 = weights.iter().zip(&depths).map(|(w, d)| w * d).sum();
     let square: f64 = (weights.iter().zip(&depths))
         .map(|(w, d)| w * (d - centre).powi(2))
@@ -554,7 +559,9 @@ pub(crate) fn loss(
             let period = side.profile.period(hill, terms.top - depth);
             // Levels lie `2π/T` apart, and a mean over fewer of them is no mean.
             let covered = spread * period / (2.0 * PI);
-            levels += value.min(1.0) * 2.0 * (-2.0 * (PI * covered).powi(2)).exp();
+            levels += value.min(1.0)
+                * 2.0
+                * rgsafemath_core::exp_certified(-2.0 * (PI * covered).powi(2));
         }
     }
     Ok(Loss {
@@ -589,7 +596,7 @@ impl OwnOrbit {
     /// Height and width of the symmetric Eckart barrier with this orbit, in energy and
     /// mass-weighted length.
     pub(crate) fn barrier(&self, beta_c: f64) -> [f64; 2] {
-        let height = self.ln_a.exp() / beta_c;
+        let height = rgsafemath_core::exp_certified(self.ln_a) / beta_c;
         [height, (2.0 * height).sqrt() * beta_c / (2.0 * PI)]
     }
 }

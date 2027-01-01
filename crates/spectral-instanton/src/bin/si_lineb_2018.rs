@@ -953,13 +953,13 @@ fn hessian_spline(
 
 #[cfg(test)]
 fn eq6_ring_product(eigenvalues: &[f64], replicas: usize, zero: usize) -> f64 {
-    (replicas as f64).ln()
+    rgsafemath_core::ln_certified(replicas as f64)
         - 0.5
             * eigenvalues
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| *index != zero)
-                .map(|(_, value)| value.abs().ln())
+                .map(|(_, value)| rgsafemath_core::ln_certified(value.abs()))
                 .sum::<f64>()
 }
 
@@ -971,7 +971,7 @@ fn inverse_logdet_symmetric(matrix: &[f64], n: usize) -> Result<(Vec<f64>, f64),
         if value == 0.0 {
             return Err("open ring block is singular".into());
         }
-        logdet += value.abs().ln();
+        logdet += rgsafemath_core::ln_certified(value.abs());
         for row in 0..n {
             for column in 0..n {
                 inverse[row * n + column] +=
@@ -1096,7 +1096,10 @@ fn ring_log_pseudodeterminant(
     }
     let logdet_lu = logabsdet(border.clone(), rank)?;
     let (border_values, _) = eigensymmetric(&border, rank, false)?;
-    let logdet_eigen: f64 = border_values.iter().map(|value| value.abs().ln()).sum();
+    let logdet_eigen: f64 = border_values
+        .iter()
+        .map(|value| rgsafemath_core::ln_certified(value.abs()))
+        .sum();
     Ok((logdet_open + logdet_lu, logdet_open + logdet_eigen))
 }
 
@@ -1176,7 +1179,9 @@ fn score_replicas(
             b_n += difference * difference;
         }
     }
-    let phase = (2.0 * std::f64::consts::PI * b_n * replicas as f64 / path.period).ln() * 0.5;
+    let phase = rgsafemath_core::ln_certified(
+        2.0 * std::f64::consts::PI * b_n * replicas as f64 / path.period,
+    ) * 0.5;
     let mut saddle_sinh = 0.0;
     for value in saddle_values.iter().copied().filter(|value| *value > 0.0) {
         let argument = 0.5 * path.period * value.sqrt();
@@ -1186,7 +1191,7 @@ fn score_replicas(
             return Err("positive saddle mode vanished at machine precision".into());
         };
     }
-    let common = (replicas as f64).ln() + phase + saddle_sinh - path.action;
+    let common = rgsafemath_core::ln_certified(replicas as f64) + phase + saddle_sinh - path.action;
     let ln_kappa = (common - 0.5 * ring_lu, common - 0.5 * ring_eigen);
     if !ln_kappa.0.is_finite() || !ln_kappa.1.is_finite() {
         return Err("HQTST score is not finite".into());

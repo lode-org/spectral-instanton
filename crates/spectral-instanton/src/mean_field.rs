@@ -109,7 +109,14 @@ fn bead(a: f64, d: f64) -> [Matrix; 6] {
     let mut out = [[0.0; 16]; 6];
     for (state, sign) in [1.0, -1.0].into_iter().enumerate() {
         let b = sign * a;
-        let single = [(-b).exp(), -sign * (-b).exp(), 0.0, (-b).exp(), 0.0, 0.0];
+        let single = [
+            rgsafemath_core::exp_certified(-b),
+            -sign * rgsafemath_core::exp_certified(-b),
+            0.0,
+            rgsafemath_core::exp_certified(-b),
+            0.0,
+            0.0,
+        ];
         let hops = [
             change[0] - b * change[1],
             sign * (b * change[1] - change[1] - b * b * change[2]),
@@ -159,7 +166,7 @@ fn trace(a: &Matrix, b: &Matrix) -> f64 {
 fn normalized(mut matrix: Matrix, size: &mut f64) -> Matrix {
     let largest = matrix.iter().fold(0.0, |most: f64, v| most.max(v.abs()));
     matrix.iter_mut().for_each(|v| *v /= largest);
-    size.add_assign(largest.ln());
+    size.add_assign(rgsafemath_core::ln_certified(largest));
     matrix
 }
 
@@ -193,12 +200,12 @@ fn electronic(a: &[f64], d: &[f64], rows: usize) -> Trace {
         after.push((next, size));
     }
     after.reverse();
-    let ln = trace(&before[n].0, &one).ln() + before[n].1;
+    let ln = rgsafemath_core::ln_certified(trace(&before[n].0, &one)) + before[n].1;
     let mut slopes = Vec::with_capacity(n);
     let mut bends = vec![[[0.0; 2]; 2]; rows * n];
     for i in 0..n {
         let around = times(&after[i + 1].0, &before[i].0);
-        let size = (after[i + 1].1 + before[i].1 - ln).exp();
+        let size = rgsafemath_core::exp_certified(after[i + 1].1 + before[i].1 - ln);
         let of = |k: usize| size * trace(&beads[i][k], &around);
         slopes.push([of(1), of(2)]);
         if i >= rows {
@@ -210,7 +217,7 @@ fn electronic(a: &[f64], d: &[f64], rows: usize) -> Trace {
             let mut chain = normalized(times(&before[i].0, &beads[i][p + 1]), &mut size);
             for j in i + 1..n {
                 let closed = times(&after[j + 1].0, &chain);
-                let scale = (size + after[j + 1].1).exp();
+                let scale = rgsafemath_core::exp_certified(size + after[j + 1].1);
                 for q in 0..2 {
                     let value = scale * trace(&beads[j][q + 1], &closed);
                     bends[i * n + j][p][q] = value;
@@ -494,8 +501,8 @@ impl<S: TwoStates> MeanField<'_, S> {
         let partition = |beads: usize| {
             let step = beta / beads as f64;
             let part = |w: &f64| {
-                let half = beads as f64 * (0.5 * step * w).asinh();
-                half + (-(-2.0 * half).exp()).ln_1p()
+                let half = beads as f64 * rgsafemath_core::asinh_certified(0.5 * step * w);
+                half + rgsafemath_core::ln1p_certified(-rgsafemath_core::exp_certified(-2.0 * half))
             };
             exact_sum_f64(&frequencies.iter().map(part).collect::<Vec<_>>())
         };
@@ -516,7 +523,7 @@ impl<S: TwoStates> MeanField<'_, S> {
             if too_large(2 * beads) {
                 return Err(SiError::value(format!(
                     "the mean-field rate still changes by {:.0} % at {beads} beads",
-                    100.0 * change.exp_m1().abs()
+                    100.0 * rgsafemath_core::expm1_certified(change).abs()
                 )));
             }
             coarse = fine;
@@ -595,7 +602,9 @@ impl<S: TwoStates> MeanField<'_, S> {
         for _ in 0..STEPS {
             let ring = self.ring(&y.repeat(RESTING), beta, 1)?;
             let wave = |order: usize| -> Vec<f64> {
-                let phase = |j: usize| (2.0 * PI * (order * j) as f64 / RESTING as f64).cos();
+                let phase = |j: usize| {
+                    rgsafemath_core::cos_certified(2.0 * PI * (order * j) as f64 / RESTING as f64)
+                };
                 let cell = |row: usize, column: usize| {
                     let all = (0..RESTING)
                         .map(|j| phase(j) * ring.blocks[row * RESTING * dim + j * dim + column]);

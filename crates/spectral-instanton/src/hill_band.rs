@@ -343,8 +343,8 @@ impl HillCoreInverse {
                     let phase = 2.0 * PI * mode as f64 * tau / self.beta;
                     match part {
                         _ if mode == 0 => 1.0,
-                        Part::Cosine => SQRT_2 * phase.cos(),
-                        Part::Sine => SQRT_2 * phase.sin(),
+                        Part::Cosine => SQRT_2 * rgsafemath_core::cos_certified(phase),
+                        Part::Sine => SQRT_2 * rgsafemath_core::sin_certified(phase),
                     }
                 })
                 .collect();
@@ -507,7 +507,7 @@ impl Harmonics {
 /// mean square). `the_transform_stays_within_its_rounding` measures it for the
 /// grids of the tests, with prime factors up to 1009.
 pub(crate) fn harmonic_rounding(nodes: usize) -> f64 {
-    UNIT * (6.0 + 2.0 * (nodes.max(2) as f64).log2())
+    UNIT * (6.0 + 2.0 * rgsafemath_core::log2_certified(nodes.max(2) as f64))
 }
 
 /// Bound on the spectral norm of what rounding has added to a Hessian by the
@@ -716,7 +716,7 @@ impl Remainder {
         let scaled = -2.0 * powers.iter().map(|&k| f64::from(k)).sum::<f64>() * LN_2;
         let (mut sum, mut logarithms) = (Acc::from_value(scaled), scaled.abs());
         for value in &values {
-            let term = value.abs().ln();
+            let term = rgsafemath_core::ln_certified(value.abs());
             sum.add(term);
             logarithms += term.abs();
         }
@@ -1184,7 +1184,7 @@ impl<'a> Sector<'a> {
         // scaled against the lowest mode.
         let power = |mode: usize| {
             let size = self.frequency(mode.max(1)).powi(2) + self.harmonics.spectral[0];
-            -(0.5 * size.log2()).round() as i32
+            -(0.5 * rgsafemath_core::log2_certified(size)).round() as i32
         };
         let mut powers: Vec<i32> = below()
             .flat_map(|mode| std::iter::repeat_n(power(mode), self.rows_of(mode)))
@@ -1239,7 +1239,10 @@ impl<'a> Sector<'a> {
             let rows = self.rows_of(mode) as f64;
             block += 2.0 * rows / floor * (harmonics.rounding + FREQUENCY * square(mode));
             reach += (2.0 * trace / floor).sqrt();
-            logarithms += rows * (0.5 * floor).ln().abs().max(trace.ln().abs());
+            logarithms += rows
+                * rgsafemath_core::ln_certified(0.5 * floor)
+                    .abs()
+                    .max(rgsafemath_core::ln_certified(*trace).abs());
         }
         block += steps * (self.width() as f64).sqrt() * reach * reach;
 

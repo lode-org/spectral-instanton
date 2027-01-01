@@ -62,7 +62,8 @@ impl Signs {
     /// From a normal distribution of width one.
     pub fn normal(&mut self) -> f64 {
         let [radius, angle] = [0; 2].map(|_| self.share());
-        (-2.0 * (1.0 - radius).ln()).sqrt() * (2.0 * PI * angle).cos()
+        (-2.0 * rgsafemath_core::ln_certified(1.0 - radius)).sqrt()
+            * rgsafemath_core::cos_certified(2.0 * PI * angle)
     }
 
     /// Uniform from 0 to below 1.
@@ -224,13 +225,13 @@ fn factor_from_samples(samples: usize) -> f64 {
             high = middle;
         }
     }
-    (samples as f64).sqrt() * low.tan()
+    (samples as f64).sqrt() * rgsafemath_core::tan_certified(low)
 }
 
 /// Share of Student's t with `n` degrees of freedom within `sqrt(n) tan(angle)`, from the finite
 /// sums 26.7.3 and 26.7.4 of Abramowitz and Stegun.
 fn student_within(angle: f64, n: usize) -> f64 {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = rgsafemath_core::sincos_certified(angle);
     let odd = n % 2;
     let (mut term, mut sum) = (if odd == 1 { cos } else { 1.0 }, 0.0);
     for k in (odd..n.saturating_sub(1)).step_by(2) {

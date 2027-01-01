@@ -801,8 +801,8 @@ fn warning(rate: &GeneralizedNaRate, rate_error: f64, golden_rule: Option<f64>) 
             "the reactant leaves some of its levels within about one vibration, and the rate \
              depends on how these decays are counted: other ways to count give {:.0} % less to \
              {:.0} % more, {}",
-            -100.0 * fewer.exp_m1(),
-            100.0 * more.exp_m1(),
+            -100.0 * rgsafemath_core::expm1_certified(fewer),
+            100.0 * rgsafemath_core::expm1_certified(more),
             if depends_on_the_count(rate, rate_error) {
                 "a range wider than rate_error"
             } else {

@@ -888,7 +888,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
                 }
                 let mut trial = mixture.clone();
                 for (slot, value) in trial.iter_mut().zip(&turn) {
-                    *slot -= angle.tan() * value / length;
+                    *slot -= rgsafemath_core::tan_certified(angle) * value / length;
                 }
                 scale_to_one(&mut trial);
                 let (lower, next) = on_sphere(&trial)?;
@@ -1075,7 +1075,7 @@ pub(crate) fn near_orbit<P: Pes>(
     let found = crossover(pes, system)?;
     let (saddle, omega_b) = (&found.saddle, found.omega_b);
     let rotor = rotor.map(|rotor| rotor.allowing(options.rotors, saddle));
-    if !(beta.ln() > found.lam_c) {
+    if !(rgsafemath_core::ln_certified(beta) > found.lam_c) {
         return Err(SiError::value("the target beta is not below the crossover"));
     }
     pes.set_phase(Phase::Orbit);
@@ -1104,7 +1104,7 @@ pub(crate) fn near_orbit<P: Pes>(
     let point = Point {
         coeff: super::lift(system.x_ts, 1, mode.len(), k),
         k_count: k,
-        lam: beta.ln().min(found.lam_c + COOLING),
+        lam: rgsafemath_core::ln_certified(beta).min(found.lam_c + COOLING),
         map,
         beta_exact: None,
     };
@@ -1134,7 +1134,7 @@ pub(crate) fn near_orbit<P: Pes>(
     }
     let mut modes = search.resolved(options, MOST_COSINES)?;
     let mut cooling = COOLING;
-    while search.point.lam < beta.ln() {
+    while search.point.lam < rgsafemath_core::ln_certified(beta) {
         let before = search.at();
         let tangent = modes.answer(&search.local.rq_lam);
         let soft = modes.softest().map(|mode| modes.vector(mode));
@@ -1142,10 +1142,10 @@ pub(crate) fn near_orbit<P: Pes>(
         let mut point = search.moved(&scaled(&tangent, cooling));
         // The last step ends at the temperature itself.
         let lam = before.0.lam;
-        point.lam = if lam + 1.5 * cooling < beta.ln() {
+        point.lam = if lam + 1.5 * cooling < rgsafemath_core::ln_certified(beta) {
             lam + cooling
         } else {
-            beta.ln()
+            rgsafemath_core::ln_certified(beta)
         };
         search.go_to(point)?;
         match search

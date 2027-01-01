@@ -80,15 +80,17 @@ pub fn biased_golden_rule_rate_zr(model: &BiasedDoubleHarmonic, beta: f64, delta
     let (energy, lambda) = (bias / quantum, model.reorganization_energy() / quantum);
     let u = 0.5 * beta * quantum;
     let ln_sinh = log_sinh_positive(u);
-    let ln_ratio = (energy / lambda).abs().ln() + ln_sinh;
+    let ln_ratio = rgsafemath_core::ln_certified((energy / lambda).abs()) + ln_sinh;
     let distance = if ln_ratio > 40.0 {
         ln_ratio + std::f64::consts::LN_2
     } else {
-        ln_ratio.exp().asinh()
+        rgsafemath_core::asinh_certified(rgsafemath_core::exp_certified(ln_ratio))
     };
     let rest = distance.copysign(energy);
     let time = u - rest;
-    let ln_cosh = distance + (-2.0 * distance).exp().ln_1p() - std::f64::consts::LN_2;
+    let ln_cosh = distance
+        + rgsafemath_core::ln1p_certified(rgsafemath_core::exp_certified(-2.0 * distance))
+        - std::f64::consts::LN_2;
     // cosh(u) - cosh(u - t) = 2 sinh(t / 2) sinh(u - t / 2)
     let halves = [0.5 * time, u - 0.5 * time];
     let lift = if halves.contains(&0.0) {
@@ -99,9 +101,14 @@ pub fn biased_golden_rule_rate_zr(model: &BiasedDoubleHarmonic, beta: f64, delta
             .iter()
             .sum::<f64>()
             - ln_sinh;
-        2.0 * ln_product.exp() * (halves[0] * halves[1]).signum()
+        2.0 * rgsafemath_core::exp_certified(ln_product) * (halves[0] * halves[1]).signum()
     };
     let action = lambda * lift - energy * time;
-    let ln_width = (2.0 * PI / lambda).ln() + ln_sinh - ln_cosh;
-    (2.0 * (delta / hbar).ln() + 0.5 * ln_width - action - (2.0 * omega).ln() - ln_sinh).exp()
+    let ln_width = rgsafemath_core::ln_certified(2.0 * PI / lambda) + ln_sinh - ln_cosh;
+    rgsafemath_core::exp_certified(
+        2.0 * rgsafemath_core::ln_certified(delta / hbar) + 0.5 * ln_width
+            - action
+            - rgsafemath_core::ln_certified(2.0 * omega)
+            - ln_sinh,
+    )
 }

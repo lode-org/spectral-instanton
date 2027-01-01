@@ -2815,7 +2815,7 @@ fn cosine_weight(mode: usize, beta: f64, m: usize) -> Result<f64, SiError> {
     let (theta, _, weights) = galerkin::cc_grid(m, beta)?;
     let mut weight = 0.0;
     for (angle, sample) in theta.iter().zip(&weights) {
-        let ordinate = (angle * mode as f64).cos();
+        let ordinate = rgsafemath_core::cos_certified(angle * mode as f64);
         weight += sample * ordinate * ordinate;
     }
     Ok(weight)
@@ -2901,7 +2901,7 @@ fn difference_step(direction: &[f64]) -> f64 {
     }
     // Central-difference balance: truncation O(h²) against rounding, for a
     // unit third derivative of the residual.
-    f64::EPSILON.cbrt() / height
+    rgsafemath_core::cbrt_certified(f64::EPSILON) / height
 }
 
 /// Compress a cosine series from `beta_from` onto the longer period
@@ -2970,7 +2970,7 @@ fn cosine_row(coeff: &[f64], k: usize, n_dof: usize, theta: f64) -> Vec<f64> {
     let mut row = vec![0.0; n_dof];
     let modes = k.min(coeff.len() / n_dof.max(1));
     for mode in 0..modes {
-        let weight = (theta * mode as f64).cos();
+        let weight = rgsafemath_core::cos_certified(theta * mode as f64);
         for atom in 0..n_dof {
             row[atom] += weight * coeff[mode * n_dof + atom];
         }

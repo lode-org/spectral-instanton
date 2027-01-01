@@ -380,8 +380,8 @@ impl ChirpedOrbitDlpack {
                 } else {
                     let nf = n as f64;
                     (
-                        sqrt2 * (nf * pi * u).cos(),
-                        -sqrt2 * nf * pi * (nf * pi * u).sin(),
+                        sqrt2 * rgsafemath_core::cos_certified(nf * pi * u),
+                        -sqrt2 * nf * pi * rgsafemath_core::sin_certified(nf * pi * u),
                     )
                 };
                 for alpha in 0..d {
@@ -652,8 +652,9 @@ impl<P: Pes + Send> ChirpedActionObjective<P> {
                     dphi[n * m_quad + m] = 0.0;
                 } else {
                     let nf = n as f64;
-                    phi[n * m_quad + m] = sqrt2 * (nf * pi * u).cos();
-                    dphi[n * m_quad + m] = -sqrt2 * nf * pi * (nf * pi * u).sin();
+                    phi[n * m_quad + m] = sqrt2 * rgsafemath_core::cos_certified(nf * pi * u);
+                    dphi[n * m_quad + m] =
+                        -sqrt2 * nf * pi * rgsafemath_core::sin_certified(nf * pi * u);
                 }
             }
         }

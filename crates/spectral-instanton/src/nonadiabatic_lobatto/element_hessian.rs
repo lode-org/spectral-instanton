@@ -767,7 +767,7 @@ impl ElementSpectrum {
             }
         }
         let at_time = exact_dot_f64(&hessian.coupling, own) + hessian.time * time;
-        let slope = norm(&image).hypot(at_time);
+        let slope = rgsafemath_core::hypot_certified(norm(&image), at_time);
         let gradient = Mat::from_fn(solver.size(), 2, |i, j| {
             if i < n && j == 0 {
                 gradient[i]

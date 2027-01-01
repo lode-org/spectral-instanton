@@ -193,12 +193,12 @@ pub fn combes_thomas_fd4_slope(
         (2.0 * rhs) / (b + (b * b + 4.0 * a * rhs).sqrt())
     };
     // cosh α = 1 + u, without the sum that drops a small u.
-    Ok(2.0 * (0.5 * u).sqrt().asinh())
+    Ok(2.0 * rgsafemath_core::asinh_certified((0.5 * u).sqrt()))
 }
 
 /// `cosh x - 1`, without the cancellation of the two terms for small `x`.
 fn cosh_minus_one(x: f64) -> f64 {
-    let half = (0.5 * x).sinh();
+    let half = rgsafemath_core::sinh_certified(0.5 * x);
     2.0 * half * half
 }
 
@@ -302,11 +302,12 @@ impl ChebMinimaxInverse {
         // `d/c = 1 + 2a/(b − a)`, and the inverse target is `1 + 2/(κ − 1)`. The
         // half angle keeps a small excess over one.
         let excess = a / c;
-        let acosh_s = 2.0 * (0.5 * excess).sqrt().asinh();
-        let degree = (2.0 * (1.0 / (kappa - 1.0)).sqrt().asinh() / acosh_s)
+        let acosh_s = 2.0 * rgsafemath_core::asinh_certified((0.5 * excess).sqrt());
+        let degree = (2.0 * rgsafemath_core::asinh_certified((1.0 / (kappa - 1.0)).sqrt())
+            / acosh_s)
             .ceil()
             .max(1.0) as usize;
-        let residual_bound = 1.0 / ((degree as f64) * acosh_s).cosh();
+        let residual_bound = 1.0 / rgsafemath_core::cosh_certified((degree as f64) * acosh_s);
         let mut ab = Vec::with_capacity(degree.saturating_sub(1));
         // `T_k(d/c) − 1` and its steps, all positive. The recurrence of `T_k`
         // itself has lost the interval once `d/c` rounds to one.
@@ -599,8 +600,8 @@ pub fn nearest_pole_cells(poles: &[c64], a: f64, b: f64) -> Result<Vec<PoleCell>
                     "nearest_pole_cells: real-axis pole requires log-distance branch",
                 ));
             }
-            let u_lo = ((lo - xi) / yi).asinh();
-            let u_hi = ((hi - xi) / yi).asinh();
+            let u_lo = rgsafemath_core::asinh_certified((lo - xi) / yi);
+            let u_hi = rgsafemath_core::asinh_certified((hi - xi) / yi);
             cells.push(PoleCell {
                 lo,
                 hi,
@@ -651,7 +652,7 @@ pub fn pole_metric_mesh(
             cell_idx += 1;
         }
         let c = &cells[cell_idx];
-        let e = c.re + c.abs_im * (c.u_lo + (u - cum[cell_idx])).sinh();
+        let e = c.re + c.abs_im * rgsafemath_core::sinh_certified(c.u_lo + (u - cum[cell_idx]));
         edges.push(e);
     }
     edges.push(b);
@@ -956,9 +957,12 @@ pub fn validated_window_contour(
             stack.push((x, c));
             continue;
         }
-        let m_bound = (g_norm / (1.0 - r_disk * g_norm)) * (-beta * (c.re - a - r_disk)).exp();
+        let m_bound = (g_norm / (1.0 - r_disk * g_norm))
+            * rgsafemath_core::exp_certified(-beta * (c.re - a - r_disk));
         let ratio = (4.0 * m_bound * length / tol).max(1.0);
-        let order = (0.5 * ratio.log2()).ceil().max(1.0) as usize;
+        let order = (0.5 * rgsafemath_core::log2_certified(ratio))
+            .ceil()
+            .max(1.0) as usize;
         let (phi_nodes, w01) = if let Some(pair) = quad_cache.get(&order) {
             pair.clone()
         } else {
@@ -975,7 +979,12 @@ pub fn validated_window_contour(
             let z = x + diff * t01;
             let gz = invert_shifted(a_mat, z)?;
             let exp_arg = -(z - za) * beta;
-            let weight_z = diff * w * exp_arg.exp();
+            let exp_r = rgsafemath_core::exp_certified(exp_arg.re);
+            let exp_val = c64::new(
+                exp_r * rgsafemath_core::cos_certified(exp_arg.im),
+                exp_r * rgsafemath_core::sin_certified(exp_arg.im),
+            );
+            let weight_z = diff * w * exp_val;
             for i in 0..n {
                 for j in 0..n {
                     result[(i, j)] += gz[(i, j)] * weight_z;

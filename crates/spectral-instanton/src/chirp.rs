@@ -85,7 +85,7 @@ impl AmplitudeProfile {
     }
 
     fn value(self, phi: f64) -> f64 {
-        1.0 + self.coefficient * (2.0 * phi).cos()
+        1.0 + self.coefficient * rgsafemath_core::cos_certified(2.0 * phi)
     }
 
     fn measure(self, phi: f64) -> f64 {
@@ -188,8 +188,8 @@ impl ChirpMap {
         }
         let wave = k as f64;
         let angle = wave * phi;
-        let cosine = angle.cos();
-        let sine = angle.sin();
+        let cosine = rgsafemath_core::cos_certified(angle);
+        let sine = rgsafemath_core::sin_certified(angle);
         if self.amplitude.mode() != AmplitudeMode::Envelope {
             return match order {
                 0 => cosine,
@@ -199,8 +199,8 @@ impl ChirpMap {
         }
         let amplitude = self.amplitude.value(phi);
         let twice = 2.0 * phi;
-        let slope = -2.0 * self.amplitude.coefficient() * twice.sin();
-        let curvature = -4.0 * self.amplitude.coefficient() * twice.cos();
+        let slope = -2.0 * self.amplitude.coefficient() * rgsafemath_core::sin_certified(twice);
+        let curvature = -4.0 * self.amplitude.coefficient() * rgsafemath_core::cos_certified(twice);
         match order {
             0 => amplitude * cosine,
             1 => slope * cosine - amplitude * wave * sine,
@@ -718,7 +718,10 @@ pub fn gram_matrices(k_count: usize, grid: &ChirpGrid) -> Result<(Vec<f64>, Vec<
             let p = grid.phi[t];
             for k in 0..k_count {
                 (slopes[k], values[k]) = if plain {
-                    (k as f64 * (k as f64 * p).sin(), (k as f64 * p).cos())
+                    (
+                        k as f64 * rgsafemath_core::sin_certified(k as f64 * p),
+                        rgsafemath_core::cos_certified(k as f64 * p),
+                    )
                 } else {
                     (-basis_value(grid, k, p, 1), basis_value(grid, k, p, 0))
                 };
@@ -833,7 +836,8 @@ pub fn fitted_map(
     if grid.map.is_plain() {
         return grid.map.with_centre(theta_star);
     }
-    let sigma = theta_star.sin() * (omega * width).sin();
+    let sigma =
+        rgsafemath_core::sin_certified(theta_star) * rgsafemath_core::sin_certified(omega * width);
     let mut fitted = ChirpMap::new(theta_star, sigma)?;
     fitted.amplitude = grid.map.amplitude;
     Ok(fitted)
@@ -1134,13 +1138,13 @@ pub fn chirped_strip(
     for pair in index.windows(2) {
         let left = amplitude[pair[0]];
         let right = amplitude[pair[1]];
-        let local = -(right / left).ln() / (pair[1] - pair[0]) as f64;
+        let local = -rgsafemath_core::ln_certified(right / left) / (pair[1] - pair[0]) as f64;
         if !(local > 0.0 && local.is_finite()) {
             return Ok(hold);
         }
         slope = slope.min(local);
     }
-    let tail_modes = (-allowance.get().ln()) / slope;
+    let tail_modes = (-rgsafemath_core::ln_certified(allowance.get())) / slope;
     if !tail_modes.is_finite() || tail_modes < 1.0 || tail_modes > usize::MAX as f64 {
         return Ok(hold);
     }
@@ -1204,7 +1208,7 @@ pub fn pole_width(
     let moment = fitted_map(coeff, k_count, masses, grid)?;
     let d = masses.len();
     let (nodes, samples, gap) = refined_samples(coeff, k_count, d, &grid.map, allowance)?;
-    let u_star = moment.theta_star.cos();
+    let u_star = rgsafemath_core::cos_certified(moment.theta_star);
     if !u_star.is_finite() {
         return Err(SiError::value(
             "the orbit coordinate has no refinement-checked pole width",
@@ -1353,20 +1357,24 @@ fn refined_samples(
 fn pole_phase(map: &ChirpMap) -> impl Fn(f64) -> Result<f64, SiError> {
     let half = 0.5 * map.theta_star;
     let sigma = map.sigma;
-    let endpoint = |x: f64| libm::asinh(2.0 * x.powi(2) / sigma).sinh();
-    let plus = endpoint(half.sin());
-    let minus = endpoint(half.cos());
+    let endpoint = |x: f64| {
+        rgsafemath_core::sinh_certified(rgsafemath_core::asinh_certified(2.0 * x.powi(2) / sigma))
+    };
+    let plus = endpoint(rgsafemath_core::sin_certified(half));
+    let minus = endpoint(rgsafemath_core::cos_certified(half));
     // log((p + hypot(1,p)) / (q + hypot(1,q))) without subtracting
     // nearly equal logarithms. The half angle supplies delta = p - q.
     let gap = |p: f64, q: f64, delta: f64| {
         let scale = (1.0 + p * p).sqrt() + (1.0 + q * q).sqrt();
         let displacement = delta * (1.0 + (p + q) / scale);
-        (displacement * (-libm::asinh(q)).exp()).ln_1p()
+        rgsafemath_core::ln1p_certified(
+            displacement * rgsafemath_core::exp_certified(-rgsafemath_core::asinh_certified(q)),
+        )
     };
     move |u| {
-        let half_angle = 0.5 * u.acos();
-        let from_plus = 2.0 * half_angle.sin().powi(2) / sigma;
-        let from_minus = 2.0 * half_angle.cos().powi(2) / sigma;
+        let half_angle = 0.5 * rgsafemath_core::acos_certified(u);
+        let from_plus = 2.0 * rgsafemath_core::sin_certified(half_angle).powi(2) / sigma;
+        let from_minus = 2.0 * rgsafemath_core::cos_certified(half_angle).powi(2) / sigma;
         let interior = plus - from_plus;
         let top = gap(plus, interior, from_plus);
         let bottom = gap(minus, -interior, from_minus);
@@ -1375,7 +1383,7 @@ fn pole_phase(map: &ChirpMap) -> impl Fn(f64) -> Result<f64, SiError> {
         {
             return Err(SiError::value("invalid pole sample in the chirp map"));
         }
-        Ok(2.0 * top.sqrt().atan2(bottom.sqrt()))
+        Ok(2.0 * rgsafemath_core::atan2_certified(top.sqrt(), bottom.sqrt()))
     }
 }
 
@@ -1387,7 +1395,7 @@ fn sample_on_chebyshev(
     let mut phase = Vec::with_capacity(n);
     let angle = pole_phase(series.map);
     for j in 0..n {
-        let u = ((j as f64 + 0.5) * PI / n as f64).cos();
+        let u = rgsafemath_core::cos_certified((j as f64 + 0.5) * PI / n as f64);
         let phi = angle(u)?;
         nodes.push(u);
         phase.push(phi);
@@ -1471,7 +1479,7 @@ fn trusted_sigma(poles: &[TrustedPole], u_star: f64, theta_star: f64) -> Option<
         if pole.im == 0.0 && pole.re.abs() <= 1.0 {
             continue;
         }
-        let sigma = (pole.re - u_star).hypot(pole.im);
+        let sigma = rgsafemath_core::hypot_certified(pole.re - u_star, pole.im);
         if ChirpMap::new(theta_star, sigma).is_err() {
             continue;
         }

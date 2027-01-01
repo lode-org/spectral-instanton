@@ -100,9 +100,11 @@ fn jacobi(u: f64, k1: f64) -> (f64, f64) {
     }
     let mut phase = 2.0_f64.powi(ratios.len() as i32) * a * u;
     for ratio in ratios.iter().rev() {
-        phase = 0.5 * (phase + (ratio * phase.sin()).asin());
+        phase = 0.5
+            * (phase
+                + rgsafemath_core::asin_certified(ratio * rgsafemath_core::sin_certified(phase)));
     }
-    phase.sin_cos()
+    rgsafemath_core::sincos_certified(phase)
 }
 
 /// The kink of a pendulum of frequency `omega` at the complementary modulus
@@ -120,7 +122,8 @@ fn pendulum(omega: f64, k1: f64) -> (Direction, f64) {
         zero: Zero::Dirichlet,
         mode: Box::new(move |tau| jacobi(omega * tau - k, k1).1),
         norm: norm / omega,
-        raw: (4.0 * k).ln() - (2.0 * modulus * norm / k1).ln(),
+        raw: rgsafemath_core::ln_certified(4.0 * k)
+            - rgsafemath_core::ln_certified(2.0 * modulus * norm / k1),
     };
     (direction, 4.0 * k / omega)
 }
@@ -133,7 +136,7 @@ fn far_kink(levels: u8, omega: f64, beta: f64) -> Direction {
     let n = f64::from(levels);
     assert!(beta * omega >= 75.0 * n);
     let sech = move |tau: f64| {
-        let decay = (-(omega * (tau - 0.25 * beta) / n).abs()).exp();
+        let decay = rgsafemath_core::exp_certified(-(omega * (tau - 0.25 * beta) / n).abs());
         2.0 * decay / (1.0 + decay * decay)
     };
     let norm = match levels {
@@ -146,7 +149,12 @@ fn far_kink(levels: u8, omega: f64, beta: f64) -> Direction {
         zero: Zero::Dirichlet,
         mode: Box::new(move |tau| sech(tau).powi(i32::from(levels))),
         norm,
-        raw: beta.ln() - 0.25 * beta * omega - 0.5 * (2.0 * norm / (4.0_f64.powf(n) * omega)).ln(),
+        raw: rgsafemath_core::ln_certified(beta)
+            - 0.25 * beta * omega
+            - 0.5
+                * rgsafemath_core::ln_certified(
+                    2.0 * norm / (rgsafemath_core::pow_certified(4.0_f64, n) * omega),
+                ),
     }
 }
 
@@ -184,7 +192,7 @@ fn bent(levels: [f64; 2], slopes: [f64; 2], at: f64, beta: f64) -> Direction {
         zero: Zero::None,
         mode: Box::new(|_| 0.0),
         norm: 0.0,
-        raw: -0.5 * (4.0 * dirichlet * neumann).ln(),
+        raw: -0.5 * rgsafemath_core::ln_certified(4.0 * dirichlet * neumann),
     }
 }
 
@@ -197,7 +205,7 @@ fn stairs(phases: Vec<f64>, beta: f64) -> Direction {
     // term is positive.
     let mut solutions = [[0.0, 1.0], [1.0, 0.0]];
     for phase in &phases {
-        let sinh = -0.5 * (-2.0 * phase).exp_m1();
+        let sinh = -0.5 * rgsafemath_core::expm1_certified(-2.0 * phase);
         let cosh = 1.0 - sinh;
         solutions = solutions.map(|[value, slope]| {
             [
@@ -207,7 +215,8 @@ fn stairs(phases: Vec<f64>, beta: f64) -> Direction {
         });
     }
     let [[dirichlet, _], [_, neumann]] = solutions;
-    let raw = -0.5 * (4.0 * dirichlet * neumann).ln() - phases.iter().sum::<f64>();
+    let raw = -0.5 * rgsafemath_core::ln_certified(4.0 * dirichlet * neumann)
+        - phases.iter().sum::<f64>();
     Direction {
         w: Box::new(move |tau| {
             let element = ((tau / h) as usize).min(phases.len() - 1);
@@ -225,29 +234,35 @@ fn eckart(omega: f64, beta: f64) -> Direction {
     let turns = beta * omega / (2.0 * PI);
     assert!(turns > 1.0);
     let (rate, height) = (2.0 * PI / beta, (turns - 1.0) * (turns + 1.0));
-    let sech2 = move |tau: f64| 1.0 / (1.0 + height * (rate * tau).cos().powi(2));
+    let sech2 =
+        move |tau: f64| 1.0 / (1.0 + height * rgsafemath_core::cos_certified(rate * tau).powi(2));
     Direction {
         w: Box::new(move |tau| {
             let s = sech2(tau);
             omega * omega * s * (2.0 - 3.0 * s)
         }),
         zero: Zero::Dirichlet,
-        mode: Box::new(move |tau| height.sqrt() * rate * (rate * tau).sin() * sech2(tau).sqrt()),
+        mode: Box::new(move |tau| {
+            height.sqrt() * rate * rgsafemath_core::sin_certified(rate * tau) * sech2(tau).sqrt()
+        }),
         norm: PI * omega * (1.0 - 1.0 / turns),
-        raw: -0.5 * (turns - 1.0).ln(),
+        raw: -0.5 * rgsafemath_core::ln_certified(turns - 1.0),
     }
 }
 
 /// A rotation of radius `r = 1 + depth cos 4πτ/β`, whose curvature is `r″/r`.
 fn rotation(depth: f64, beta: f64) -> Direction {
     let rate = 4.0 * PI / beta;
-    let radius = move |tau: f64| 1.0 + depth * (rate * tau).cos();
+    let radius = move |tau: f64| 1.0 + depth * rgsafemath_core::cos_certified(rate * tau);
     Direction {
-        w: Box::new(move |tau| -rate * rate * depth * (rate * tau).cos() / radius(tau)),
+        w: Box::new(move |tau| {
+            -rate * rate * depth * rgsafemath_core::cos_certified(rate * tau) / radius(tau)
+        }),
         zero: Zero::Neumann,
         mode: Box::new(radius),
         norm: 0.5 * beta * (1.0 + 0.5 * depth * depth),
-        raw: -0.5 * (0.5 * depth * depth).ln_1p() + 0.75 * (-depth * depth).ln_1p(),
+        raw: -0.5 * rgsafemath_core::ln1p_certified(0.5 * depth * depth)
+            + 0.75 * rgsafemath_core::ln1p_certified(-depth * depth),
     }
 }
 
@@ -278,7 +293,7 @@ fn kinked_rotation(depth: f64, beta: f64) -> Result<Direction, SiError> {
         zero: Zero::Neumann,
         mode: Box::new(move |tau| radius(fold(tau))),
         norm: 0.5 * beta * square,
-        raw: -0.5 * (square * mean(-2)).ln(),
+        raw: -0.5 * rgsafemath_core::ln_certified(square * mean(-2)),
     })
 }
 
@@ -297,7 +312,8 @@ fn frame(n: usize, seed: f64) -> Array2<f64> {
     let mut q = Array2::<f64>::eye(n);
     for i in 0..n {
         for j in i + 1..n {
-            let (sin, cos) = (seed + 0.7 * i as f64 + 0.4 * j as f64).sin_cos();
+            let (sin, cos) =
+                rgsafemath_core::sincos_certified(seed + 0.7 * i as f64 + 0.4 * j as f64);
             for row in 0..n {
                 let (a, b) = (q[[row, i]], q[[row, j]]);
                 q[[row, i]] = cos * a - sin * b;
@@ -421,12 +437,12 @@ impl<'p> Posed<'p> {
         let mut out = vec![0.0; dim * which.len()];
         for (c, j) in which.iter().enumerate() {
             for row in 0..dim {
-                let aside = self
-                    .stiff
-                    .map_or(0.0, |stiff| lean.sin() * self.along(row, stiff));
+                let aside = self.stiff.map_or(0.0, |stiff| {
+                    rgsafemath_core::sin_certified(lean) * self.along(row, stiff)
+                });
                 out[row * which.len() + c] = self.problem.scale
                     * (self.problem.directions[*j].mode)(tau)
-                    * (lean.cos() * self.along(row, *j) + aside);
+                    * (rgsafemath_core::cos_certified(lean) * self.along(row, *j) + aside);
             }
         }
         out
@@ -787,7 +803,7 @@ fn elements_beyond_every_degree_are_refused_though_their_changes_cancel() -> Res
     for long in [&[0][..], &[1], &[2], &[0, 1], &[1, 2], &[1, 3]] {
         for step in 0..=36 {
             // Decay lengths in the long elements, from 3 to 9.5e4.
-            let phase = 3.0 * 10.0_f64.powf(0.125 * f64::from(step));
+            let phase = 3.0 * rgsafemath_core::pow_certified(10.0_f64, 0.125 * f64::from(step));
             let mut phases = vec![0.9; 6];
             for element in long {
                 phases[*element] = phase;
@@ -965,7 +981,7 @@ fn central(omega: f64, k1: f64, bump: usize, size: f64) -> (Vec<Direction>, f64)
         let (sn, cn) = jacobi(omega * tau - k, k1);
         let dn = (1.0 - (modulus * sn).powi(2)).sqrt();
         let wave = |turns: f64| {
-            let (sin, cos) = (turns * rate * tau).sin_cos();
+            let (sin, cos) = rgsafemath_core::sincos_certified(turns * rate * tau);
             (cos, -turns * rate * sin)
         };
         match bump {
@@ -979,7 +995,7 @@ fn central(omega: f64, k1: f64, bump: usize, size: f64) -> (Vec<Direction>, f64)
         let (sn, cn) = jacobi(omega * tau - k, k1);
         let (shift, slope) = shape(tau);
         (
-            2.0 * (modulus * sn).asin() + size * shift,
+            2.0 * rgsafemath_core::asin_certified(modulus * sn) + size * shift,
             2.0 * modulus * omega * cn + size * slope,
         )
     };
@@ -992,19 +1008,22 @@ fn central(omega: f64, k1: f64, bump: usize, size: f64) -> (Vec<Direction>, f64)
         0.5 * beta * sum / f64::from(nodes)
     };
     let radius = |tau: f64| 6.0 + path(0.0, tau).0;
-    let turning = beta.ln()
+    let turning = rgsafemath_core::ln_certified(beta)
         - 0.5
-            * (4.0 * integral(&|tau| radius(tau).powi(2)) * integral(&|tau| radius(tau).powi(-2)))
-                .ln();
+            * rgsafemath_core::ln_certified(
+                4.0 * integral(&|tau| radius(tau).powi(2)) * integral(&|tau| radius(tau).powi(-2)),
+            );
     let kink = Direction {
-        w: Box::new(move |tau| -omega * omega * path(size, tau).0.cos()),
+        w: Box::new(move |tau| -omega * omega * rgsafemath_core::cos_certified(path(size, tau).0)),
         zero: Zero::Dirichlet,
         mode: Box::new(move |tau| path(size, tau).1),
         norm: integral(&|tau| path(size, tau).1.powi(2)),
         raw: exact.raw,
     };
     let stiff = Direction {
-        w: Box::new(move |tau| omega * omega * (2.0 + path(size, tau).0.sin())),
+        w: Box::new(move |tau| {
+            omega * omega * (2.0 + rgsafemath_core::sin_certified(path(size, tau).0))
+        }),
         zero: Zero::None,
         mode: Box::new(|_| 0.0),
         norm: 0.0,
@@ -1013,7 +1032,7 @@ fn central(omega: f64, k1: f64, bump: usize, size: f64) -> (Vec<Direction>, f64)
     let rotation = Direction {
         w: Box::new(move |tau| {
             let q = path(size, tau).0;
-            -omega * omega * q.sin() / (6.0 + q)
+            -omega * omega * rgsafemath_core::sin_certified(q) / (6.0 + q)
         }),
         zero: Zero::Neumann,
         mode: Box::new(move |tau| 6.0 + path(size, tau).0),
@@ -1164,7 +1183,7 @@ fn a_kink_that_turns_matches_the_hill_determinant() -> Result<(), SiError> {
         arr1(&[-0.03, 0.01, 0.015]),
     ];
     let chebyshev = |tau: f64| {
-        let c = (rate * tau).cos();
+        let c = rgsafemath_core::cos_certified(rate * tau);
         [1.0, 2.0 * c, 4.0 * c * c - 1.0]
     };
     let along = |tau: f64, power: i32| -> Array1<f64> {
@@ -1181,7 +1200,7 @@ fn a_kink_that_turns_matches_the_hill_determinant() -> Result<(), SiError> {
         let (e, f) = (&u / size, &b / size);
         let across = Array2::<f64>::eye(3) - outer(&e, &e);
         let stiff = arr2(&[[3.0, 0.4, 0.1], [0.4, 5.0, -0.6], [0.1, -0.6, 4.0]])
-            * (1.0 + 0.3 * (rate * tau).cos());
+            * (1.0 + 0.3 * rgsafemath_core::cos_certified(rate * tau));
         outer(&f, &e) + outer(&e, &f) - outer(&e, &e) * e.dot(&f) + across.dot(&stiff).dot(&across)
     };
     let kept = frame(4, 0.9).slice(s![.., ..3]).to_owned();
@@ -1206,7 +1225,9 @@ fn a_kink_that_turns_matches_the_hill_determinant() -> Result<(), SiError> {
             orbit_at: |tau: f64| Ok(vec![tau, 0.0, 0.0, 0.0]),
             modes_at: |tau: f64| {
                 Ok(DtnModes {
-                    dirichlet: (along(tau, 1) * (-rate * (rate * tau).sin())).to_vec(),
+                    dirichlet: (along(tau, 1)
+                        * (-rate * rgsafemath_core::sin_certified(rate * tau)))
+                    .to_vec(),
                     neumann: Vec::new(),
                 })
             },
@@ -1388,7 +1409,7 @@ fn narrow(w: Function, at: f64, width: f64, beta: f64) -> Direction {
                 }
             }
         }
-        -0.5 * (4.0 * y[0][1] * y[1][0]).ln()
+        -0.5 * rgsafemath_core::ln_certified(4.0 * y[0][1] * y[1][0])
     };
     let (coarse, fine) = (solved(300), solved(600));
     assert!((fine - coarse).abs() < 1e-5, "{fine} {coarse}");
@@ -1412,11 +1433,15 @@ fn half_the_step_gives_no_value_outside_its_bar() {
         let shapes: [(f64, Function); 4] = [
             (
                 0.05,
-                Box::new(move |s| 1.0 + 4.0 / ((s - at) / 0.05).cosh().powi(2)),
+                Box::new(move |s| {
+                    1.0 + 4.0 / rgsafemath_core::cosh_certified((s - at) / 0.05).powi(2)
+                }),
             ),
             (
                 0.02,
-                Box::new(move |s| 1.0 + 0.5 / (1.0 + ((s - at) / 0.02).exp())),
+                Box::new(move |s| {
+                    1.0 + 0.5 / (1.0 + rgsafemath_core::exp_certified((s - at) / 0.02))
+                }),
             ),
             (
                 0.05,
@@ -1645,12 +1670,14 @@ fn a_small_jump_beside_a_node_is_no_corner() -> Result<(), SiError> {
     ] {
         let beta = 2.0 * PI * turns;
         let (rate, reach) = (2.0 * PI / beta, (turns * turns - 1.0).sqrt());
-        let along = move |tau: f64| (reach * (rate * tau).cos()).asinh();
+        let along = move |tau: f64| {
+            rgsafemath_core::asinh_certified(reach * rgsafemath_core::cos_certified(rate * tau))
+        };
         let there = along(0.5 * beta * at);
         let mut jump = harmonic(1.2, beta);
         jump.w = Box::new(move |tau| {
             let q = along(tau);
-            1.5 + 0.5 * q.tanh() + if q < there { 1e-4 } else { 0.0 }
+            1.5 + 0.5 * rgsafemath_core::tanh_certified(q) + if q < there { 1e-4 } else { 0.0 }
         });
         let mut problem = Problem::new(beta, 2.0, vec![eckart(1.0, beta), jump]);
         let strict = problem.shoot(problem.panels(), 1e-7, 0)?;

@@ -4,6 +4,9 @@
 //! small chains, `serial` lines timing the one-pass contraction against the
 //! chain length, and `strong` lines timing the chunked contraction at a
 //! fixed length against the thread count.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use spectral_instanton::{ChainNode, GreenTransfer, SignedBorder};
 use std::time::Instant;
 

@@ -496,7 +496,9 @@ impl Bend {
     /// For a bend whose integral is `exp(gain)` of the harmonic one. A gain that is
     /// not negative leaves no room for `c`.
     fn new(plane: Vec<f64>, at_rest: f64, gain: f64) -> Result<Self, SiError> {
-        let gain_at = |x: f64| -> Result<f64, SiError> { Ok((SQRT_PI * x).ln() + ln_erfcx(x)?) };
+        let gain_at = |x: f64| -> Result<f64, SiError> {
+            Ok(rgsafemath_core::ln_certified(SQRT_PI * x) + ln_erfcx(x)?)
+        };
         let (mut low, mut high) = (1e-6_f64, 1e4_f64);
         let softness = if gain >= gain_at(high)? {
             f64::INFINITY
@@ -525,9 +527,11 @@ impl Bend {
         if self.softness.is_infinite() {
             return Ok([-change, 1.0, 0.0]);
         }
-        let x = self.softness * change.exp() * if negative { -1.0 } else { 1.0 };
+        let x = self.softness
+            * rgsafemath_core::exp_certified(change)
+            * if negative { -1.0 } else { 1.0 };
         let value = ln_erfcx(x)?;
-        let pole = 2.0 / SQRT_PI * (-value).exp();
+        let pole = 2.0 / SQRT_PI * rgsafemath_core::exp_certified(-value);
         let first = 2.0 * x - pole;
         let second = 2.0 + pole * first;
         Ok([value, -x * first, -(x * first + x * x * second)])
@@ -638,9 +642,15 @@ impl Bordered {
     fn log_det(&self) -> Result<(f64, i64), SiError> {
         let k = self.size - self.inside;
         let values = linalg::eigvalsh(&self.cells, self.size)?;
-        let sum: f64 = values.iter().map(|v| v.abs().ln()).sum();
+        let sum: f64 = values
+            .iter()
+            .map(|v| rgsafemath_core::ln_certified(v.abs()))
+            .sum();
         let negative = values.iter().filter(|v| **v < 0.0).count() as i64 - k as i64;
-        Ok((sum - 2.0 * k as f64 * self.unit.ln(), negative))
+        Ok((
+            sum - 2.0 * k as f64 * rgsafemath_core::ln_certified(self.unit),
+            negative,
+        ))
     }
 
     /// The solutions outside the border for `count` right sides in columns.
@@ -1061,11 +1071,11 @@ impl<P: Pes> Problem<'_, '_, P> {
                 .collect();
             let columns = from_columns(&columns, state.y.len());
             volume = (linalg::eigvalsh(&gram(&columns, k, &columns, k), k)?.iter())
-                .map(|v| v.ln())
+                .map(|v| rgsafemath_core::ln_certified(*v))
                 .sum();
         }
         let sum = -state.action - 0.5 * (state.log_det + even.0 + odd.0)
-            + 0.5 * dot(&velocity, &velocity).ln()
+            + 0.5 * rgsafemath_core::ln_certified(dot(&velocity, &velocity))
             + 0.5 * volume;
         Ok((sum, even.1 + odd.1 + state.negative as i64))
     }

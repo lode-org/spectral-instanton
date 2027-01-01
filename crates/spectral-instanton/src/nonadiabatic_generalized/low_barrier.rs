@@ -129,7 +129,7 @@ pub(super) struct Top {
 fn lower(system: &Reduced, x: f64) -> [f64; 2] {
     let [[v0, dv0, _], [v1, dv1, _]] = system.states(x);
     let (gap, slope) = (0.5 * (v0 - v1), 0.5 * (dv0 - dv1));
-    let root = gap.hypot(system.coupling);
+    let root = rgsafemath_core::hypot_certified(gap, system.coupling);
     [
         v0.min(v1) - system.coupling * (system.coupling / (gap.abs() + root)),
         0.5 * (dv0 + dv1) - gap * slope / root,
@@ -272,13 +272,13 @@ fn inverse_time(probability: f64) -> f64 {
         return 0.0;
     }
     if p >= 1.0 {
-        return 1.0 / (1.0 - (-1.0_f64).exp());
+        return 1.0 / (1.0 - rgsafemath_core::exp_certified(-1.0_f64));
     }
-    let rate = -(-p).ln_1p();
+    let rate = -rgsafemath_core::ln1p_certified(-p);
     let whole = (1.0 / rate).floor();
     // `ln` of what is left after the whole vibrations, as a part of `1/e`.
     let rest = 1.0 - whole * rate;
-    1.0 / (whole - (-rest).exp_m1() / p)
+    1.0 / (whole - rgsafemath_core::expm1_certified(-rest) / p)
 }
 
 /// Rate `k Z_R` over a barrier below [`LOW_BARRIER`].
@@ -357,7 +357,7 @@ pub fn low_barrier_rate(
             end_error = end_error.max(change.abs());
         }
     }
-    let rate_zr = ln_rate.exp() * omega;
+    let rate_zr = rgsafemath_core::exp_certified(ln_rate) * omega;
     let found = LowBarrierRate {
         rate_zr,
         level_error: passage.level_error(ends, 2.0 * SECTOR)?,

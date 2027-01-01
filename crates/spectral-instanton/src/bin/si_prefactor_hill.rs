@@ -1,6 +1,9 @@
 //! Head-to-head timing of the production stable-shooting prefactor and its
 //! refined-grid oracle on the solved two-coordinate proton well.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::env;
 use std::fs;
 use std::path::Path;

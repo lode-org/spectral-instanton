@@ -581,7 +581,7 @@ impl<P: Pes> Walker<'_, P> {
             let miss = (next.energy - here.energy - model).abs();
             let height = (last.total() - self.scale.level).abs();
             let allowed = STEP_MISS[0] * self.scale.quantum + STEP_MISS[1] * height;
-            let better = (allowed / miss.max(1.0e-3 * allowed)).cbrt();
+            let better = rgsafemath_core::cbrt_certified(allowed / miss.max(1.0e-3 * allowed));
             if miss > 8.0 * allowed && step > 1.0e-3 * self.scale.width {
                 step *= (0.8 * better).clamp(0.1, 0.5);
                 continue;
@@ -866,7 +866,7 @@ fn descend(here: &Local, step: f64, missed: &[f64]) -> Result<Vec<f64>, SiError>
     // Exact for a pull that is linear in the distance.
     let go = |value: f64, pull: f64, time: f64| {
         if (value * time).abs() > 1.0e-9 {
-            pull * (-value * time).exp_m1() / value
+            pull * rgsafemath_core::expm1_certified(-value * time) / value
         } else {
             -pull * time
         }
@@ -930,7 +930,11 @@ fn hindered(harmonic: f64, mean: f64, spread: f64, constant: f64) -> (f64, f64) 
         if harmonic <= 0.0 {
             0.0
         } else {
-            (harmonic.powf(-power) + mean.powf(-power)).powf(-1.0 / power)
+            rgsafemath_core::pow_certified(
+                rgsafemath_core::pow_certified(harmonic, -power)
+                    + rgsafemath_core::pow_certified(mean, -power),
+                -1.0 / power,
+            )
         }
     };
     // For a linear rotor the exponent of 2 gives the lowest level of

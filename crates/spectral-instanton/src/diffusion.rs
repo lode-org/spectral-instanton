@@ -34,7 +34,7 @@ pub(crate) struct GapCurve {
 impl GapCurve {
     fn root(&self, q: f64) -> (f64, f64) {
         let half = self.reorganization * q + 0.5 * self.driving;
-        (half, half.hypot(self.coupling))
+        (half, rgsafemath_core::hypot_certified(half, self.coupling))
     }
 
     fn value(&self, q: f64) -> f64 {

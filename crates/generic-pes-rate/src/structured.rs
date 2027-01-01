@@ -84,7 +84,7 @@ pub fn logdet_constant_ring(
     for j in 0..beads {
         let theta = 2.0 * std::f64::consts::PI * j as f64 / beads as f64;
         let mut block = mean.to_vec();
-        let shift = -2.0 * spring * theta.cos();
+        let shift = -2.0 * spring * rgsafemath_core::cos_certified(theta);
         for a in 0..n {
             block[a * n + a] += shift;
         }
@@ -108,7 +108,7 @@ pub fn logdet_circulant_spikes(
     let lam = fft_forward_real(first_column);
     let mut scale = 0.0_f64;
     for (re, im) in &lam {
-        let norm = re.hypot(*im);
+        let norm = rgsafemath_core::hypot_certified(*re, *im);
         if norm > scale {
             scale = norm;
         }
@@ -116,11 +116,11 @@ pub fn logdet_circulant_spikes(
     let zero_tol = relative_zero_tolerance(scale, n);
     let mut log_c = 0.0;
     for (k, (re, im)) in lam.iter().enumerate() {
-        let norm = re.hypot(*im);
+        let norm = rgsafemath_core::hypot_certified(*re, *im);
         if norm <= zero_tol {
             return Err(GenericPesError::Saddle(SaddleError::Singular(k)));
         }
-        log_c += norm.ln();
+        log_c += rgsafemath_core::ln_certified(norm);
     }
     let r = spikes.len();
     let mut gram = vec![0.0; r * r];
@@ -143,7 +143,7 @@ fn circulant_solve(first_column: &[f64], rhs: &[f64]) -> Vec<f64> {
     let mut mixed = vec![(0.0, 0.0); n];
     let mut scale = 0.0_f64;
     for (re, im) in &lam {
-        let norm = re.hypot(*im);
+        let norm = rgsafemath_core::hypot_certified(*re, *im);
         if norm > scale {
             scale = norm;
         }
@@ -151,7 +151,7 @@ fn circulant_solve(first_column: &[f64], rhs: &[f64]) -> Vec<f64> {
     let floor = relative_zero_tolerance(scale, n);
     for k in 0..n {
         let (lr, li) = lam[k];
-        let norm = lr.hypot(li);
+        let norm = rgsafemath_core::hypot_certified(lr, li);
         let (lr, li) = if norm <= floor {
             (floor, 0.0)
         } else {
@@ -223,7 +223,7 @@ fn solve_constant_ring(
     for j in 0..beads {
         let theta = 2.0 * std::f64::consts::PI * j as f64 / beads as f64;
         let mut block = mean.to_vec();
-        let shift = -2.0 * spring * theta.cos();
+        let shift = -2.0 * spring * rgsafemath_core::cos_certified(theta);
         for a in 0..n {
             block[a * n + a] += shift;
         }

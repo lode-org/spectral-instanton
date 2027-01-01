@@ -8,6 +8,9 @@
 //! `--asymmetric-target`, `--proton-target`); the bars are estimates, not
 //! certified bounds.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -214,7 +217,7 @@ fn corrected(lead: &LadderEstimate, gamma: &LadderEstimate) -> Result<Corrected,
         ));
     }
     let fixed = Corrected {
-        linear: lead.value + factor.ln(),
+        linear: lead.value + rgsafemath_core::ln_certified(factor),
         linear_bar: lead.bar + gamma.bar / factor,
         cumulant: lead.value + gamma.value,
         cumulant_bar: lead.bar + gamma.bar,
@@ -309,7 +312,7 @@ fn eckart(
             beta,
             hbar: 1.0,
         };
-        let offset = beta * pes.barrier + (2.0 * PI * beta).ln();
+        let offset = beta * pes.barrier + rgsafemath_core::ln_certified(2.0 * PI * beta);
         let row = Row {
             rate: &rate,
             x_ts: &origin,
@@ -422,7 +425,7 @@ fn asymmetric(
             beta,
             hbar: 1.0,
         };
-        let offset = 0.5 * (2.0 * PI * beta).ln();
+        let offset = 0.5 * rgsafemath_core::ln_certified(2.0 * PI * beta);
         let row = Row {
             rate: &rate,
             x_ts: &top,
@@ -452,7 +455,10 @@ fn asymmetric(
             }
         };
         let ln_k1 = fixed.linear + offset;
-        let (k0, k1) = ((ladder.lead.value + offset).exp(), ln_k1.exp());
+        let (k0, k1) = (
+            rgsafemath_core::exp_certified(ladder.lead.value + offset),
+            rgsafemath_core::exp_certified(ln_k1),
+        );
         let top_rung = &ladder.rungs[ladder.rungs.len() - 1];
         if !all_finite(&[k0, k1, ladder.gamma.value]) {
             refused(&mut table, "non-finite derived output");

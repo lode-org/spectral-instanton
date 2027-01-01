@@ -1093,7 +1093,8 @@ impl Turned<'_> {
                 }
                 Beyond::Limit { limit, power } => {
                     let first = arm + change * far.places[last];
-                    let left = (far.values[last] - limit) * (first / length).powf(power);
+                    let left = (far.values[last] - limit)
+                        * rgsafemath_core::pow_certified(first / length, power);
                     let relative = change / length;
                     [
                         limit + left,
@@ -1289,7 +1290,10 @@ impl Turned<'_> {
             .sqrt();
         let width = number.sqrt().recip();
         let widening = -0.25 * width * first / (number * number);
-        Some((wave / width).hypot(width * slope - widening * wave))
+        Some(rgsafemath_core::hypot_certified(
+            wave / width,
+            width * slope - widening * wave,
+        ))
     }
 }
 

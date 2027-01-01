@@ -102,7 +102,10 @@ impl Vibrations {
         let modes = (stable.into_iter())
             .map(|(square, v)| {
                 let omega = square.sqrt();
-                (v, 0.5 / (omega * (0.5 * beta * omega).tanh()))
+                (
+                    v,
+                    0.5 / (omega * rgsafemath_core::tanh_certified(0.5 * beta * omega)),
+                )
             })
             .collect();
         let unstable = unstable.into_iter().map(|(_, v)| (v, beta / 8.0)).collect();
@@ -220,8 +223,8 @@ fn excess(s: f64, width: f64) -> f64 {
         return 0.0;
     }
     let q = s / width;
-    let density = (-0.5 * q * q).exp() / (2.0 * PI).sqrt();
-    (width * density - 0.5 * s * libm::erfc(q / SQRT_2)).max(0.0)
+    let density = rgsafemath_core::exp_certified(-0.5 * q * q) / (2.0 * PI).sqrt();
+    (width * density - 0.5 * s * rgsafemath_core::erfc_certified(q / SQRT_2)).max(0.0)
 }
 
 /// Width `σ` of the fluctuations of an orbit across each crease of `normals`,
@@ -1048,13 +1051,13 @@ pub(crate) mod tests {
             let (x, y) = (r[0] - self.at[0], r[1] - self.at[1]);
             let s = a * x + b * y;
             let q = (s / Self::REACH).powi(4);
-            let half = 0.5 * self.jump * (-0.25 * q).exp();
+            let half = 0.5 * self.jump * rgsafemath_core::exp_certified(-0.25 * q);
             let u = a * y - b * x;
             (s, q, half * (1.0 + self.growth * u), half * self.growth)
         }
 
         fn energy_and_gradient(&self, r: &[f64]) -> (f64, [f64; 3]) {
-            let tanh = r[0].tanh();
+            let tanh = rgsafemath_core::tanh_certified(r[0]);
             let bell = 1.0 - tanh * tanh;
             let slope = -2.0 * bell * tanh;
             let off = r[1] - self.ridge * bell;
@@ -1078,7 +1081,7 @@ pub(crate) mod tests {
         }
 
         fn hessian(&self, r: &[f64]) -> [f64; 9] {
-            let tanh = r[0].tanh();
+            let tanh = rgsafemath_core::tanh_certified(r[0]);
             let bell = 1.0 - tanh * tanh;
             let slope = -2.0 * bell * tanh;
             let bend = 2.0 * bell * (2.0 * tanh * tanh - bell);
@@ -1335,7 +1338,9 @@ pub(crate) mod tests {
         let phis = [0.0, 0.5 * PI, PI];
         let widths = widths_across(&system, BETA, &orbit, &along, &saddle, &normals, &phis)?;
         let omega = saddle[8].sqrt();
-        let bend = (0.5 / (omega * (0.5 * BETA * omega).tanh()) / MASSES[0]).sqrt();
+        let bend =
+            (0.5 / (omega * rgsafemath_core::tanh_certified(0.5 * BETA * omega)) / MASSES[0])
+                .sqrt();
         let free = (BETA / 8.0 / MASSES[0]).sqrt();
         for (row, least) in widths.iter().zip([free, bend]) {
             assert!(row.iter().all(|width| *width > 0.99 * least), "{widths:?}");
@@ -1490,7 +1495,7 @@ pub(crate) mod tests {
             let mean: f64 = (-8000..8000)
                 .map(|i| {
                     let u = step * (i as f64 + 0.5);
-                    let density = (-0.5 * u * u).exp() / (2.0 * PI).sqrt();
+                    let density = rgsafemath_core::exp_certified(-0.5 * u * u) / (2.0 * PI).sqrt();
                     step * density * (s + width * u).max(0.0)
                 })
                 .sum();
@@ -1552,7 +1557,7 @@ pub(crate) mod tests {
     #[test]
     fn a_jump_shows_beside_a_much_larger_change_of_the_force() {
         for place in [-0.95, -0.8, -0.6, -0.13, 0.02, 0.715] {
-            let steep = |x: f64| 0.05 * (2.5 * x).exp();
+            let steep = |x: f64| 0.05 * rgsafemath_core::exp_certified(2.5 * x);
             let (at, size) = crossed(|x| steep(x) + if x > place { 2.6e-3 } else { 0.0 })
                 .unwrap_or_else(|| panic!("nothing at {place}"));
             assert!((at - place).abs() < 0.02, "{at} for {place}");
@@ -1562,7 +1567,7 @@ pub(crate) mod tests {
 
     #[test]
     fn only_a_jump_of_the_force_is_one() {
-        let smooth = |x: f64| (3.0 * x).sin();
+        let smooth = |x: f64| rgsafemath_core::sin_certified(3.0 * x);
         let (at, size) = jump_of(|x| smooth(x) + if x > 0.3 { 1.0e-2 } else { 0.0 }).expect("jump");
         assert!(
             (at - 0.3).abs() < 0.05 && (size[0] - 1.0e-2).abs() < 2.0e-3,
@@ -1571,7 +1576,7 @@ pub(crate) mod tests {
         assert!(jump_of(smooth).is_none());
         // A kink of the force and a jump of the curvature.
         assert!(jump_of(|x| (x - 0.3).abs()).is_none());
-        assert!(crossed(|x| 0.05 * (2.5 * x).exp()).is_none());
+        assert!(crossed(|x| 0.05 * rgsafemath_core::exp_certified(2.5 * x)).is_none());
         // Noise.
         let mut state = 7_u32;
         assert!(jump_of(move |x| {

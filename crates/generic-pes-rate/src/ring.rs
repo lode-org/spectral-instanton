@@ -460,8 +460,9 @@ fn unstable_rayleigh<P: Pes>(ring: &Ring, pes: &mut P) -> f64 {
     let eps = 1e-6;
     let mut dir = vec![0.0; ring.beads * ring.dof];
     for bead in 0..ring.beads {
-        dir[ring.index(bead, 0)] =
-            (2.0 * std::f64::consts::PI * bead as f64 / ring.beads as f64).cos();
+        dir[ring.index(bead, 0)] = rgsafemath_core::cos_certified(
+            2.0 * std::f64::consts::PI * bead as f64 / ring.beads as f64,
+        );
     }
     let norm = nrm2_slice(&dir).max(1e-30);
     let mut shifted = ring.clone();
@@ -491,7 +492,8 @@ pub fn cosine_warm_start(
     let dof = x_saddle.len();
     let mut x = vec![0.0; beads * dof];
     for bead in 0..beads {
-        let c = (2.0 * std::f64::consts::PI * bead as f64 / beads as f64).cos();
+        let c =
+            rgsafemath_core::cos_certified(2.0 * std::f64::consts::PI * bead as f64 / beads as f64);
         for a in 0..dof {
             x[bead * dof + a] = x_saddle[a] + amplitude * mode[a] * c;
         }

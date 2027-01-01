@@ -57,9 +57,9 @@ impl Eckart {
 
     fn local(&self, x: f64) -> (f64, f64, f64) {
         let u = x / self.width;
-        let sech = u.cosh().recip();
+        let sech = rgsafemath_core::cosh_certified(u).recip();
         let sech2 = sech * sech;
-        let tanh = u.tanh();
+        let tanh = rgsafemath_core::tanh_certified(u);
         let energy = self.barrier * sech2;
         let gradient = -2.0 * self.barrier * sech2 * tanh / self.width;
         let curvature =
@@ -109,7 +109,7 @@ impl Pes for Eckart {
         let (_, _, curvature) = self.local(x[0]);
         let value = curvature * v[0];
         let u = x[0] / self.width;
-        let tanh = u.tanh();
+        let tanh = rgsafemath_core::tanh_certified(u);
         let tanh2 = tanh * tanh;
         let sech2 = 1.0 - tanh2;
         let cubic_derivative =
@@ -163,7 +163,7 @@ impl AsymmetricEckart {
 
     /// `[V, V', V'', V''', V'''']` at `x`.
     fn jet(&self, x: f64) -> [f64; 5] {
-        let t = (x / self.width).tanh();
+        let t = rgsafemath_core::tanh_certified(x / self.width);
         let horner = |p: &[f64]| p.iter().rev().fold(0.0, |acc, c| acc * t + c);
         let mut p = self.polynomial();
         let mut out = [0.0; 5];
@@ -198,7 +198,7 @@ impl AsymmetricEckart {
                 "asymmetric Eckart has no interior barrier top",
             ));
         }
-        let x = self.width * t.atanh();
+        let x = self.width * rgsafemath_core::atanh_certified(t);
         let energy = self.jet(x)[0];
         if !(x.is_finite() && energy.is_finite()) {
             return Err(SiError::value(
@@ -370,8 +370,11 @@ pub fn semiclassical_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<f
     // α (β_red − 1)² / β_red, as α (β_red − 1) ((β_red − 1) / β_red).
     // Dividing before the second multiply stays finite when (β_red − 1)²
     // overflows, and it does not cancel as β_red → 1⁺.
-    let log_prefactor =
-        (2.0_f64).ln() + 0.5 * (std::f64::consts::PI.ln() + opacity.ln() - reduced_beta.ln());
+    let log_prefactor = rgsafemath_core::ln_certified(2.0_f64)
+        + 0.5
+            * (rgsafemath_core::ln_certified(std::f64::consts::PI)
+                + rgsafemath_core::ln_certified(opacity)
+                - rgsafemath_core::ln_certified(reduced_beta));
     let gap = reduced_beta - 1.0;
     let log_rate = log_prefactor + opacity * (gap * (gap / reduced_beta));
     if !log_rate.is_finite() {
@@ -445,7 +448,7 @@ pub fn error_function_crossover_truncation(
         return Err(SiError::runtime("the normal tail left [0, 1/2]"));
     }
     let phi_cdf = 1.0 - tail_half;
-    let delta_ln_kappa = (-tail_half).ln_1p();
+    let delta_ln_kappa = rgsafemath_core::ln1p_certified(-tail_half);
     let normal_pdf = rgsafemath_core::normal_pdf_certified(z);
     let d_ln_phi_dz = normal_pdf / phi_cdf;
     let parameter_bar = (d_ln_phi_dz * sigma_z).abs();
@@ -498,7 +501,7 @@ pub fn eckart_exact_transmission(barrier: &Eckart, energy: f64) -> Result<f64, S
     // `1/P = 1 + cosh²(shape/2)/sinh²(wave/2)`. This form stays at most 1 when
     // rounded, also far above the barrier, where `P` is 1 to the last bit.
     let log_ratio = 2.0 * (log_cosh(0.5 * shape) - log_sinh_positive(0.5 * wave));
-    let probability = libm::exp(-softplus(log_ratio));
+    let probability = rgsafemath_core::exp_certified(-softplus(log_ratio));
     if !(probability >= 0.0 && probability <= 1.0) {
         return Err(SiError::runtime(
             "Eckart transmission left the probability interval",
@@ -515,7 +518,7 @@ fn midpoint_integral(
 ) -> Result<f64, SiError> {
     let integral = gauss_jacobi_quad::midpoint_integral(upper, panels, |scaled| {
         let probability = eckart_exact_transmission(barrier, scaled / beta)?;
-        Ok::<f64, SiError>(libm::exp(-scaled) * probability)
+        Ok::<f64, SiError>(rgsafemath_core::exp_certified(-scaled) * probability)
     })?;
     if !(integral > 0.0 && integral.is_finite()) {
         return Err(SiError::runtime(
@@ -553,7 +556,7 @@ pub fn exact_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<ExactQuan
             .checked_add(fine_panels as u64)
             .ok_or_else(|| SiError::runtime("Eckart energy-evaluation count overflowed"))?;
         let discretization = (fine - coarse).abs();
-        let tail = libm::exp(-upper);
+        let tail = rgsafemath_core::exp_certified(-upper);
         let charged = certified_math::charged_steps(fine_panels)
             .ok_or_else(|| SiError::runtime("Eckart quadrature roundoff count overflowed"))?;
         let accumulation = charged as f64 * f64::EPSILON;
@@ -565,13 +568,13 @@ pub fn exact_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<ExactQuan
         let roundoff = accumulation / (1.0 - accumulation) * fine;
         let relative = (discretization + tail + roundoff) / fine;
         let integral = fine + (fine - coarse) / 3.0;
-        let log_kappa = beta * barrier.barrier + libm::log(integral);
+        let log_kappa = beta * barrier.barrier + rgsafemath_core::ln_certified(integral);
         let final_steps = certified_math::charged_steps(8)
             .ok_or_else(|| SiError::runtime("Eckart final roundoff count overflowed"))?;
         let final_accumulation = final_steps as f64 * f64::EPSILON;
         let final_roundoff =
             final_accumulation / (1.0 - final_accumulation) * (1.0 + log_kappa.abs());
-        let bar = (libm::log1p(relative) + final_roundoff).next_up();
+        let bar = (rgsafemath_core::ln1p_certified(relative) + final_roundoff).next_up();
         if bar <= LN_KAPPA_TARGET {
             return Ok(ExactQuantumRate {
                 log_kappa,
@@ -652,7 +655,7 @@ pub fn shooting_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<Shooti
     // scattering energy integral instead carries the steepest-descent
     // Jacobian d beta / d E.  On the Eckart orbit their ratio is
     // sqrt(reduced_beta - 1).
-    let energy_saddle_conversion = -0.5 * (reduced_beta - 1.0).ln();
+    let energy_saddle_conversion = -0.5 * rgsafemath_core::ln_certified(reduced_beta - 1.0);
     let log_kappa = qtst_log_kappa + longitudinal_conversion + energy_saddle_conversion;
     if !log_kappa.is_finite() {
         return Err(SiError::runtime("the Eckart shooting rate was not finite"));
@@ -708,7 +711,7 @@ pub fn cold_eckart_rate_with_options(
     let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, options)?;
     let qtst_log_kappa = rate.log_kappa;
     let longitudinal_conversion = -rate.log_det;
-    let energy_saddle_conversion = -0.5 * (reduced_beta - 1.0).ln();
+    let energy_saddle_conversion = -0.5 * rgsafemath_core::ln_certified(reduced_beta - 1.0);
     let log_kappa = qtst_log_kappa + longitudinal_conversion + energy_saddle_conversion;
     if !log_kappa.is_finite() {
         return Err(SiError::runtime(

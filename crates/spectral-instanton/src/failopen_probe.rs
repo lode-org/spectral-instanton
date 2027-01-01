@@ -221,7 +221,7 @@ fn a_representable_eckart_group_survives_an_overflowing_product() {
     assert_eq!(action.to_bits(), (-pi / 2.0).to_bits());
     assert_eq!(kinetic.to_bits(), pi.to_bits());
     let rate = crate::gamma2::eckart_semiclassical(mass, width, height, b).expect("semiclassical");
-    let expected_rate = 0.5 * (2.0 * pi * kinetic).ln() - action;
+    let expected_rate = 0.5 * rgsafemath_core::ln_certified(2.0 * pi * kinetic) - action;
     assert_eq!(rate.to_bits(), expected_rate.to_bits());
 
     let mass = 2.0_f64.powi(400);
@@ -236,7 +236,7 @@ fn a_representable_eckart_group_survives_an_overflowing_product() {
     assert_eq!(kinetic.to_bits(), gamma.to_bits());
     let rate =
         crate::gamma2::eckart_semiclassical(mass, width, height, b).expect("wide semiclassical");
-    let expected_rate = 0.5 * (2.0 * pi * kinetic).ln() - action;
+    let expected_rate = 0.5 * rgsafemath_core::ln_certified(2.0 * pi * kinetic) - action;
     assert_eq!(rate.to_bits(), expected_rate.to_bits());
 
     let zero = "the Eckart parameter is not positive";
@@ -306,11 +306,12 @@ fn an_exact_eckart_group_rounds_once() {
         let group = f64::from_bits(group_bits);
         let gamma = std::f64::consts::PI * group.sqrt();
         let b = 2.0_f64;
-        let correction =
-            -0.5 * (b - 1.0).ln() + std::f64::consts::PI * std::f64::consts::PI / (4.0 * gamma);
+        let correction = -0.5 * rgsafemath_core::ln_certified(b - 1.0)
+            + std::f64::consts::PI * std::f64::consts::PI / (4.0 * gamma);
         let action = -0.5 * gamma;
         let kinetic = gamma;
-        let rate = 0.5 * (2.0 * std::f64::consts::PI * kinetic).ln() - action;
+        let rate =
+            0.5 * rgsafemath_core::ln_certified(2.0 * std::f64::consts::PI * kinetic) - action;
         assert_eq!(
             crate::eckart_penetration(mass, width, height, b)
                 .expect("penetration")

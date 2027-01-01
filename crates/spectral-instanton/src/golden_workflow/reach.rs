@@ -620,7 +620,7 @@ impl<'a> Vibrations<'a> {
 
 /// Mean square of a harmonic vibration with the mass 1.
 pub(super) fn mean_square(frequency: f64, beta: f64) -> f64 {
-    0.5 / (frequency * (0.5 * beta * frequency).tanh())
+    0.5 / (frequency * rgsafemath_core::tanh_certified(0.5 * beta * frequency))
 }
 
 #[cfg(test)]
@@ -674,7 +674,8 @@ pub(super) mod tests {
             let expected = beta * quartic * square.powi(2);
             assert!((found - expected).abs() < 1e-3, "{found} {expected}");
             let (change, slope) = (change.unwrap(), 3.0 * square.sqrt());
-            let expected = ((1.0 + 0.5 * slope).powi(2) + slope.powi(2)).ln();
+            let expected =
+                rgsafemath_core::ln_certified((1.0 + 0.5 * slope).powi(2) + slope.powi(2));
             assert!((change.ln_error - expected).abs() < 1e-5, "{change:?}");
             let ends = change.ratios.unwrap().map(|ratio| (ratio - 1.0).abs());
             assert!(
@@ -807,7 +808,7 @@ pub(super) mod tests {
             a[2] * b[0] - a[0] * b[2],
             a[0] * b[1] - a[1] * b[0],
         ];
-        let angle = blue_norm2(&across).atan2(exact_dot_f64(&a, &b));
+        let angle = rgsafemath_core::atan2_certified(blue_norm2(&across), exact_dot_f64(&a, &b));
         ([blue_norm2(&a), blue_norm2(&b)], angle)
     }
 

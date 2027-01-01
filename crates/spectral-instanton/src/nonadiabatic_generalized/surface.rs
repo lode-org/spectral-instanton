@@ -289,7 +289,8 @@ impl Surface {
     /// `ln` of the sum of `|c(0)|` over the paths without a rate that change the state.
     fn ln_unknown(&self) -> f64 {
         let unknown = self.hopping().filter(|p| p.rate.is_err());
-        largest_exponent(unknown.clone()) + scaled_sum(unknown, |p| p.flux.abs()).ln()
+        largest_exponent(unknown.clone())
+            + rgsafemath_core::ln_certified(scaled_sum(unknown, |p| p.flux.abs()))
     }
 
     /// Whether branches without a value are missing from the rate.
@@ -314,7 +315,7 @@ impl Surface {
     pub(super) fn ln_correlation(&self) -> f64 {
         let sum = scaled_sum(self.paths.iter(), |p| p.flux);
         if sum > 0.0 {
-            largest_exponent(self.paths.iter()) + sum.ln()
+            largest_exponent(self.paths.iter()) + rgsafemath_core::ln_certified(sum)
         } else {
             f64::INFINITY
         }
@@ -323,14 +324,14 @@ impl Surface {
     /// `ln` of the rate in reduced units, `None` without a positive one.
     fn ln_rate(&self) -> Option<f64> {
         let rate = self.sum(|p| p.rate.unwrap_or(0.0));
-        (rate > 0.0).then(|| self.ln_scale() + rate.ln())
+        (rate > 0.0).then(|| self.ln_scale() + rgsafemath_core::ln_certified(rate))
     }
 
     /// Relative change of the rate from this surface to `other`. It is zero when neither
     /// has a rate, and infinite when one of them has none.
     pub(super) fn rate_change(&self, other: &Self) -> f64 {
         match (self.ln_rate(), other.ln_rate()) {
-            (Some(before), Some(after)) => (after - before).exp_m1().abs(),
+            (Some(before), Some(after)) => rgsafemath_core::expm1_certified(after - before).abs(),
             (None, None) => 0.0,
             _ => f64::INFINITY,
         }
@@ -393,7 +394,9 @@ fn scaled_sum<'a>(
 ) -> f64 {
     let scale = largest_exponent(paths.clone());
     paths
-        .map(|p| p.multiplicity as f64 * value(p) * (p.ln_weight - scale).exp())
+        .map(|p| {
+            p.multiplicity as f64 * value(p) * rgsafemath_core::exp_certified(p.ln_weight - scale)
+        })
         .sum()
 }
 
@@ -568,7 +571,7 @@ impl<'a> Branches<'a> {
                 multiplicity,
                 sigma: point.ring.sigma,
                 action: value.action,
-                ln_weight: value.ln_weight + part.ln(),
+                ln_weight: value.ln_weight + rgsafemath_core::ln_certified(part),
                 flux: value.flux,
                 rate: rate.map(|()| 0.0),
                 response: value.response,
@@ -643,17 +646,20 @@ impl<'a> Branches<'a> {
         let mut change = None;
         if let Some(distant) = distant {
             let rates = near.ln_rate().zip(distant.surface.ln_rate());
-            let differ = |(near, far): (f64, f64)| (near - far).abs() > LARGEST_DISAGREEMENT.ln();
+            let differ = |(near, far): (f64, f64)| {
+                (near - far).abs() > rgsafemath_core::ln_certified(LARGEST_DISAGREEMENT)
+            };
             if unreliable || (compared && rates.is_none_or(differ)) {
                 let holds = !gap && !compared && !near.is_unresolved();
                 let rates = rates.filter(|_| holds);
                 return Ok(Choice {
-                    surface_change: rates.map(|(near, far)| (near - far).exp_m1()),
+                    surface_change: rates
+                        .map(|(near, far)| rgsafemath_core::expm1_certified(near - far)),
                     ..distant
                 });
             }
             if !distant.surface.is_unresolved() {
-                change = rates.map(|(near, far)| (far - near).exp_m1());
+                change = rates.map(|(near, far)| rgsafemath_core::expm1_certified(far - near));
             }
         }
         Ok(Choice {
@@ -870,7 +876,7 @@ impl<'a> Branches<'a> {
             let mut found = farther.map(|&x| branches.at(x));
             let far = found.find(|far| far.ln_rate().is_some() && !far.is_unresolved())?;
             Some(GoldenLimit {
-                farther: (far.ln_rate()? - own.ln_rate()?).exp(),
+                farther: rgsafemath_core::exp_certified(far.ln_rate()? - own.ln_rate()?),
                 time_change: branches.time_change(&far)?,
                 coupling_change,
                 hop_exponent: self.hop_exponent(surface),
@@ -960,7 +966,9 @@ impl<'a> Branches<'a> {
 /// Relative change of the rate of a surface to that of second order in the coupling.
 fn higher_orders(surface: &Surface, second_order: &Surface) -> Option<f64> {
     let (rate, limit) = (surface.ln_rate()?, second_order.ln_rate()?);
-    Some((rate - limit + 2.0 * WEAKER.ln()).exp_m1())
+    Some(rgsafemath_core::expm1_certified(
+        rate - limit + 2.0 * rgsafemath_core::ln_certified(WEAKER),
+    ))
 }
 
 /// Position in `[-1, 1]` of the smallest value of the polynomial through

@@ -503,7 +503,7 @@ impl Correlation {
         let curvature = self.action_curvature(s)?;
         // Behind a singularity both signs can change together.
         let here = self.log(s, 0.0);
-        let square = curvature * here.log_determinant.im.cos().signum();
+        let square = curvature * rgsafemath_core::cos_certified(here.log_determinant.im).signum();
         (square > 0.0).then(|| here.log_modulus() + 0.5 * ln_certified(2.0 * PI / curvature.abs()))
     }
 
@@ -648,10 +648,13 @@ impl Correlation {
                     let fade = if decayed || part <= 0.5 {
                         1.0
                     } else {
-                        (PI * (part - 0.5)).cos().powi(2)
+                        rgsafemath_core::cos_certified(PI * (part - 0.5)).powi(2)
                     };
                     let share = if k == 0 || k == intervals { 0.5 } else { 1.0 };
-                    share * fade * exp_certified(log.log_modulus() - start.log) * angle.cos()
+                    share
+                        * fade
+                        * exp_certified(log.log_modulus() - start.log)
+                        * rgsafemath_core::cos_certified(angle)
                 })
                 .collect();
             2.0 * exact_sum_f64(&values) * end / intervals as f64
@@ -706,7 +709,7 @@ pub(super) fn without_free_bends(
     let (curvatures, directions) = linalg::eigh(hessian, n)?;
     let mode = |k: usize| -> Vec<f64> { (0..n).map(|i| directions[i * n + k]).collect() };
     let force = |k: usize| exact_dot_f64(&mode(k), gradient).powi(2);
-    let has_force = |k: usize| force(k) > (-curvatures[k]).powf(1.5);
+    let has_force = |k: usize| force(k) > rgsafemath_core::pow_certified(-curvatures[k], 1.5);
     let (downward, kept): (Vec<usize>, Vec<usize>) = (0..n).partition(|k| curvatures[*k] < 0.0);
     let along: f64 = downward.iter().map(|k| force(*k)).sum();
     let most = along > 0.5 * exact_dot_f64(gradient, gradient);

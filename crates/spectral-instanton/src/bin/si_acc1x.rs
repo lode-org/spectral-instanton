@@ -2,6 +2,9 @@
 //! rate each is compared with. One line per system. A typed refusal is a row
 //! too. The systems are computed in parallel and printed in a fixed order.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::f64::consts::PI;
 use std::io::{self, Write};
 use std::sync::mpsc;
@@ -139,7 +142,7 @@ fn asymmetric_rows(out: &mut Vec<u8>) -> Result<(), SiError> {
     match asymmetric_eckart_rate() {
         Ok(rate) => {
             let exact = converged_asymmetric_scattering()?;
-            let scale = exact.rate * (-exact.ln_kappa).exp();
+            let scale = exact.rate * rgsafemath_core::exp_certified(-exact.ln_kappa);
             if !(scale > 0.0) || !scale.is_finite() {
                 return Err(SiError::value("the asymmetric TST scale was not positive"));
             }
@@ -178,7 +181,7 @@ fn uncoupled_rows(out: &mut Vec<u8>) -> Result<(), SiError> {
     writeln!(
         out,
         "eckart-morse adiabatic-limit ln_ratio={limit:.10} rate={:.6e}",
-        uncoupled.rate * limit.exp()
+        uncoupled.rate * rgsafemath_core::exp_certified(limit)
     )
     .map_err(io_err)
 }
@@ -202,7 +205,8 @@ fn paper_tst(reduced: f64) -> Result<f64, SiError> {
     let paper = paper_eckart();
     let barrier = paper.barrier();
     let beta = reduced * paper.gamma / barrier;
-    let rate = (-beta * barrier).exp() / (2.0 * PI * beta * paper.mass).sqrt();
+    let rate =
+        rgsafemath_core::exp_certified(-beta * barrier) / (2.0 * PI * beta * paper.mass).sqrt();
     if !(rate > 0.0) || !rate.is_finite() {
         return Err(SiError::value("the paper TST rate was not positive"));
     }
@@ -223,7 +227,7 @@ fn write_rate(
         ));
     }
     let k = |ln_kappa: f64| -> Result<f64, SiError> {
-        let value = k_scale * ln_kappa.exp();
+        let value = k_scale * rgsafemath_core::exp_certified(ln_kappa);
         if !(value > 0.0) || !value.is_finite() {
             return Err(SiError::value("a reported rate was not positive"));
         }

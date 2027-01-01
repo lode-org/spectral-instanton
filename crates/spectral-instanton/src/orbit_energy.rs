@@ -118,7 +118,7 @@ impl Top {
 /// `πρ/sin(πρ)`.
 fn flux(ratio: f64) -> f64 {
     let angle = std::f64::consts::PI * ratio;
-    angle / angle.sin()
+    angle / rgsafemath_core::sin_certified(angle)
 }
 
 /// The rate at one temperature.
@@ -144,7 +144,11 @@ impl Terms {
             ));
         }
         let first = self.orbits_first + self.top_first;
-        Ok([whole.ln(), none.ln() + first / none, none.ln()])
+        Ok([
+            rgsafemath_core::ln_certified(whole),
+            rgsafemath_core::ln_certified(none) + first / none,
+            rgsafemath_core::ln_certified(none),
+        ])
     }
 }
 
@@ -192,8 +196,11 @@ impl Table {
                 ));
             }
             let gap = sample.ratio * horner(&out.depth, z) - action.at(z);
-            let gaussian = 0.5 * (2.0 * std::f64::consts::PI * width).ln();
-            across.push((sample.ln_kappa - sample.ratio.ln() - gap - gaussian) / z);
+            let gaussian = 0.5 * rgsafemath_core::ln_certified(2.0 * std::f64::consts::PI * width);
+            across.push(
+                (sample.ln_kappa - rgsafemath_core::ln_certified(sample.ratio) - gap - gaussian)
+                    / z,
+            );
         }
         out.h = times_z(fit(DEGREES[1], top.slope * start, across)?);
         let left = (samples.iter())
@@ -253,9 +260,12 @@ impl Table {
             };
             let known = z.min(self.last);
             let exponent = ratio * horner(&self.depth, z) - action.at(z) + horner(&self.h, known);
-            let weight = share * horner(&opening, z) * exponent.exp();
+            let weight = share * horner(&opening, z) * rgsafemath_core::exp_certified(exponent);
             let g = horner(&self.g, known);
-            for (sum, factor) in sums.iter_mut().zip([1.0, g.exp(), g]) {
+            for (sum, factor) in sums
+                .iter_mut()
+                .zip([1.0, rgsafemath_core::exp_certified(g), g])
+            {
                 sum.add(weight * factor);
             }
         }
@@ -292,7 +302,7 @@ impl Action {
     }
 
     fn at(&self, z: f64) -> f64 {
-        horner(&self.whole, z) - self.log * (-z).ln_1p()
+        horner(&self.whole, z) - self.log * rgsafemath_core::ln1p_certified(-z)
     }
 }
 

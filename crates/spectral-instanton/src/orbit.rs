@@ -1491,13 +1491,19 @@ fn quartic_period_floor(beta_c: f64, c4: f64, rayleigh: f64, tol: f64) -> Result
              and a negative curvature",
         ));
     }
-    let log_k = 12.0_f64.ln() + tol.ln() + c4.ln() - 2.0 * (-rayleigh).ln() - beta_c.ln();
-    let rises_past = |t: f64| t + 2.0 * (-(-2.0 * t).exp_m1()).ln() > log_k;
+    let log_k = rgsafemath_core::ln_certified(12.0_f64)
+        + rgsafemath_core::ln_certified(tol)
+        + rgsafemath_core::ln_certified(c4)
+        - 2.0 * rgsafemath_core::ln_certified(-rayleigh)
+        - rgsafemath_core::ln_certified(beta_c);
+    let rises_past = |t: f64| {
+        t + 2.0 * rgsafemath_core::ln_certified(-rgsafemath_core::expm1_certified(-2.0 * t)) > log_k
+    };
     let mut lo = 0.0_f64;
     let mut hi = if log_k > 0.0 {
-        log_k + 3.0_f64.ln()
+        log_k + rgsafemath_core::ln_certified(3.0_f64)
     } else {
-        3.0_f64.ln()
+        rgsafemath_core::ln_certified(3.0_f64)
     };
     loop {
         let mid = 0.5 * (lo + hi);
@@ -1510,7 +1516,8 @@ fn quartic_period_floor(beta_c: f64, c4: f64, rayleigh: f64, tol: f64) -> Result
             lo = mid;
         }
     }
-    let excess = (hi + beta_c.ln()).exp() * -(-hi).exp_m1();
+    let excess = rgsafemath_core::exp_certified(hi + rgsafemath_core::ln_certified(beta_c))
+        * -rgsafemath_core::expm1_certified(-hi);
     let floor = beta_c + excess;
     if !floor.is_finite() {
         return Err(SiError::runtime(format!(

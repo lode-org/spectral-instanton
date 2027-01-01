@@ -454,7 +454,7 @@ where
     let error = mode_error(pair, options, &solved)?;
     let mut rate = solved.rate;
     // An error of `ln k` that is not small changes the rate by more than its first order.
-    rate.contributions.mode_gap = rate.rate.abs() * error.exp_m1();
+    rate.contributions.mode_gap = rate.rate.abs() * rgsafemath_core::expm1_certified(error);
     rate.bar = rate.contributions.rate_bar(rate.rate)?;
     Ok(rate)
 }
@@ -588,7 +588,7 @@ where
     let mut out = solved[1].rate.clone();
     out.rate = rate;
     out.log_rate = if rate > 0.0 {
-        rate.ln()
+        rgsafemath_core::ln_certified(rate)
     } else {
         return Err(SiError::runtime("the golden-rule rate is not positive"));
     };
@@ -716,8 +716,8 @@ where
         .saturating_mul(dim);
     // The two degrees are compared through `ln k`, which exists where `k` is
     // below the smallest number.
-    let step =
-        (low.log_rate - high.log_rate).exp_m1().abs() + coordinates as f64 * 64.0 * f64::EPSILON;
+    let step = rgsafemath_core::expm1_certified(low.log_rate - high.log_rate).abs()
+        + coordinates as f64 * 64.0 * f64::EPSILON;
     let mut contributions = BarParts {
         action: action_gap,
         curvature: curvature_gap,
@@ -746,7 +746,7 @@ where
         hop: high.orbit.hop().to_vec(),
         log_partition: high.log_partition,
         tau_curvature: high.tau_curvature,
-        van_vleck: (2.0 * high.dtn.log_prefactor_ratio).exp(),
+        van_vleck: rgsafemath_core::exp_certified(2.0 * high.dtn.log_prefactor_ratio),
         reactant_hill: high.log_partition,
         segment_hill: high.dtn.log_det_neg_delta,
         iterations: low
@@ -1649,20 +1649,20 @@ fn finish<R, P>(
     if !(log_van.is_finite() && sign_van > 0.0) {
         return Err(SiError::runtime("the golden-rule prefactor is not real"));
     }
-    let log_argument = log_van - (-d2).ln();
+    let log_argument = log_van - rgsafemath_core::ln_certified(-d2);
     let hbar = pair.hbar;
     let log_rate = exact_sum_f64(&[
-        0.5 * (2.0 * PI * hbar).ln(),
-        2.0 * (delta.abs() / hbar).ln(),
+        0.5 * rgsafemath_core::ln_certified(2.0 * PI * hbar),
+        2.0 * rgsafemath_core::ln_certified(delta.abs() / hbar),
         0.5 * log_argument,
         -assembly.action / hbar,
         -partition.log_z,
     ]);
-    let rate = log_rate.exp();
+    let rate = rgsafemath_core::exp_certified(log_rate);
     if !(log_rate.is_finite() && rate.is_finite()) {
         return Err(SiError::runtime("the golden-rule rate overflowed"));
     }
-    let van = sign_van * log_van.exp();
+    let van = sign_van * rgsafemath_core::exp_certified(log_van);
     let curvature_gap = 0.5 * (d2 - d2_coarse).abs() / d2.abs();
     // Each monodromy bar is already half a Neville gap of ln|det B|.
     // C_n and the endpoint determinant both move with those blocks, so the
@@ -1941,8 +1941,9 @@ fn add_segment<P: Pes>(
         let row_start = node * modes;
         for mode in 0..modes {
             let angle = (mode as f64 + 0.5) * PI * quad.phi[node];
-            psi[row_start + mode] = angle.sin();
-            dpsi[row_start + mode] = (mode as f64 + 0.5) * PI * angle.cos();
+            psi[row_start + mode] = rgsafemath_core::sin_certified(angle);
+            dpsi[row_start + mode] =
+                (mode as f64 + 0.5) * PI * rgsafemath_core::cos_certified(angle);
         }
         let psi_row = &psi[row_start..row_start + modes];
         let dpsi_row = &dpsi[row_start..row_start + modes];
@@ -2376,7 +2377,7 @@ fn bounce_point(
         Err(_) => return vec![f64::NAN; dim],
     };
     let basis: Vec<f64> = (0..modes)
-        .map(|mode| ((mode as f64 + 0.5) * PI * phi).sin())
+        .map(|mode| rgsafemath_core::sin_certified((mode as f64 + 0.5) * PI * phi))
         .collect();
     let mut x = hop.to_vec();
     let mut axis_coeff = vec![0.0; modes];
@@ -2403,7 +2404,7 @@ fn time_map(basis: SegmentBasis) -> Result<TimeMap, SiError> {
                 return Err(SiError::value("the chirp width must be positive"));
             }
             let h = 1.0 / sigma;
-            let sinh_h = h.sinh();
+            let sinh_h = rgsafemath_core::sinh_certified(h);
             if !(sinh_h > 0.0 && sinh_h.is_finite()) {
                 return Err(SiError::value("the chirp width overflows the spectral map"));
             }
@@ -2420,7 +2421,7 @@ fn forward(map: &TimeMap, phi: f64) -> Result<(f64, f64), SiError> {
         TimeMap::Cosine => Ok((phi, 1.0)),
         TimeMap::Chirp { h, sinh_h } => {
             let arg = phi * sinh_h;
-            let s = arg.asinh() / h;
+            let s = rgsafemath_core::asinh_certified(arg) / h;
             let ds = sinh_h / (h * (1.0 + arg * arg).sqrt());
             if !(s.is_finite() && ds.is_finite() && ds > 0.0) {
                 return Err(SiError::value("the chirp map is not finite"));
@@ -2434,7 +2435,7 @@ fn inverse(map: &TimeMap, s: f64) -> Result<f64, SiError> {
     match *map {
         TimeMap::Cosine => Ok(s),
         TimeMap::Chirp { h, sinh_h } => {
-            let phi = (h * s).sinh() / sinh_h;
+            let phi = rgsafemath_core::sinh_certified(h * s) / sinh_h;
             if !phi.is_finite() {
                 return Err(SiError::value("the chirp inverse is not finite"));
             }
@@ -2679,8 +2680,11 @@ pub(crate) mod tests {
             u - epsilon / gamma
         };
         for _ in 0..40 {
-            let residual = z.cosh() - z.sinh() / u.tanh() - target;
-            let slope = z.sinh() - z.cosh() / u.tanh();
+            let residual = rgsafemath_core::cosh_certified(z)
+                - rgsafemath_core::sinh_certified(z) / rgsafemath_core::tanh_certified(u)
+                - target;
+            let slope = rgsafemath_core::sinh_certified(z)
+                - rgsafemath_core::cosh_certified(z) / rgsafemath_core::tanh_certified(u);
             assert!(slope.abs() > 1e-14, "stationary-phase slope vanished");
             let next = z - residual / slope;
             if (next - z).abs() <= 1e-14 * (1.0 + z.abs()) {
@@ -2690,14 +2694,22 @@ pub(crate) mod tests {
             z = next;
         }
         let tau1 = z / omega;
-        let action = -epsilon * tau1 + gamma * ((1.0 - z.cosh()) / u.tanh() + z.sinh());
-        let curvature = gamma * omega * omega * (z.sinh() - z.cosh() / u.tanh());
+        let action = -epsilon * tau1
+            + gamma
+                * ((1.0 - rgsafemath_core::cosh_certified(z)) / rgsafemath_core::tanh_certified(u)
+                    + rgsafemath_core::sinh_certified(z));
+        let curvature = gamma
+            * omega
+            * omega
+            * (rgsafemath_core::sinh_certified(z)
+                - rgsafemath_core::cosh_certified(z) / rgsafemath_core::tanh_certified(u));
         assert!(curvature < 0.0, "spin-boson curvature {curvature}");
         let rate = delta * delta / (hbar * hbar)
             * (2.0 * PI * hbar / -curvature).sqrt()
-            * (-action / hbar).exp();
-        let hop = -xi * (0.5 * omega * (period - 2.0 * tau1)).sinh() / u.sinh();
-        let log_z = -(2.0 * u.sinh()).ln();
+            * rgsafemath_core::exp_certified(-action / hbar);
+        let hop = -xi * rgsafemath_core::sinh_certified(0.5 * omega * (period - 2.0 * tau1))
+            / rgsafemath_core::sinh_certified(u);
+        let log_z = -rgsafemath_core::ln_certified(2.0 * rgsafemath_core::sinh_certified(u));
         SpinExact {
             rate,
             bar: 32.0 * f64::EPSILON * rate.abs(),
@@ -2716,7 +2728,7 @@ pub(crate) mod tests {
             let s = (i as f64 + 0.5) / n as f64;
             let y = path(s);
             for (mode, slot) in coeff.iter_mut().enumerate() {
-                *slot += y * ((mode as f64 + 0.5) * PI * s).sin();
+                *slot += y * rgsafemath_core::sin_certified((mode as f64 + 0.5) * PI * s);
             }
         }
         for value in &mut coeff {
@@ -2738,10 +2750,14 @@ pub(crate) mod tests {
         let alpha0 = 0.5 * omega * tau0;
         let alpha1 = 0.5 * omega * tau1;
         let c0 = project(modes, |s| {
-            -xi + (hop + xi) * (alpha0 * (1.0 - s)).cosh() / alpha0.cosh() - hop
+            -xi + (hop + xi) * rgsafemath_core::cosh_certified(alpha0 * (1.0 - s))
+                / rgsafemath_core::cosh_certified(alpha0)
+                - hop
         });
         let c1 = project(modes, |s| {
-            xi + (hop - xi) * (alpha1 * (1.0 - s)).cosh() / alpha1.cosh() - hop
+            xi + (hop - xi) * rgsafemath_core::cosh_certified(alpha1 * (1.0 - s))
+                / rgsafemath_core::cosh_certified(alpha1)
+                - hop
         });
         GoldenSeed {
             hop: vec![hop],
@@ -2819,7 +2835,7 @@ pub(crate) mod tests {
             got.tau_curvature,
             exact.curvature
         );
-        let z = exact.log_z.exp();
+        let z = rgsafemath_core::exp_certified(exact.log_z);
         assert!(
             (got.van_vleck - z * z).abs() <= 1.0e-6 * z * z,
             "{}",
@@ -2922,7 +2938,10 @@ pub(crate) mod tests {
             let mut pair = spin_pair(1.0, 1.0, 1.0, 0.0, delta, 1.0, beta);
             let got = golden_rule_rate(&mut pair, &seed, &options).expect("rate");
             assert_matches(&got, &exact);
-            let marcus = delta * delta * (PI * beta / lambda).sqrt() * (-beta * lambda / 4.0).exp();
+            let marcus = delta
+                * delta
+                * (PI * beta / lambda).sqrt()
+                * rgsafemath_core::exp_certified(-beta * lambda / 4.0);
             let rel = (got.rate - marcus).abs() / marcus;
             assert!(rel < previous, "relative Marcus gap {rel} did not fall");
             previous = rel;
@@ -3233,7 +3252,9 @@ pub(crate) mod tests {
         let mut shifted = exact;
         let period = 4.0;
         shifted.tau0 = 1.2;
-        shifted.hop = -(0.5 * (period - 2.0 * (period - shifted.tau0))).sinh() / 2.0_f64.sinh();
+        shifted.hop =
+            -rgsafemath_core::sinh_certified(0.5 * (period - 2.0 * (period - shifted.tau0)))
+                / rgsafemath_core::sinh_certified(2.0_f64);
         let seed = harmonic_seed(&shifted, modes, 1.0, 1.0, period);
         let err = golden_rule_rate(&mut pair, &seed, &options).expect_err("tau");
         assert!(
@@ -3617,7 +3638,11 @@ pub(crate) mod tests {
         }
 
         fn logu(&mut self, a: f64, b: f64) -> f64 {
-            (a.ln() + (b.ln() - a.ln()) * self.uni()).exp()
+            rgsafemath_core::exp_certified(
+                rgsafemath_core::ln_certified(a)
+                    + (rgsafemath_core::ln_certified(b) - rgsafemath_core::ln_certified(a))
+                        * self.uni(),
+            )
         }
 
         fn int(&mut self, a: usize, b: usize) -> usize {
@@ -3654,7 +3679,8 @@ pub(crate) mod tests {
             let amp = sign * rng.logu(1.0e-8, 10.0);
             let power = rng.range(0.5, 5.0);
             let samples = tail_samples(n, |q| {
-                1.0 - (q.powi(-3) * (1.0 + beta / q) + amp * q.powf(-power))
+                1.0 - (q.powi(-3) * (1.0 + beta / q)
+                    + amp * rgsafemath_core::pow_certified(q, -power))
             });
             if let Ok((rate, gap)) = super::certify_mode_tail(n, &samples, &[0.0; 5]) {
                 ok += 1;
@@ -3688,7 +3714,9 @@ pub(crate) mod tests {
             let a2 = sign(&mut rng) * rng.logu(1.0e-8, 10.0);
             let p2 = rng.range(0.5, 6.0);
             let samples = tail_samples(n, |q| {
-                1.0 - (q.powi(-3) * (1.0 + beta / q) + a1 * q.powf(-p1) + a2 * q.powf(-p2))
+                1.0 - (q.powi(-3) * (1.0 + beta / q)
+                    + a1 * rgsafemath_core::pow_certified(q, -p1)
+                    + a2 * rgsafemath_core::pow_certified(q, -p2))
             });
             if let Ok((rate, gap)) = super::certify_mode_tail(n, &samples, &[0.0; 5]) {
                 ok += 1;
@@ -3716,7 +3744,9 @@ pub(crate) mod tests {
                 let beta = -1.5 + 0.1 * ib as f64;
                 for ic in 0..=200 {
                     for sign in [-1.0, 1.0] {
-                        let coeff = sign * 1.0e-7 * 10f64.powf(ic as f64 * 4.0 / 200.0);
+                        let coeff = sign
+                            * 1.0e-7
+                            * rgsafemath_core::pow_certified(10f64, ic as f64 * 4.0 / 200.0);
                         let samples =
                             tail_samples(n, |q| 1.0 - (q.powi(-3) * (1.0 + beta / q) + coeff / q));
                         if let Ok((rate, gap)) = super::certify_mode_tail(n, &samples, &[0.0; 5]) {
@@ -3746,7 +3776,9 @@ pub(crate) mod tests {
         ];
         for (n, beta, a1, p1, a2, p2) in plants {
             let samples = tail_samples(n, |q| {
-                1.0 - (q.powi(-3) * (1.0 + beta / q) + a1 * q.powf(-p1) + a2 * q.powf(-p2))
+                1.0 - (q.powi(-3) * (1.0 + beta / q)
+                    + a1 * rgsafemath_core::pow_certified(q, -p1)
+                    + a2 * rgsafemath_core::pow_certified(q, -p2))
             });
             match super::certify_mode_tail(n, &samples, &[0.0; 5]) {
                 Ok((rate, gap)) => assert!(

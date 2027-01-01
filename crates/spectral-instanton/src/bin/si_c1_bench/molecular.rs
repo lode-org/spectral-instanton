@@ -286,7 +286,7 @@ fn level_fields(levels: &[CurvatureLevel], paths: f64) -> Value {
         .map(|level| {
             let rate = level
                 .log_rate
-                .map(|log_rate| per_second(paths * log_rate.exp()));
+                .map(|log_rate| per_second(paths * rgsafemath_core::exp_certified(log_rate)));
             json!({
                 "order": level.order,
                 "hessians": level.hessians,
@@ -323,7 +323,7 @@ impl Gap {
         let [a, b] = [upper, lower].map(|orbit| orbit.action_error(ENERGY_ERROR));
         Self {
             size: upper.action() - lower.action(),
-            error: a.hypot(b),
+            error: rgsafemath_core::hypot_certified(a, b),
         }
     }
 

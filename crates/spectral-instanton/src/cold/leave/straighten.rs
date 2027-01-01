@@ -120,7 +120,7 @@ pub(super) fn searched_shift<P: Pes>(
     let point = Point {
         coeff,
         k_count,
-        lam: beta.ln(),
+        lam: rgsafemath_core::ln_certified(beta),
         map,
         beta_exact: None,
     };
@@ -205,7 +205,7 @@ fn put_on_its_line(
 
 /// `ln[(1 + erf √D) / 2]`.
 fn half_of_a_well(saved: f64) -> f64 {
-    (-0.5 * libm::erfc(saved.sqrt())).ln_1p()
+    rgsafemath_core::ln1p_certified(-0.5 * rgsafemath_core::erfc_certified(saved.sqrt()))
 }
 
 /// The shift of a bent orbit with this `amplitude` of its bend and `give`, the
@@ -244,7 +244,7 @@ pub(super) fn straight_shift(a: f64, b: f64) -> Result<f64, SiError> {
         };
     }
     let ratio = a * a / (16.0 * b);
-    Ok(0.5 * (PI * ratio).ln() + crate::soft_mode::ln_erfcx(ratio.sqrt())?)
+    Ok(0.5 * rgsafemath_core::ln_certified(PI * ratio) + crate::soft_mode::ln_erfcx(ratio.sqrt())?)
 }
 
 impl<P: Pes> Search<'_, '_, '_, '_, P> {
@@ -525,7 +525,10 @@ impl TimeMetric {
                 "the cosines of the orbit are linearly dependent on its grid",
             ));
         }
-        let powers: Vec<f64> = values.iter().map(|value| value.powf(exponent)).collect();
+        let powers: Vec<f64> = values
+            .iter()
+            .map(|value| rgsafemath_core::pow_certified(*value, exponent))
+            .collect();
         let gram = (0..k * k)
             .map(|at| {
                 let (a, b) = (&vectors[at / k * k..], &vectors[at % k * k..]);

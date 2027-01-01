@@ -73,7 +73,7 @@ impl Bends {
     /// Mean of `r^2` in the harmonic bends.
     fn width(curvature: f64, beta: f64) -> f64 {
         let quantum = curvature.sqrt();
-        1.0 / (quantum * (0.5 * beta * quantum).tanh())
+        1.0 / (quantum * rgsafemath_core::tanh_certified(0.5 * beta * quantum))
     }
 
     /// Change of the logarithm of the partition function, by the places on both sides of the

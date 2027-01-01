@@ -113,7 +113,7 @@ impl Problem<'_> {
         let after = gaussian(part(|v| v.flux), part(|v| v.response), curvature)?;
         let ln_minimum = middle.total() + 0.5 * slope * shift - ln_start;
         Some(Change {
-            ln_rate: ln_minimum + (after / before).ln(),
+            ln_rate: ln_minimum + rgsafemath_core::ln_certified(after / before),
             ln_minimum,
             sigma: sigma + shift,
             anharmonic,

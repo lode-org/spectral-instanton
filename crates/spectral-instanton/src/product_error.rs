@@ -164,8 +164,8 @@ impl Sums {
 /// The error of fourth order of a difference grows as the fourth power of its step, and what
 /// noise leaves falls as the step.
 fn step_for(noise: f64) -> f64 {
-    let best = 0.04 * (noise.max(1e-12) / 1e-6).powf(0.2);
-    let far = |step: f64| (step / best).ln().abs();
+    let best = 0.04 * rgsafemath_core::pow_certified(noise.max(1e-12) / 1e-6, 0.2);
+    let far = |step: f64| rgsafemath_core::ln_certified(step / best).abs();
     (STEPS.into_iter()).fold(
         STEPS[0],
         |near, step| {

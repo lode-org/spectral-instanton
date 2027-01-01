@@ -893,7 +893,7 @@ pub fn log_abs_det_qr(a: &[f64], n: usize) -> Result<f64, SiError> {
                 "QR log-det singular or near-zero diagonal {d:.3e} (tol {tol:.3e})"
             )));
         }
-        logs.push(d.ln());
+        logs.push(rgsafemath_core::ln_certified(d));
     }
     let log_det = rgsafemath_core::exact_sum_f64(&logs);
     if !log_det.is_finite() {
@@ -1194,7 +1194,7 @@ impl SpdFactor {
     /// zero for an empty matrix.
     pub fn log_det(&self) -> f64 {
         let logs: Vec<f64> = (0..self.n)
-            .map(|i| self.factor[i * (self.n + 1)].ln())
+            .map(|i| rgsafemath_core::ln_certified(self.factor[i * (self.n + 1)]))
             .collect();
         2.0 * rgsafemath_core::exact_sum_f64(&logs)
     }
@@ -1570,7 +1570,7 @@ fn ldl_logabs_from_lower(acol: &mut [f64], n: usize, zero: f64) -> Result<(f64, 
             let a11 = diag[i + 1];
             let a01 = sub[i + 1];
             let det = a00 * a11 - a01 * a01;
-            acc += det.abs().ln();
+            acc += rgsafemath_core::ln_certified(det.abs());
             let tr = a00 + a11;
             let disc = (tr * tr - 4.0 * det).max(0.0).sqrt();
             let e1 = 0.5 * (tr - disc);
@@ -1584,7 +1584,7 @@ fn ldl_logabs_from_lower(acol: &mut [f64], n: usize, zero: f64) -> Result<(f64, 
             i += 2;
         } else {
             let val = diag[i];
-            acc += val.abs().ln();
+            acc += rgsafemath_core::ln_certified(val.abs());
             if val < -zero {
                 n_neg += 1;
             }
@@ -1668,7 +1668,7 @@ pub fn primed_determinant(
             smallest_abs = smallest_abs.min(magnitude);
             continue;
         }
-        let term = magnitude.ln();
+        let term = rgsafemath_core::ln_certified(magnitude);
         logabs += term;
         // One unit for the logarithm and half a unit for the sum.
         rounding += 0.5 * EPS * (2.0 * term.abs() + logabs.abs())
@@ -1785,14 +1785,14 @@ pub fn cancelled_shift_logdet(
         if shifted == 0.0 {
             return Err(SiError::value("shift landed on an eigenvalue"));
         }
-        acc += shifted.abs().ln();
+        acc += rgsafemath_core::ln_certified(shifted.abs());
     }
     for lambda in removed {
         let shifted = lambda + alpha;
         if shifted == 0.0 {
             return Err(SiError::value("shift landed on a removed eigenvalue"));
         }
-        acc -= shifted.abs().ln();
+        acc -= rgsafemath_core::ln_certified(shifted.abs());
     }
     Ok(acc)
 }

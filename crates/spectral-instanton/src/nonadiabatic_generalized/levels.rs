@@ -337,7 +337,7 @@ impl<'a> Range<'a> {
             return 0.0;
         }
         let half_gap = self.half_gaps[0];
-        let depth = half_gap.hypot(self.system.coupling) - half_gap;
+        let depth = rgsafemath_core::hypot_certified(half_gap, self.system.coupling) - half_gap;
         LOWERING_ERROR * depth * self.quantum / (2.0 * half_gap)
     }
 
@@ -407,7 +407,7 @@ impl<'a> Range<'a> {
             }
             last = level.energy;
             let zero = found.first().unwrap_or(&now).level.energy;
-            let term = (zero - now.level.energy).exp();
+            let term = rgsafemath_core::exp_certified(zero - now.level.energy);
             let passed = if now.level.converged {
                 (now.level.width / self.once()).min(1.0)
             } else {
@@ -438,19 +438,19 @@ impl<'a> Range<'a> {
         });
         let parts = LevelParts::new(refined.collect(), strong, zero);
         let rough = LevelParts::new(rough, strong, zero);
-        let change = (parts.rate / rough.rate).ln() / 3.0;
+        let change = rgsafemath_core::ln_certified(parts.rate / rough.rate) / 3.0;
         let golden: f64 = below()
-            .map(|level| coarse.width(level) * (zero - level.energy).exp())
+            .map(|level| coarse.width(level) * rgsafemath_core::exp_certified(zero - level.energy))
             .sum();
         // Nothing above the dissociation passes more often than the levels do.
         let above = if limit < self.highest {
-            likeliest * (zero - limit).exp() / (2.0 * PI)
+            likeliest * rgsafemath_core::exp_certified(zero - limit) / (2.0 * PI)
         } else {
             0.0
         };
         let rate = parts.rate;
         (rate > 0.0 && rate.is_finite()).then(|| LevelSum {
-            ln_rate: rate.ln() - zero + change,
+            ln_rate: rgsafemath_core::ln_certified(rate) - zero + change,
             growth: rough.rate / (golden * coupling * coupling),
             uncertain: parts.uncertain / rate,
             unresolved: parts.unresolved(above),
@@ -475,10 +475,12 @@ impl<'a> Range<'a> {
         let mut golden = 0.0;
         for level in &levels {
             let width = square * mesh.width(level);
-            let growth = (strong.ln_passage(level.energy) - weak.ln_passage(level.energy)).exp();
+            let growth = rgsafemath_core::exp_certified(
+                strong.ln_passage(level.energy) - weak.ln_passage(level.energy),
+            );
             let uncertain = above_the_top(strong, level.energy);
-            let part = width * growth * (zero - level.energy).exp();
-            golden += width * (zero - level.energy).exp();
+            let part = width * growth * rgsafemath_core::exp_certified(zero - level.energy);
+            golden += width * rgsafemath_core::exp_certified(zero - level.energy);
             let values = [1.0, uncertain, part];
             for (sum, value) in sums.iter_mut().zip(values) {
                 *sum += part * value;
@@ -486,7 +488,7 @@ impl<'a> Range<'a> {
         }
         let [rate, uncertain, squares] = sums;
         (rate > 0.0 && rate.is_finite()).then(|| LevelSum {
-            ln_rate: rate.ln() - zero,
+            ln_rate: rgsafemath_core::ln_certified(rate) - zero,
             growth: rate / golden,
             uncertain: uncertain / rate,
             unresolved: 0.0,
@@ -495,7 +497,7 @@ impl<'a> Range<'a> {
             quanta: system.coupling / self.quantum,
             untested: !system.model.is_symmetric(),
             order_errors: [
-                GROWTH_ERROR * (rate / golden).ln().abs(),
+                GROWTH_ERROR * rgsafemath_core::ln_certified(rate / golden).abs(),
                 self.lowering_error(),
             ],
             mesh_error: 0.0,
@@ -507,7 +509,7 @@ impl<'a> Range<'a> {
 /// its hop is close to the golden rule, which needs no barrier.
 fn above_the_top(strong: &Barrier, energy: f64) -> f64 {
     let over = if energy < strong.height {
-        (-strong.action(energy)).exp()
+        rgsafemath_core::exp_certified(-strong.action(energy))
     } else {
         1.0
     };
@@ -531,12 +533,13 @@ struct LevelParts {
 impl LevelParts {
     /// See [`GeneralizedNaRate::other_counts`].
     fn other_counts(&self) -> [f64; 2] {
-        [-self.fewer, self.more].map(|change| (change / self.rate).ln_1p())
+        [-self.fewer, self.more].map(|change| rgsafemath_core::ln1p_certified(change / self.rate))
     }
 
     /// See [`LevelSum::unresolved`]. `above` is the part above the dissociation.
     fn unresolved(&self, above: f64) -> f64 {
-        let widths = (self.fewer / self.rate).max((self.more / self.rate).ln_1p());
+        let widths =
+            (self.fewer / self.rate).max(rgsafemath_core::ln1p_certified(self.more / self.rate));
         widths + (self.lost + above) / self.rate
     }
 
@@ -546,16 +549,17 @@ impl LevelParts {
     fn new(levels: Vec<CoupledLevel>, strong: &Barrier, zero: f64) -> Self {
         let mut out = Self::default();
         for level in spaced(levels) {
-            let weight = (zero - level.energy).exp();
+            let weight = rgsafemath_core::exp_certified(zero - level.energy);
             let once = level.spacing / (2.0 * PI);
             let width = if level.converged {
                 let width = level.width.min(once);
-                out.fewer += (width + (-level.width / once).exp_m1() * once) * weight;
+                out.fewer +=
+                    (width + rgsafemath_core::expm1_certified(-level.width / once) * once) * weight;
                 out.more += (level.width - width) * weight;
                 width
             } else {
                 // Without levels the energies on both sides count too, up to the next one.
-                let all = (0.5 * level.spacing).sinh() / PI;
+                let all = rgsafemath_core::sinh_certified(0.5 * level.spacing) / PI;
                 out.lost += LOST_ERROR * all * weight;
                 all
             };
@@ -698,7 +702,9 @@ impl LevelSum {
         system: &Reduced,
         path: Option<&GeneralizedNaRate>,
     ) -> Option<GeneralizedNaRate> {
-        let rate_zr = (self.ln_rate - system.time.ln()).exp();
+        let rate_zr = rgsafemath_core::exp_certified(
+            self.ln_rate - rgsafemath_core::ln_certified(system.time),
+        );
         if !rate_zr.is_normal() {
             return None;
         }

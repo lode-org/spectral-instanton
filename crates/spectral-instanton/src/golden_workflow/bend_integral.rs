@@ -817,7 +817,7 @@ impl BendIntegral {
         let bonds = HARMONIC_BONDS * self.next_order.at(beta);
         let width = match self.quantum.or(quantum) {
             Some(quantum) => {
-                let hotter = 2.0 / quantum * (0.5 * beta * quantum).tanh();
+                let hotter = 2.0 / quantum * rgsafemath_core::tanh_certified(0.5 * beta * quantum);
                 self.ln_factor(hotter, 1)? - ln_factor
             }
             None => 0.0,

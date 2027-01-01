@@ -52,11 +52,15 @@ impl OhmicRationalApproximant {
             ));
         }
         // Split tol into three equal budgets: Poisson discretization + lower tail + upper tail.
-        let h = (PI * PI) / (1.0 + 12.0 / tol).ln();
-        let pref = (2.0 * h / PI) / (1.0 - (-h).exp());
+        let h = (PI * PI) / rgsafemath_core::ln_certified(1.0 + 12.0 / tol);
+        let pref = (2.0 * h / PI) / (1.0 - rgsafemath_core::exp_certified(-h));
         let tail_budget = tol / 3.0;
-        let j_min = (((tail_budget * s_min.sqrt() / pref).ln() / h).floor() as i32) + 1;
-        let j_max = (((pref * s_max.sqrt() / tail_budget).ln() / h).ceil() as i32) - 1;
+        let j_min = ((rgsafemath_core::ln_certified(tail_budget * s_min.sqrt() / pref) / h).floor()
+            as i32)
+            + 1;
+        let j_max = ((rgsafemath_core::ln_certified(pref * s_max.sqrt() / tail_budget) / h).ceil()
+            as i32)
+            - 1;
         if j_max < j_min {
             return Err(SiError::runtime("invalid Ohmic rational pole range"));
         }
@@ -65,16 +69,17 @@ impl OhmicRationalApproximant {
         let mut weights = Vec::with_capacity(count);
         let mut freqs = Vec::with_capacity(count);
         for j in j_min..=j_max {
-            let ej = (j as f64 * h).exp();
+            let ej = rgsafemath_core::exp_certified(j as f64 * h);
             weights.push((2.0 * h / PI) * ej);
             freqs.push(ej);
         }
 
         // Exact Poisson + geometric tail bound for the realized integer indices.
-        let exp_disc = (-PI * PI / h).exp();
+        let exp_disc = rgsafemath_core::exp_certified(-PI * PI / h);
         let disc_bound = 4.0 * exp_disc / (1.0 - exp_disc);
-        let lo_tail = pref * ((j_min - 1) as f64 * h).exp() / s_min.sqrt();
-        let hi_tail = pref * s_max.sqrt() * (-((j_max + 1) as f64 * h)).exp();
+        let lo_tail = pref * rgsafemath_core::exp_certified((j_min - 1) as f64 * h) / s_min.sqrt();
+        let hi_tail =
+            pref * s_max.sqrt() * rgsafemath_core::exp_certified(-((j_max + 1) as f64 * h));
         let relative_error_bound = disc_bound + lo_tail + hi_tail;
 
         Ok(Self {
@@ -265,7 +270,10 @@ pub fn continuum_dissipative_fredholm_det(
         }
     }
     let low_evals = linalg::eigvalsh(&low_mat, n_low)?;
-    let low_log_abs_det: f64 = low_evals.iter().map(|ev| ev.abs().ln()).sum();
+    let low_log_abs_det: f64 = low_evals
+        .iter()
+        .map(|ev| rgsafemath_core::ln_certified(ev.abs()))
+        .sum();
 
     Ok(ContinuumDissipativeDet {
         m_cut,

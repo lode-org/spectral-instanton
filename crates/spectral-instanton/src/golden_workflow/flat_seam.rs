@@ -205,7 +205,7 @@ impl FlatSeam {
             .filter(|(square, _)| **square > 0.0);
         Ok(Some(Self {
             well: well.map(|(square, part)| [square.sqrt(), *part]).collect(),
-            swing: turn * reactant.hypot(product) / values[0],
+            swing: turn * rgsafemath_core::hypot_certified(reactant, product) / values[0],
             across: without(&row)?,
             limits: *limits,
             stiffness: 1.0 / softness,
@@ -222,7 +222,8 @@ impl FlatSeam {
     pub fn at(&self, beta: f64, others: Option<f64>) -> SeamWidth {
         // The density of an oscillator in its coordinate is `exp(-2 tanh(beta w / 2) V / w)`.
         let omega = self.softest.sqrt();
-        let effective = |omega: f64| 2.0 * (0.5 * beta * omega).tanh() / omega;
+        let effective =
+            |omega: f64| 2.0 * rgsafemath_core::tanh_certified(0.5 * beta * omega) / omega;
         let well = self.well.iter();
         let well: f64 = well
             .map(|[omega, part]| part * part / (effective(*omega) * omega * omega))

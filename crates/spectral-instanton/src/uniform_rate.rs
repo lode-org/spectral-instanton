@@ -361,14 +361,16 @@ impl Shape {
                 "the action of the orbits near the crossover is not convex in β",
             ));
         }
-        Ok(delta * h - 0.5 * opening.ln())
+        Ok(delta * h - 0.5 * rgsafemath_core::ln_certified(opening))
     }
 
     /// `ln κ` of the single orbit at `ρ`.
     fn plain(&self, ratio: f64) -> f64 {
         let delta = ratio - 1.0;
         let ([ln_a, ..], h) = self.at(delta);
-        ln_a.exp() * delta * delta / ratio + 0.5 * ((4.0 * PI / ratio).ln() + ln_a) + delta * h
+        rgsafemath_core::exp_certified(ln_a) * delta * delta / ratio
+            + 0.5 * (rgsafemath_core::ln_certified(4.0 * PI / ratio) + ln_a)
+            + delta * h
     }
 
     /// Lawrence Eq. (51), with [`Shape::repeated`] for the orbits that run three
@@ -380,7 +382,7 @@ impl Shape {
                 "the uniform rate is not positive with these orbits",
             ));
         }
-        Ok(lead + sum.ln())
+        Ok(lead + rgsafemath_core::ln_certified(sum))
     }
 
     /// The same with [`Shape::repeated`] for every orbit, also those that run once
@@ -395,8 +397,12 @@ impl Shape {
         }
         let delta = ratio - 1.0;
         let [orbit, ..] = self.turned(1.0, delta, self.at(delta).1, None)?;
-        let share = share_of((orbit - lead).exp(), self.push(ratio), sum);
-        Ok((lead + sum.ln(), share))
+        let share = share_of(
+            rgsafemath_core::exp_certified(orbit - lead),
+            self.push(ratio),
+            sum,
+        );
+        Ok((lead + rgsafemath_core::ln_certified(sum), share))
     }
 
     /// Largest change of [`Shape::held`] when `A` is continued as in `other`: that
@@ -473,10 +479,14 @@ impl Shape {
             } else {
                 (turns - 1.0) * self.ln_transverse(delta)?
             };
-            let phi = delta.abs() * (0.5 * ln_a).exp() * (turns / own).sqrt();
-            let ln_bare = 0.5 * ((4.0 * PI * turns / own).ln() + ln_a) + delta * h + transverse;
+            let phi =
+                delta.abs() * rgsafemath_core::exp_certified(0.5 * ln_a) * (turns / own).sqrt();
+            let ln_bare = 0.5 * (rgsafemath_core::ln_certified(4.0 * PI * turns / own) + ln_a)
+                + delta * h
+                + transverse;
             if turns == nearest {
-                let turned = ln_erfcx(if delta > 0.0 { -phi } else { phi })? - 2f64.ln();
+                let turned = ln_erfcx(if delta > 0.0 { -phi } else { phi })?
+                    - rgsafemath_core::ln_certified(2f64);
                 positive.push((sign, ln_bare + turned));
                 // The boundary term and the parabolic barrier, poles removed.
                 let exponent = delta * h + transverse;
@@ -487,14 +497,14 @@ impl Shape {
                         (turns - 1.0) * self.ln_transverse(1e-6)? / 1e-6
                     }
                 } else {
-                    exponent.exp_m1() / delta
+                    rgsafemath_core::expm1_certified(exponent) / delta
                 };
                 let csc = regular_csc(ratio - turns)?.value;
                 linear.push(sign * boundary);
                 linear.push(-sign);
                 linear.push(-sign * ratio * csc);
             } else {
-                let gap = 0.5 * ln_bare.exp() * erfcx_gap(phi)?;
+                let gap = 0.5 * rgsafemath_core::exp_certified(ln_bare) * erfcx_gap(phi)?;
                 if delta > 0.0 {
                     positive.push((sign, ln_bare + phi * phi));
                     linear.push(-sign * gap);
@@ -508,8 +518,12 @@ impl Shape {
             .fold(0.0_f64, |largest, (_, ln)| largest.max(*ln));
         let terms: Vec<f64> = positive
             .iter()
-            .map(|(sign, ln)| sign * (ln - lead).exp())
-            .chain(linear.iter().map(|value| value * (-lead).exp()))
+            .map(|(sign, ln)| sign * rgsafemath_core::exp_certified(ln - lead))
+            .chain(
+                linear
+                    .iter()
+                    .map(|value| value * rgsafemath_core::exp_certified(-lead)),
+            )
             .collect();
         Ok((lead, exact_sum_f64(&terms)))
     }
@@ -520,7 +534,7 @@ impl Shape {
     /// temperature.
     fn push(&self, ratio: f64) -> f64 {
         let across = self.across(ratio);
-        0.25 * across * across * (-self.at(ratio - 1.0).0[0]).exp()
+        0.25 * across * across * rgsafemath_core::exp_certified(-self.at(ratio - 1.0).0[0])
     }
 
     /// Least part of the bar for the push where a mode stiffens along the orbit.
@@ -553,9 +567,10 @@ impl Shape {
         second: Option<f64>,
     ) -> Result<[f64; 3], SiError> {
         let ([ln_a, slope, _], own) = self.at(delta);
-        let root = (turns / (1.0 + delta)).sqrt() * (0.5 * ln_a).exp();
+        let root = (turns / (1.0 + delta)).sqrt() * rgsafemath_core::exp_certified(0.5 * ln_a);
         let integral = |factor: f64| -> Result<f64, SiError> {
-            Ok(ln_erfcx(-(root * delta + 0.5 * factor / root))? + (PI.sqrt() * root).ln())
+            Ok(ln_erfcx(-(root * delta + 0.5 * factor / root))?
+                + rgsafemath_core::ln_certified(PI.sqrt() * root))
         };
         let factor = turns * h - (turns - 1.0) * slope;
         let exponent = if turns == 1.0 {
@@ -566,7 +581,7 @@ impl Shape {
         let boundary = if delta.abs() < 1e-8 {
             factor
         } else {
-            exponent.exp_m1() / delta
+            rgsafemath_core::expm1_certified(exponent) / delta
         };
         let second = second.map_or(0.0, |second| second - (0.5 * factor / root).powi(2));
         Ok([
@@ -604,18 +619,25 @@ impl Shape {
         let term = |turns: f64, second: Option<f64>| -> Result<[f64; 2], SiError> {
             let delta = ratio / turns - 1.0;
             let [whole, product, boundary] = self.turned(turns, delta, self.at(delta).1, second)?;
-            Ok([whole.exp() - (product.exp() + boundary), whole.exp()])
+            Ok([
+                rgsafemath_core::exp_certified(whole)
+                    - (rgsafemath_core::exp_certified(product) + boundary),
+                rgsafemath_core::exp_certified(whole),
+            ])
         };
         let ([once, orbit], [twice, _]) = (term(1.0, Some(push))?, term(2.0, None)?);
         let (lead, sum) = self.scaled_sum(ratio, 3)?;
-        let scale = (-lead).exp();
+        let scale = rgsafemath_core::exp_certified(-lead);
         let sum = exact_sum_f64(&[sum, once * scale, -twice * scale]);
         if !(sum > 0.0 && sum.is_finite()) {
             return Err(SiError::runtime(
                 "the integral over the energies is not positive with this orbit",
             ));
         }
-        Ok((lead + sum.ln(), share_of(orbit * scale, push, sum)))
+        Ok((
+            lead + rgsafemath_core::ln_certified(sum),
+            share_of(orbit * scale, push, sum),
+        ))
     }
 
     /// `ln κ` with the transverse factor under the integral over the energies,
@@ -630,11 +652,11 @@ impl Shape {
             let own = ratio / turns;
             let delta = own - 1.0;
             let ([ln_a, slope, _], h) = self.at(delta);
-            let root = (turns / own).sqrt() * (0.5 * ln_a).exp();
+            let root = (turns / own).sqrt() * rgsafemath_core::exp_certified(0.5 * ln_a);
             // `ln R` of the further turns starts as `(h - d ln A/dρ)δ`.
             let factor = turns * weight * h - (turns - 1.0) * slope;
             let argument = root * delta + 0.5 * factor / root;
-            Ok(PI.sqrt() * root * ln_erfcx(-argument)?.exp())
+            Ok(PI.sqrt() * root * rgsafemath_core::exp_certified(ln_erfcx(-argument)?))
         };
         let twice = 1.0 - 0.5 * ratio;
         let sum = exact_sum_f64(&[
@@ -649,14 +671,14 @@ impl Shape {
                 "the integral over the energies is not positive with these orbits",
             ));
         }
-        Ok(sum.ln())
+        Ok(rgsafemath_core::ln_certified(sum))
     }
 
     /// Share of the barrier that the modes across the path take away at the
     /// saddle, with all of them classical above the crossover.
     fn taken(&self, ratio: f64) -> f64 {
         let ([ln_a, ..], h) = self.at(0.0);
-        -h * (-ln_a).exp() / ratio.min(1.0)
+        -h * rgsafemath_core::exp_certified(-ln_a) / ratio.min(1.0)
     }
 }
 
@@ -673,9 +695,9 @@ struct Repeated {
 /// How much of `ln sum` the term `orbit` has of the push, which is a factor `e^push`
 /// of it.
 fn share_of(orbit: f64, push: f64, sum: f64) -> f64 {
-    let without = sum + orbit * (-push).exp_m1();
+    let without = sum + orbit * rgsafemath_core::expm1_certified(-push);
     if without > 0.0 {
-        sum.ln() - without.ln()
+        rgsafemath_core::ln_certified(sum) - rgsafemath_core::ln_certified(without)
     } else {
         push
     }
@@ -789,7 +811,7 @@ fn quieter_rate<P: Pes>(
 pub(crate) fn growth_at_a_meeting(meeting: Option<f64>) -> f64 {
     meeting
         .filter(|ratio| *ratio > 1.0)
-        .map_or(0.0, |ratio| 0.5 * ratio.ln())
+        .map_or(0.0, |ratio| 0.5 * rgsafemath_core::ln_certified(ratio))
 }
 
 /// Growth of a plain rate at a meeting, see [`growth_at_a_meeting`], that is still
@@ -817,12 +839,15 @@ fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
 
 /// `ln A` of an orbit.
 fn ln_opening(ratio: f64, action_gap: f64) -> f64 {
-    action_gap.ln() + ratio.ln() - 2.0 * (ratio - 1.0).ln()
+    rgsafemath_core::ln_certified(action_gap) + rgsafemath_core::ln_certified(ratio)
+        - 2.0 * rgsafemath_core::ln_certified(ratio - 1.0)
 }
 
 /// `δh` of an orbit: what the modes across the path add to `ln κ`.
 pub(crate) fn transverse_share(ratio: f64, ln_kappa: f64, action_gap: f64) -> f64 {
-    ln_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_opening(ratio, action_gap))
+    ln_kappa
+        - action_gap
+        - 0.5 * (rgsafemath_core::ln_certified(4.0 * PI / ratio) + ln_opening(ratio, action_gap))
 }
 
 impl OwnOrbit {
@@ -1309,14 +1334,14 @@ impl CrossoverFamily {
         let delta = if delta.abs() < 1e-7 { -1e-7 } else { delta };
         let ratio = 1.0 + delta;
         let ([ln_a, ..], _) = self.fit.at(delta);
-        let phi = -delta * (0.5 * ln_a).exp() / ratio.sqrt();
-        let pair = PI * ratio / (PI * ratio).sin() * PI.sqrt() * phi;
+        let phi = -delta * rgsafemath_core::exp_certified(0.5 * ln_a) / ratio.sqrt();
+        let pair = PI * ratio / rgsafemath_core::sin_certified(PI * ratio) * PI.sqrt() * phi;
         if !(pair > 0.0 && pair.is_finite()) {
             return Err(SiError::runtime(
                 "the unstable mode of the barrier has no thermal integral at this temperature",
             ));
         }
-        Ok(pair.ln() + ln_erfcx(phi)?)
+        Ok(rgsafemath_core::ln_certified(pair) + ln_erfcx(phi)?)
     }
 
     /// The uniform rate at any temperature, from the orbits of the family alone.

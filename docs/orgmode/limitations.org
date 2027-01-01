@@ -293,16 +293,16 @@ The surrogate loop (=surrogate_orbit=) returns its last orbit together with the 
 - Forces on the orbit say little about the curvature across it. So the program buys forces beside the orbit, in pairs, where the learned curvatures matter most for the determinant and are known worst, until they too are known within the noise of the forces. What is left is printed as =orbit_curvature_bar= and is part of =ln_k_bar=. When they do not get that well known, or the surface does not depend on one of the motions, the temperature is refused.
 - The bar follows the noise of the forces. For hydrogen at 100 to 155 K over barriers of 0.16 to 0.4 eV it was:
 
-  | =--gradient-noise= in hartree/bohr | =ln_k_bar=  | What the rate is good for              |
-  |------------------------------------+-------------+----------------------------------------|
-  | 1.94469e-4, the default            | 1.3 to 8    | nothing: a factor of 4 or more is open |
-  | 1e-5                               | 0.3 to 1.1  | a rough rate, to a factor of 1.3 to 3  |
-  | 1e-6                               | 0.07 to 0.3 | a rate to a factor of 1.1 to 1.4       |
+  | =--gradient-noise= in hartree/bohr | =ln_k_bar=  | What the rate is good for               |
+  |------------------------------------+-------------+-----------------------------------------|
+  | 1.94469e-4, the default            | 1.0 to 5.5  | nothing: a factor of 3 or more is open  |
+  | 1e-5                               | 0.3 to 0.8  | a rough rate, to a factor of 1.3 to 2.3 |
+  | 1e-6                               | 0.07 to 0.3 | a rate to a factor of 1.1 to 1.3        |
 
-  At 100 K over 0.4 eV it was wider, 4.3 with 1e-5 and 1.4 with 1e-6. Far below the crossover temperature the determinant reacts strongly to a small change of the curvature along the path.
+  At 100 to 120 K over 0.4 eV it was wider, up to 10, 4.3 and 1.4 in this order. Far below the crossover temperature the determinant reacts strongly to a small change of the curvature along the path.
 
   The number has to be the noise that the forces of the DFT program really have, not the one you would like. Measure it, for example from the forces of one geometry with tighter settings, and tighten the program first. With a smaller number than the real noise the bars are too small, and the true rate can lie outside.
-- About one temperature in five was refused in those tests, mostly because the search for the orbit left the region that the learned surface knows.
+- About one temperature in five was refused in those tests, mostly because the search for the orbit left the region that the learned surface knows. Warmer temperatures in the same run help: each orbit starts from the one before it, and its forces are known by then. Over 0.4 eV a run at 120 K alone had no rate, and every run that came down to 120 K from 155 K had one.
 - A temperature without a rate has a row with the =status= =refused= and the reason in =refusal=, and the other temperatures keep theirs. The exit status is 0 when at least one temperature has a rate, 3 when every one was refused, and 2 when the run fails before its first temperature. When a later sample of =--samples= fails that early, each of its temperatures gets such a row, and the earlier samples keep theirs.
 - Below the crossover temperature a rate can rise on cooling. When it is above a warmer one of the same sample by more than both bars, =warning= says so. Either the learned surface is wrong, or it is the instanton formula itself: in a symmetric double well its rate does rise far below the crossover temperature. Forces with less noise show which: they move the rate of a wrong surface, but not the rise that comes from the formula.
 - A noise of 1e-10 hartree/bohr or less is refused as unsettled. The variance of the learned surface is then a difference of two nearly equal numbers and is lost to rounding, so more forces do not help. In the test the same surface had a rate with 1e-8. The default is 1.94469e-4.

@@ -705,6 +705,13 @@ impl Molecule {
         })
     }
 
+    /// Whether both states rise in the same direction at the crossing point of the files.
+    fn is_inverted_at_the_crossing(&self) -> bool {
+        let channels = self.channels(Rotation::Without);
+        let inverted = |channel: &Channel<'_>| !is_normal(start_share(channel.normal().1));
+        channels.is_ok_and(|channels| channels.iter().any(inverted))
+    }
+
     /// The row of a temperature on [`LinearBonds`], for a molecule whose quadratic surface has stiff
     /// bends. An error is the reason why it keeps the quadratic surface. `None` for all others.
     pub(super) fn row_on_bonds(
@@ -718,6 +725,13 @@ impl Molecule {
         let started = Instant::now();
         if self.crossings.wells != 1 {
             return Some(Err("several wells share the crossing point".to_string()));
+        }
+        if self.is_inverted_at_the_crossing() {
+            // It is an integral over real time there, which takes minutes with all parts of its
+            // error.
+            return Some(Err(
+                "the crossing is inverted, and there such rates are not checked".to_string(),
+            ));
         }
         let beta = 1.0 / (KB_HARTREE * temperature);
         let found = || -> Result<GoldenRecord, String> {
@@ -1046,6 +1060,32 @@ mod tests {
         let warning = row.warning.unwrap();
         let reason = "the bond C-S would need the steepness 3.30 per angstrom";
         assert!(warning.contains(reason), "{warning}");
+    }
+
+    /// Both states rise towards longer bonds.
+    #[test]
+    fn an_inverted_crossing_keeps_the_quadratic_surface() {
+        let [reactant, product] = states([0.0, 0.8]);
+        for slope in [0.3, 3.0] {
+            let slope = slope * reactant.bonds[1].slope;
+            let pulled = [
+                product.bonds[0],
+                Morse {
+                    slope,
+                    ..product.bonds[1]
+                },
+            ];
+            let product = InBonds {
+                bonds: pulled,
+                ..product
+            };
+            let molecule = from_files([reactant, product], WAY, [0, 1, 2], O_C_S);
+            let row = molecule.thermal_row(600.0, COUPLING);
+            assert!(row.linear_bonds.is_none());
+            assert_eq!(row.status, "approximate", "{row:?}");
+            let warning = row.warning.unwrap();
+            assert!(warning.contains("the crossing is inverted"), "{warning}");
+        }
     }
 
     /// The minimum of the product is above that of the reactant, and its lowest level is 1.1

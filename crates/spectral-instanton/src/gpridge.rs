@@ -1792,8 +1792,7 @@ impl<O: Pes> GpCurvaturePes<O> {
     /// from `gpr_model_predict_variance_checked` (ABI 1.12).
     ///
     /// The batch method [`Self::predict_variance`] stays the training-window API.
-    /// This one geometry is what the Hessian-free driver scores. A negative
-    /// sample is refused by the same predicate as [`Self::predict_variance`].
+    /// A negative sample is refused by the same predicate as [`Self::predict_variance`].
     pub fn predict_variance_at(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
         if x.len() != self.n_dof {
             return Err(SiError::value(
@@ -2031,18 +2030,14 @@ impl<O: Pes> GpCurvaturePes<O> {
     }
 
     /// Exact analytical posterior variance $\operatorname{Var}[\operatorname{tr}(A\,dH(x))]$
-    /// from `gpr_model_hessian_trace_variance_checked` (ABI 1.20).
+    /// from `gpr_model_hessian_trace_variance_checked` (ABI 1.20). `A` weighs the mobile
+    /// block. It is the variance of the surface itself, without the noise of an observation.
     pub fn hessian_trace_variance(
         &mut self,
         x: &[f64],
         weight_matrix: &[f64],
     ) -> Result<f64, SiError> {
         let d = self.n_dof;
-        if self.gp_dof != d {
-            return Err(SiError::runtime(
-                "hessian_trace_variance requires gp_dof == n_dof",
-            ));
-        }
         if x.len() != d
             || d.checked_mul(d) != Some(weight_matrix.len())
             || x.iter().chain(weight_matrix).any(|v| !v.is_finite())
@@ -2065,19 +2060,30 @@ impl<O: Pes> GpCurvaturePes<O> {
                     "gpr_model_hessian_trace_variance_checked is absent from this gpridge library",
                 )
             })?;
-        let d_c = checked_c_int(d, "n_dof")?;
+        let full = self.gp_dof;
+        let full_c = checked_c_int(full, "gp_dof")?;
+        let mut x_gp = Vec::with_capacity(full);
+        x_gp.extend_from_slice(x);
+        x_gp.extend_from_slice(&self.fixed_tail);
+        let mut weight = vec![0.0; full * full];
+        for (row, mobile) in weight
+            .chunks_exact_mut(full)
+            .zip(weight_matrix.chunks_exact(d))
+        {
+            row[..d].copy_from_slice(mobile);
+        }
         let mut out_var = 0.0_f64;
         let started = Instant::now();
         let rc = unsafe {
             trace_fn(
                 self.model,
                 std::ptr::null(),
-                x.as_ptr(),
-                x.len(),
+                x_gp.as_ptr(),
+                x_gp.len(),
                 1,
-                d_c,
-                weight_matrix.as_ptr(),
-                weight_matrix.len(),
+                full_c,
+                weight.as_ptr(),
+                weight.len(),
                 &mut out_var,
                 1,
                 std::ptr::null_mut(),
@@ -4038,6 +4044,140 @@ mod tests {
             .hessian_trace_variance(&xs[..6], &eye)
             .expect("ABI 1.26 Hessian trace variance");
         assert!(var.is_finite() && var >= 0.0, "trace variance {var}");
+    }
+
+    struct Saddle;
+
+    impl Pes for Saddle {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            let slopes = |x: &[f64]| [-0.04 * x[0], 0.08 * x[1], 0.1 * x[2]];
+            let energy = |x: &[f64]| slopes(x).iter().zip(x).map(|(g, c)| 0.5 * g * c).sum();
+            PesDeriv {
+                energy: xs.chunks_exact(3).map(energy).collect(),
+                gradient: Some(xs.chunks_exact(3).flat_map(slopes).collect()),
+                hessian: None,
+            }
+        }
+    }
+
+    unsafe extern "C" fn every_variance_rounds_to_zero(
+        _: *mut c_void,
+        _: *const c_void,
+        _: *const f64,
+        _: usize,
+        _: c_int,
+        _: c_int,
+        _: *const f64,
+        _: usize,
+        out: *mut f64,
+        points: usize,
+        _: *mut c_void,
+    ) -> c_int {
+        unsafe { std::slice::from_raw_parts_mut(out, points) }.fill(0.0);
+        GPR_SUCCESS
+    }
+
+    /// What is known along a path through the saddle of one atom between the atoms `held`,
+    /// when gpridge gives each variance of a curvature as zero.
+    fn known_without_variance(
+        held: &[f64],
+        gradient_noise: f64,
+    ) -> Result<crate::dft::OrbitCurvature, SiError> {
+        let atoms = 1 + held.len() / 3;
+        let spec = GpAtomsSpec {
+            atom_types: vec![0; atoms],
+            atomic_nrs: vec![1; atoms],
+            fixed_tail: held.to_vec(),
+        };
+        let mut pes = GpCurvaturePes::without_saddle_hessian(
+            Saddle,
+            &library(),
+            &[0.0; 3],
+            0.0,
+            &spec,
+            HillPolicy::Gp,
+            |cfg| {
+                cfg.sigma2 = 1e-10;
+                cfg.jitter_sigma2 = 1e-12;
+            },
+        )
+        .expect("a process");
+        pes.capi.model_hessian_trace_variance_checked = Some(every_variance_rounds_to_zero);
+        // Pulls along the distances to the held atoms, which add up to zero.
+        let around = held.to_vec();
+        pes.set_full_gradient_hook(move |oracle, x| {
+            let mut full = oracle.evaluate(x, 1, 3, 1).gradient.expect("a gradient");
+            let norm = around.iter().map(|h| h * h).sum::<f64>() / 3.0;
+            for h in around.chunks_exact(3) {
+                let pull = -(0..3).map(|a| full[a] * h[a]).sum::<f64>() / norm;
+                full.extend((0..3).map(|a| pull * (h[a] - x[a])));
+            }
+            Ok(full)
+        });
+        let beside = [
+            [0.1, 0.0, 0.0],
+            [0.0, 0.05, 0.0],
+            [0.0, 0.0, 0.05],
+            [0.0; 3],
+        ];
+        let places: Vec<f64> = [1.0, -1.0]
+            .iter()
+            .flat_map(|side| beside.as_flattened().iter().map(move |c| side * c))
+            .take(7 * 3)
+            .collect();
+        pes.acquire(&places, 7)?;
+        let masses = [1822.8885; 3];
+        crate::dft::learn_curvature_along_orbit(
+            &mut pes,
+            &crate::dft::HillVerifyOrbit {
+                coeff: &[0.0, 0.0, 0.0, 0.05, 0.0, 0.0],
+                correction: &[0.0; 6],
+                k_count: 2,
+                beta: 1.1 * std::f64::consts::TAU / (0.04_f64 / masses[0]).sqrt(),
+                masses: &masses,
+                min_nq: 8,
+                tol: 1e-4,
+                motion: crate::spectral::ExternalMotion::None,
+            },
+            gradient_noise,
+            0.05,
+            &mut crate::CallCounter::default(),
+        )
+    }
+
+    const TETRAHEDRON: [f64; 12] = [
+        -2.8, -2.8, -2.8, 2.8, 2.8, -2.8, 2.8, -2.8, 2.8, -2.8, 2.8, 2.8,
+    ];
+
+    /// gpridge gives a variance below its own rounding as zero. That curvature is known, and
+    /// the forces that it comes from still have their noise.
+    #[test]
+    #[ignore = "needs GPR_CAPI"]
+    fn a_curvature_with_a_variance_below_the_rounding_has_the_noise_of_the_forces() {
+        let known = known_without_variance(&TETRAHEDRON, 1e-4).expect("an error");
+        assert_eq!((known.deviation, known.forces), (0.0, 0), "{known:?}");
+        assert!(
+            known.noise > 0.0 && known.error >= known.noise + known.beside,
+            "{known:?}"
+        );
+        let louder = known_without_variance(&TETRAHEDRON, 2e-4).expect("an error");
+        assert!(
+            (louder.noise / known.noise - 2.0).abs() < 1e-9,
+            "{louder:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs GPR_CAPI"]
+    fn a_surface_without_one_of_the_motions_is_a_refusal_at_a_variance_of_zero() {
+        // An atom alone: the surface has no distance that could change.
+        for noise in [1e-4, 1e-8] {
+            let alone = known_without_variance(&[], noise).expect_err("nothing is known");
+            assert!(alone.to_string().contains("no variance"), "{alone}");
+        }
+        // Without a noise there is nothing that the error could have instead.
+        let silent = known_without_variance(&TETRAHEDRON, 0.0).expect_err("no noise given");
+        assert!(silent.to_string().contains("no variance"), "{silent}");
     }
 
     #[test]

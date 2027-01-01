@@ -136,6 +136,118 @@ pub(crate) struct HillSamples<'a> {
     pub modes: usize,
 }
 
+/// The fluctuations' Green's function `g` at equal times, on the grid of a determinant.
+struct EqualTimeGreen<'a> {
+    inverse: HillCoreInverse,
+    /// Mass-weighted Hessians at the nodes of the grid.
+    w: &'a [f64],
+    /// Their mean over the period.
+    mean: Vec<f64>,
+    nq: usize,
+    d: usize,
+    beta: f64,
+    highest: usize,
+}
+
+impl<'a> EqualTimeGreen<'a> {
+    fn new(orbit: &HillOrbit<'_>, w: &'a [f64], nq: usize, modes: usize) -> Result<Self, SiError> {
+        let (d, beta) = (orbit.masses.len(), orbit.beta);
+        let highest = highest_mode(w, nq, d, beta)?.clamp(2, modes.max(2));
+        let (kernel, rank) = analytic_kernel_vectors(
+            orbit.coeff,
+            orbit.k_count,
+            orbit.masses,
+            beta,
+            highest,
+            orbit.n_remove,
+            None,
+        )?;
+        let hat = fft_axis0(w, nq, d)?;
+        let inverse = HillCoreInverse::new(&HillCore {
+            hat: &hat,
+            d,
+            beta,
+            modes: highest,
+            kernel: &kernel,
+            rank,
+        })?;
+        Ok(Self {
+            inverse,
+            w,
+            mean: hat[..d * d].iter().map(|entry| entry.re).collect(),
+            nq,
+            d,
+            beta,
+            highest,
+        })
+    }
+
+    /// `g` at the node `t`.
+    fn at(&self, t: usize) -> Result<Vec<f64>, SiError> {
+        let d = self.d;
+        let mut g = self.inverse.at(t as f64 * self.beta / self.nq as f64)?;
+        let (curvatures, axes) = linalg::eigh(&self.w[t * d * d..][..d * d], d)?;
+        for (axis, curvature) in curvatures.iter().enumerate() {
+            // A negative curvature keeps its tail. A pole is a refusal.
+            let above = exterior_green_sum(*curvature, self.beta, self.highest)?;
+            for (row, line) in g.chunks_exact_mut(d).enumerate() {
+                for (column, value) in line.iter_mut().enumerate() {
+                    *value += above * axes[row * d + axis] * axes[column * d + axis];
+                }
+            }
+        }
+        Ok(g)
+    }
+}
+
+/// Highest mode in which the Green's function couples different times.
+fn highest_mode(w: &[f64], nq: usize, d: usize, beta: f64) -> Result<usize, SiError> {
+    let mut stiffest = 0.0_f64;
+    for hessian in w.chunks_exact(d * d).take(nq / 2 + 1) {
+        let curvatures = linalg::eigvalsh(hessian, d)?;
+        stiffest = curvatures.iter().fold(stiffest, |m, c| m.max(c.abs()));
+    }
+    Ok(((STIFFNESS * stiffest).sqrt() * beta / (2.0 * PI)).ceil() as usize)
+}
+
+/// Nodes a uniform grid needs before [`curvature_weights`] can be formed on it. The mode
+/// `k` couples to itself through the harmonic `2k`, which `4k` nodes resolve.
+#[cfg(any(test, feature = "gpridge"))]
+pub(crate) fn nodes_for_weights(
+    w: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+) -> Result<usize, SiError> {
+    Ok(4 * highest_mode(w, nq, d, beta)?.max(2))
+}
+
+/// What a Cartesian Hessian of the orbit weighs in the determinant: a change `dH(t)`
+/// moves `-(1/2) ln|det|` by `-< tr(A(t) dH(t)) >`, the mean over the period, to first
+/// order. One matrix `A = (1/2) m^(-1/2) g m^(-1/2)` for each node of the first half of
+/// the grid, turning points included. `w` holds the mass-weighted Hessians at all `nq` nodes.
+#[cfg(any(test, feature = "gpridge"))]
+pub(crate) fn curvature_weights(
+    orbit: &HillOrbit<'_>,
+    w: &[f64],
+    nq: usize,
+) -> Result<Vec<Vec<f64>>, SiError> {
+    let d = orbit.masses.len();
+    if d == 0 || nq < 8 || nq % 2 == 1 || w.len() != nq * d * d {
+        return Err(SiError::value("orbit weight dimensions"));
+    }
+    let fluctuations = EqualTimeGreen::new(orbit, w, nq, nq / 4)?;
+    (0..=nq / 2)
+        .map(|t| {
+            let mut weight = fluctuations.at(t)?;
+            for (cell, value) in weight.iter_mut().enumerate() {
+                *value *= 0.5 / (orbit.masses[cell / d] * orbit.masses[cell % d]).sqrt();
+            }
+            Ok(weight)
+        })
+        .collect()
+}
+
 /// Response of the rate on `orbit` to `correction`, the first-order distance
 /// to the solution. `rest` is the bar without this term and decides how much
 /// work the term is worth.
@@ -220,38 +332,8 @@ pub(crate) fn orbit_response<P: Pes>(
     };
 
     let hessian = |t: usize| &w[t * cells..][..cells];
-    let mut stiffest = 0.0_f64;
-    for t in 0..=nq / 2 {
-        let curvatures = linalg::eigvalsh(hessian(t), d)?;
-        stiffest = curvatures.iter().fold(stiffest, |m, c| m.max(c.abs()));
-    }
-    let highest = ((STIFFNESS * stiffest).sqrt() * beta / (2.0 * PI)).ceil() as usize;
-    let highest = highest.clamp(2, modes.max(2));
-    let (kernel, rank) =
-        analytic_kernel_vectors(coeff, k_count, masses, beta, highest, n_remove, None)?;
-    let hat = fft_axis0(w, nq, d)?;
-    let inverse = HillCoreInverse::new(&HillCore {
-        hat: &hat,
-        d,
-        beta,
-        modes: highest,
-        kernel: &kernel,
-        rank,
-    })?;
-    let green = |t: usize| -> Result<Vec<f64>, SiError> {
-        let mut g = inverse.at(grid[t])?;
-        let (curvatures, axes) = linalg::eigh(hessian(t), d)?;
-        for (axis, curvature) in curvatures.iter().enumerate() {
-            // A negative curvature keeps its tail. A pole is a refusal.
-            let above = exterior_green_sum(*curvature, beta, highest)?;
-            for (row, line) in g.chunks_exact_mut(d).enumerate() {
-                for (column, value) in line.iter_mut().enumerate() {
-                    *value += above * axes[row * d + axis] * axes[column * d + axis];
-                }
-            }
-        }
-        Ok(g)
-    };
+    let fluctuations = EqualTimeGreen::new(orbit, w, nq, modes)?;
+    let green = |t: usize| fluctuations.at(t);
 
     let mut nodes = coarsest_grid(nq);
     let mut at: Vec<usize> = (0..=nodes / 2).map(|j| j * (nq / nodes)).collect();
@@ -383,7 +465,7 @@ pub(crate) fn orbit_response<P: Pes>(
         ));
     }
     // Rigid motions have no curvature of their own.
-    let mean: Vec<f64> = hat[..cells].iter().map(|entry| entry.re).collect();
+    let mean: Vec<f64> = fluctuations.mean.clone();
     let mut curvatures = linalg::eigvalsh(&mean, d)?;
     curvatures.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
     let softest = curvatures[(n_remove - 1).min(d - 1)].abs();
@@ -422,7 +504,7 @@ fn coarsest_grid(nq: usize) -> usize {
 
 /// Mean over the period of an even function from its values on the first half
 /// of a uniform grid, turning points included.
-fn period_mean(values: &[f64]) -> f64 {
+pub(crate) fn period_mean(values: &[f64]) -> f64 {
     cosine_mean(values, |_| 1.0)
 }
 
@@ -714,6 +796,77 @@ mod tests {
         assert!(got.margin <= 1e-2 * got.determinant.abs());
         // Two coordinates at half the nodes, on both sides of the orbit.
         assert!(got.products > 0 && got.products <= 2 * (proton.nq + 2) as u64);
+    }
+
+    #[test]
+    fn the_weights_give_the_slope_of_the_determinant_with_the_curvatures() {
+        let proton = Proton::at(300.0);
+        let w = proton.samples(&proton.coeff);
+        let (nq, cells) = (proton.nq, 4);
+        let modes = proton.ratio(&proton.coeff, None).modes;
+        let orbit = HillOrbit {
+            coeff: &proton.coeff,
+            k_count: proton.k_count,
+            masses: &proton.masses,
+            beta: proton.beta,
+            n_remove: 1,
+        };
+        let weights = curvature_weights(&orbit, &w, nq).expect("weights");
+        assert_eq!(weights.len(), nq / 2 + 1);
+        assert!(nodes_for_weights(&w, nq, 2, proton.beta).expect("nodes") <= nq);
+        let mut moved_by = 0;
+        // Mass-weighted changes along the path, across it and between the two, each at
+        // the ends, at the middle and evenly over the period.
+        for change in [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0, 0.0],
+        ] {
+            for harmonic in [0.0, 1.0, 2.0] {
+                let size = |t: usize| 1e-9 * (2.0 * PI * harmonic * t as f64 / nq as f64).cos();
+                let raw = |sign: f64| {
+                    let moved: Vec<f64> = (0..nq * cells)
+                        .map(|i| w[i] + sign * size(i / cells) * change[i % cells])
+                        .collect();
+                    hill_log_ratio_bordered(
+                        &moved,
+                        nq,
+                        2,
+                        proton.beta,
+                        &proton.coeff,
+                        proton.k_count,
+                        &proton.masses,
+                        1,
+                        Some(modes),
+                        true,
+                    )
+                    .expect("Hill determinant")
+                    .raw
+                };
+                let slope = 0.5 * (raw(1.0) - raw(-1.0));
+                let traces: Vec<f64> = weights
+                    .iter()
+                    .enumerate()
+                    .map(|(t, weight)| {
+                        let trace: f64 = (0..cells)
+                            .map(|cell| {
+                                let mass = proton.masses[cell / 2] * proton.masses[cell % 2];
+                                weight[cell] * mass.sqrt() * change[cell]
+                            })
+                            .sum();
+                        size(t) * trace
+                    })
+                    .collect();
+                let got = -period_mean(&traces);
+                assert!(
+                    (got - slope).abs() <= 1e-3 * slope.abs() + 1e-15,
+                    "{change:?} {harmonic}: {got:e} against {slope:e}"
+                );
+                moved_by += usize::from(slope.abs() > 1e-7);
+            }
+        }
+        // The symmetry of the orbit in time takes the other four away.
+        assert_eq!(moved_by, 5);
     }
 
     #[test]

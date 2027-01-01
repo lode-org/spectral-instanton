@@ -1,0 +1,1 @@
+Below the crossover temperature the bar of a `si-gpridge-cpmd --dft` rate no longer depends on the other temperatures of the run. Each bar had the error of the saddle at the coldest temperature asked for, so 20 K in the list made the bar at 140 K seven times wider.

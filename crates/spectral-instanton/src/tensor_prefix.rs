@@ -263,7 +263,11 @@ where
     }
     let norms: Vec<f64> = terms
         .iter()
-        .map(|t| t.iter().map(|(w, v)| w.abs() * dot(v, v).powf(1.5)).sum())
+        .map(|t| {
+            t.iter()
+                .map(|(w, v)| w.abs() * rgsafemath_core::pow_certified(dot(v, v), 1.5))
+                .sum()
+        })
         .collect();
     let mut weight = vec![0.; n];
     for i in (0..n - 1).rev() {

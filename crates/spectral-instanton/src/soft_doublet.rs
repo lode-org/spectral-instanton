@@ -45,6 +45,7 @@
 //! J. Espinosa-García and J. C. Corchado, J. Chem. Phys. 130, 184314 (2009),
 //! for the H + CH4 surface on which the doublet was found.
 
+use crate::quad::gauss_legendre_rule;
 use crate::soft_mode::erfcx;
 use crate::{linalg, SiError};
 use std::f64::consts::PI;
@@ -70,7 +71,7 @@ pub fn i0e(x: f64) -> f64 {
                 break;
             }
         }
-        sum * (-x).exp()
+        sum * rgsafemath_core::exp_certified(-x)
     } else {
         let mut term = 1.0;
         let mut sum = 1.0;
@@ -85,38 +86,6 @@ pub fn i0e(x: f64) -> f64 {
         }
         sum / (2.0 * PI * x).sqrt()
     }
-}
-
-/// Gauss–Legendre nodes and weights on `[−1, 1]` by Newton's method.
-fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut x = vec![0.0; n];
-    let mut w = vec![0.0; n];
-    for i in 0..n.div_ceil(2) {
-        let mut z = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        let mut dp = 1.0;
-        for _ in 0..100 {
-            let mut p0 = 1.0;
-            let mut p1 = z;
-            for k in 2..=n {
-                let kf = k as f64;
-                let p2 = ((2.0 * kf - 1.0) * z * p1 - (kf - 1.0) * p0) / kf;
-                p0 = p1;
-                p1 = p2;
-            }
-            dp = n as f64 * (z * p1 - p0) / (z * z - 1.0);
-            let dz = p1 / dp;
-            z -= dz;
-            if dz.abs() < 1e-15 {
-                break;
-            }
-        }
-        x[i] = -z;
-        x[n - 1 - i] = z;
-        let weight = 2.0 / ((1.0 - z * z) * dp * dp);
-        w[i] = weight;
-        w[n - 1 - i] = weight;
-    }
-    (x, w)
 }
 
 /// Action jet of a soft `E` doublet on a `C3v` orbit through fourth degree,
@@ -190,7 +159,9 @@ impl C3vDoubletJet {
     /// `U(r, θ)`.
     pub fn action(&self, r: f64, theta: f64) -> f64 {
         let r2 = r * r;
-        0.5 * self.lambda * r2 + self.gamma * r2 * r * (3.0 * theta).cos() + self.kappa * r2 * r2
+        0.5 * self.lambda * r2
+            + self.gamma * r2 * r * rgsafemath_core::cos_certified(3.0 * theta)
+            + self.kappa * r2 * r2
     }
 
     /// Whether the polynomial has a stationary point at positive radius. For
@@ -209,7 +180,10 @@ impl C3vDoubletJet {
         } else {
             (g + (g * g - self.kappa * self.lambda).sqrt()) / self.kappa
         };
-        let decay = (2.0 * hbar * (1.0 / tol).ln() / self.kappa).powf(0.25);
+        let decay = rgsafemath_core::pow_certified(
+            2.0 * hbar * rgsafemath_core::ln_certified(1.0 / tol) / self.kappa,
+            0.25,
+        );
         dominate.max(decay)
     }
 
@@ -218,9 +192,9 @@ impl C3vDoubletJet {
     fn ln_radial(&self, r: f64, hbar: f64, extra: f64) -> f64 {
         let r2 = r * r;
         let x = self.gamma.abs() * r2 * r / hbar;
-        r.ln() - (0.5 * self.lambda * r2 + self.kappa * r2 * r2) / hbar
+        rgsafemath_core::ln_certified(r) - (0.5 * self.lambda * r2 + self.kappa * r2 * r2) / hbar
             + x
-            + i0e(x).ln()
+            + rgsafemath_core::ln_certified(i0e(x))
             + extra * r2 * r2
     }
 
@@ -235,15 +209,16 @@ impl C3vDoubletJet {
             return Err(SiError::value("invalid doublet carrier tolerance or hbar"));
         }
         let radius = self.tail_radius(hbar, tol);
-        let (x, w) = gauss_legendre(16);
+        let rule = gauss_legendre_rule(16)?;
         let integrate = |panels: usize| -> f64 {
             let h = radius / panels as f64;
             let mut sum = 0.0;
             for p in 0..panels {
                 let a = p as f64 * h;
-                for (xi, wi) in x.iter().zip(&w) {
+                for (xi, wi) in rule.nodes.iter().zip(&rule.weights) {
                     let r = a + 0.5 * h * (xi + 1.0);
-                    sum += 0.5 * h * wi * self.ln_radial(r, hbar, 0.0).exp();
+                    sum +=
+                        0.5 * h * wi * rgsafemath_core::exp_certified(self.ln_radial(r, hbar, 0.0));
                 }
             }
             sum
@@ -268,10 +243,10 @@ impl C3vDoubletJet {
         // ∫_R^∞ r exp(−κ r⁴/(2ħ)) dr = ½ sqrt(πħ/(2κ)) erfc(R² sqrt(κ/(2ħ))).
         let a = (self.kappa / (2.0 * hbar)).sqrt();
         let z = a * radius * radius;
-        let tail = 0.25 * PI.sqrt() / a * erfcx(z) * (-z * z).exp();
+        let tail = 0.25 * PI.sqrt() / a * erfcx(z) * rgsafemath_core::exp_certified(-z * z);
         let total = 2.0 * PI * value;
         Ok(DoubletCarrier {
-            ln_integral: total.ln(),
+            ln_integral: rgsafemath_core::ln_certified(total),
             ratio_to_harmonic: (self.lambda > 0.0).then(|| total * self.lambda / (2.0 * PI * hbar)),
             radius,
             relative_tail: tail / value,
@@ -302,14 +277,14 @@ impl C3vDoubletJet {
             kappa: self.kappa - s2 / (8.0 * hbar),
             ..*self
         };
-        let mean = first.carrier(hbar, tol)?.ln_integral.exp();
+        let mean = rgsafemath_core::exp_certified(first.carrier(hbar, tol)?.ln_integral);
         // Both replicas are confined by κ − σ²/(4ħ) > 0.
         let confined = Self {
             kappa: self.kappa - s2 / (4.0 * hbar),
             ..*self
         };
         let radius = confined.tail_radius(hbar, tol);
-        let (x, w) = gauss_legendre(16);
+        let rule = gauss_legendre_rule(16)?;
         let couple = s2 / (8.0 * hbar * hbar);
         let second = |panels: usize| -> f64 {
             let h = radius / panels as f64;
@@ -317,10 +292,13 @@ impl C3vDoubletJet {
             let mut lw = Vec::with_capacity(panels * 16);
             for p in 0..panels {
                 let a = p as f64 * h;
-                for (xi, wi) in x.iter().zip(&w) {
+                for (xi, wi) in rule.nodes.iter().zip(&rule.weights) {
                     let ri = a + 0.5 * h * (xi + 1.0);
                     r.push(ri);
-                    lw.push((0.5 * h * wi).ln() + self.ln_radial(ri, hbar, couple));
+                    lw.push(
+                        rgsafemath_core::ln_certified(0.5 * h * wi)
+                            + self.ln_radial(ri, hbar, couple),
+                    );
                 }
             }
             let mut sum = 0.0;
@@ -328,9 +306,12 @@ impl C3vDoubletJet {
                 // Symmetric in (i, j): the cross term is 2 σ² r₁² r₂²/(8ħ²).
                 let mut row = 0.0;
                 for j in 0..i {
-                    row += (lw[i] + lw[j] + 2.0 * couple * r[i] * r[i] * r[j] * r[j]).exp();
+                    row += rgsafemath_core::exp_certified(
+                        lw[i] + lw[j] + 2.0 * couple * r[i] * r[i] * r[j] * r[j],
+                    );
                 }
-                sum += 2.0 * row + (2.0 * lw[i] + 2.0 * couple * r[i].powi(4)).exp();
+                sum += 2.0 * row
+                    + rgsafemath_core::exp_certified(2.0 * lw[i] + 2.0 * couple * r[i].powi(4));
             }
             sum
         };
@@ -619,8 +600,10 @@ pub fn paired_gradient_curvature_gain(r: f64, nu: f64) -> Result<f64, SiError> {
     }
     let r2 = r * r;
     // 1 − (1 − 4r²) e^{−2r²} without cancellation at small r.
-    let denom = -(-2.0 * r2).exp_m1() + 4.0 * r2 * (-2.0 * r2).exp() + nu;
-    Ok(2.0 * r2 * (3.0 - r2).powi(2) * (-r2).exp() / denom)
+    let denom = -rgsafemath_core::expm1_certified(-2.0 * r2)
+        + 4.0 * r2 * rgsafemath_core::exp_certified(-2.0 * r2)
+        + nu;
+    Ok(2.0 * r2 * (3.0 - r2).powi(2) * rgsafemath_core::exp_certified(-r2) / denom)
 }
 
 /// Small-noise optimum of [`paired_gradient_curvature_gain`],
@@ -632,10 +615,18 @@ pub fn paired_gradient_optimal_radius(nu: f64) -> Result<f64, SiError> {
             "the optimal pair radius needs positive noise",
         ));
     }
-    Ok((0.3 * nu).powf(1.0 / 6.0))
+    Ok(rgsafemath_core::pow_certified(0.3 * nu, 1.0 / 6.0))
 }
 
 /// Composite Simpson rule on an odd number of equally spaced samples.
+///
+/// The weights are those of [`crate::coherent_certificate::simpson_weights`]
+/// on the same nodes, and the weighted sum is rounded once.
+///
+/// # Errors
+///
+/// An even count, fewer than three samples, or a sample, a spacing or an
+/// integral that is not finite.
 pub fn simpson_uniform(samples: &[f64], spacing: f64) -> Result<f64, SiError> {
     let n = samples.len();
     if n < 3 || n % 2 == 0 || !spacing.is_finite() {
@@ -643,11 +634,8 @@ pub fn simpson_uniform(samples: &[f64], spacing: f64) -> Result<f64, SiError> {
             "Simpson's rule needs an odd number of at least three samples",
         ));
     }
-    let mut sum = samples[0] + samples[n - 1];
-    for (i, v) in samples.iter().enumerate().take(n - 1).skip(1) {
-        sum += if i % 2 == 1 { 4.0 * v } else { 2.0 * v };
-    }
-    Ok(sum * spacing / 3.0)
+    rgsafemath_core::simpson_sum_certified(samples, spacing)
+        .map_err(|_| SiError::value("Simpson's rule needs finite samples with a finite integral"))
 }
 
 #[cfg(test)]
@@ -671,15 +659,6 @@ mod tests {
         let below = i0e(15.0);
         let above = i0e(15.0 + 1e-9);
         assert!((below / above - 1.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn gauss_legendre_is_exact_to_degree_31() {
-        let (x, w) = gauss_legendre(16);
-        let moment = |p: i32| -> f64 { x.iter().zip(&w).map(|(xi, wi)| wi * xi.powi(p)).sum() };
-        assert!((moment(0) - 2.0).abs() < 1e-14);
-        assert!(moment(7).abs() < 1e-14);
-        assert!((moment(30) - 2.0 / 31.0).abs() < 1e-14);
     }
 
     #[test]
@@ -1013,6 +992,26 @@ mod tests {
         assert!(at(ro) < 3.0);
         assert!(paired_gradient_curvature_gain(0.0, 0.0).is_err());
         assert!(paired_gradient_optimal_radius(0.0).is_err());
+    }
+
+    #[test]
+    fn simpson_uniform_matches_the_weight_rule() {
+        let h = 0.25_f64;
+        let samples: Vec<f64> = (0..9).map(|i| (i as f64 * h).powi(3)).collect();
+        let uniform = simpson_uniform(&samples, h).unwrap();
+        let weights =
+            crate::coherent_certificate::simpson_weights(samples.len(), 0.0, 2.0).unwrap();
+        let dotted: f64 = samples.iter().zip(&weights).map(|(v, w)| v * w).sum();
+        // The samples are exact multiples of 1/64, so the sum that is rounded
+        // once is the integral of the cubic. The dot product rounds each of its
+        // nine terms.
+        assert_eq!(uniform, 4.0);
+        assert!(
+            (uniform - dotted).abs() <= 9.0 * f64::EPSILON * uniform,
+            "sum {uniform} dot product {dotted}"
+        );
+        assert!(simpson_uniform(&[0.0, f64::NAN, 0.0], h).is_err());
+        assert!(crate::coherent_certificate::simpson_weights(3, 0.0, f64::INFINITY).is_err());
     }
 
     #[test]

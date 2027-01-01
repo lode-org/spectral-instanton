@@ -90,8 +90,8 @@ fn a_half_family_gap_past_the_limit_is_uncertified() {
         }
     }
     assert_eq!(hits, 1);
-    let integral_below = 7.4497194680313633e-5;
-    let integral_above = 7.4497033094508987e-5;
+    let integral_below = 7.449719468031129e-5;
+    let integral_above = 7.449703309450664e-5;
     let gap = 2.7498745439569205e-4;
     assert!(integral_below <= limit && integral_above <= limit);
     assert!(gap > limit);
@@ -119,8 +119,8 @@ fn opacity_12_closed_form_bars_exceed_the_certification_limit() {
     let beta_c = 12.0;
     let limit = spectral_instanton::LN_KAPPA_CERTIFICATION_BAR;
     let pins = [
-        (SYMMETRIC_1_05, 0.001043528273739477, 0.0010424404575497268),
-        (SYMMETRIC_1_2, 0.0005308899135115849, 0.0005306082189535082),
+        (SYMMETRIC_1_05, 0.0010435282737394896, 0.0010424404575497394),
+        (SYMMETRIC_1_2, 0.0005308899135115611, 0.0005306082189534844),
     ];
     for (pin, below, above) in pins {
         assert_eq!(pin.asymptote, 0.0);
@@ -165,8 +165,8 @@ fn a_colder_closed_form_stays_inside_the_certification_bar() {
     )
     .expect("certified thimble");
     let limit = spectral_instanton::LN_KAPPA_CERTIFICATION_BAR;
-    assert_eq!(rate.bar_below, 1.3462785676026035e-5);
-    assert_eq!(rate.bar_above, 1.3462604431867925e-5);
+    assert_eq!(rate.bar_below, 1.3462785676026036e-5);
+    assert_eq!(rate.bar_above, 1.3462604431867927e-5);
     assert!(rate.bar_below <= limit && rate.bar_above <= limit);
     assert!((rate.log_kappa_family - log_rpi).abs() <= 1e-10);
     assert!(rate.interpolation <= 1e-10 && rate.quadrature <= 1e-10);

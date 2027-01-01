@@ -9,7 +9,8 @@
 //! The caller supplies every finite panel count to retain. The returned
 //! interval is the Neville polynomial at `h² = 0` through all those levels.
 //! Its radius encloses arithmetic and HVP uncertainty in that finite
-//! extrapolant. The uncomputed continuum remainder stays outside the interval.
+//! extrapolant. The continuum remainder stays outside the interval. Its
+//! estimate is `SectorDet::continuum_estimate`, which the bar of a rate contains.
 //!
 //! `ln|det|` of the bordered matrix still carries the raw frame column
 //! volumes. Subtracting those volumes and one anchor Gram logarithm leaves

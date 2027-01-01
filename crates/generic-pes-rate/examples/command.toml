@@ -1,0 +1,13 @@
+# The same barrier beside a harmonic coordinate, computed by another program.
+schema_version = 1
+temperatures = [300.0, 200.0, 100.0, 50.0]
+
+[system]
+name = "Eckart barrier beside a harmonic coordinate"
+masses_amu = [1.00782503207, 1.00782503207]
+
+[pes]
+kind = "command"
+command = ["python3", "eckart_surface.py"]
+saddle = [0.0, 0.0]
+minima = [[-36.0, 0.0]]

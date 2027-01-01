@@ -88,7 +88,10 @@ impl Element {
         } else {
             linalg::eigvalsh_values(&scaled, inner)?
         };
-        let log_bubble_weight = weights[1..degree].iter().map(|w| w.ln()).sum();
+        let log_bubble_weight = weights[1..degree]
+            .iter()
+            .map(|w| rgsafemath_core::ln_certified(*w))
+            .sum();
         let factors = electronic_factors(&nodes)?;
         Ok(Self {
             degree,
@@ -113,11 +116,15 @@ impl Element {
     /// ```
     /// It is real for `z^2 > -pi^2`. The mesh is refined long before that limit.
     pub(super) fn log_measure(&self, length: f64, z2: f64) -> f64 {
-        let bubbles: f64 = self.bubbles.iter().map(|l| (l + 0.25 * z2).ln()).sum();
+        let bubbles: f64 = self
+            .bubbles
+            .iter()
+            .map(|l| rgsafemath_core::ln_certified(l + 0.25 * z2))
+            .sum();
         let count = self.bubbles.len() as f64;
         0.5 * (bubbles + self.log_bubble_weight
-            - count * (PI * length).ln()
-            - (2.0 * PI * length).ln()
+            - count * rgsafemath_core::ln_certified(PI * length)
+            - rgsafemath_core::ln_certified(2.0 * PI * length)
             - if count > 0.0 { log_sinhc(z2) } else { 0.0 })
     }
 }
@@ -158,7 +165,7 @@ fn electronic_factors(nodes: &[f64]) -> Result<Vec<Factor>, SiError> {
         for side in [-1.0, 1.0] {
             let mut weights = vec![0.0; nodes.len()];
             for (y, w) in rule.nodes.iter().zip(&rule.weights) {
-                let cardinals = lagrange_cardinals(nodes, &barycentric, centre + y / intervals);
+                let cardinals = lagrange_cardinals(nodes, &barycentric, centre + y / intervals)?;
                 for (total, l) in weights.iter_mut().zip(cardinals) {
                     *total += 0.5 * w * (1.0 + 2.0 * side * y) * l;
                 }
@@ -178,9 +185,9 @@ fn log_sinhc(z2: f64) -> f64 {
         z2 * (1.0 / 6.0 - z2 * (1.0 / 180.0 - z2 * (1.0 / 2835.0 - z2 / 37800.0)))
     } else if z2 > 0.0 {
         let z = z2.sqrt();
-        log_sinh_positive(z) - z.ln()
+        log_sinh_positive(z) - rgsafemath_core::ln_certified(z)
     } else {
         let z = (-z2).sqrt();
-        (z.sin() / z).ln()
+        rgsafemath_core::ln_certified(rgsafemath_core::sin_certified(z) / z)
     }
 }

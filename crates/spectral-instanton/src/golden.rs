@@ -31,7 +31,10 @@ use maryada::{EnclosureOps, IntervalOps};
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
 
 use crate::error::{Gamma2Refusal, GoldenRefusal, SiError};
-use crate::nonadiabatic_lobatto::{lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenSeed};
+use crate::nonadiabatic_lobatto::{
+    lobatto_rate_of_one_mesh, path_error, LobattoGoldenOptions, LobattoGoldenSeed, PanelSamples,
+    ReactantCheck, StoredPath, SurfaceCalls,
+};
 use crate::pes::{DirectionalProduct, Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{segment_monodromy, signed_log_abs_det, SegmentMonodromy};
@@ -49,8 +52,11 @@ pub enum SegmentBasis {
     Cosine,
     /// The same polynomials on `φ`, pulled back by the chirp `s(φ)`.
     Chirped { sigma: f64 },
-    /// Two-panel Gauss--Lobatto--Legendre spectral-element basis with
-    /// Dirichlet--to--Neumann fluctuation determinant.
+    /// Elements with a hierarchical Lobatto basis: a hat function per vertex and
+    /// integrated Legendre polynomials inside. Each surface has one panel of
+    /// `elements` elements of polynomial `degree`, and the hop is their common
+    /// vertex. The path, its determinant from Dirichlet-to-Neumann sweeps and the
+    /// rate come from [`crate::nonadiabatic_lobatto`].
     Lobatto { elements: usize, degree: usize },
 }
 
@@ -60,11 +66,17 @@ pub enum SegmentBasis {
 /// hiding behind a failed iteration.
 #[derive(Debug, Clone)]
 pub struct GoldenOptions {
+    /// Sines on a segment. [`SegmentBasis::Lobatto`] ignores it, because its
+    /// elements and their degree set the size of the basis.
     pub modes: usize,
     pub basis: SegmentBasis,
+    /// Gauss--Legendre nodes of a segment. With [`SegmentBasis::Lobatto`] they are
+    /// those of one element at `degree`, and the solve at `degree + 2` has two more.
     pub quadrature: usize,
     pub newton_tolerance: f64,
     pub max_iterations: usize,
+    /// Accepted error of the monodromy of a segment. [`SegmentBasis::Lobatto`]
+    /// ignores it, because its determinant has no monodromy.
     pub monodromy_tolerance: f64,
 }
 
@@ -191,12 +203,26 @@ pub struct GoldenRuleRate {
     pub action: f64,
     pub tau: f64,
     pub hop: Vec<f64>,
+    /// `ln Z_R`, with the energy of the reactant minimum.
     pub log_partition: f64,
     pub tau_curvature: f64,
+    /// `C_0 C_1 / C`, the square of the fluctuation factor of the rate. It comes
+    /// from the monodromies of the segments with a sine basis and from the
+    /// Dirichlet-to-Neumann operators at the hop with [`SegmentBasis::Lobatto`].
     pub van_vleck: f64,
+    /// With a sine basis the Hill log ratio of the reactant well, which is `ln Z_R`
+    /// without the energy of the minimum. With [`SegmentBasis::Lobatto`] the same
+    /// value as `log_partition`.
     pub reactant_hill: f64,
+    /// With a sine basis the Hill log ratio of each segment, which only the bar
+    /// uses. With [`SegmentBasis::Lobatto`] `ln|det(-Delta)|` of each panel, where
+    /// `Delta` is the Dirichlet-to-Neumann operator at the hop with the turning
+    /// point free minus the one with it held, in mass-weighted coordinates.
     pub segment_hill: [f64; 2],
     pub iterations: usize,
+    /// Evaluations of the two surfaces with [`SegmentBasis::Lobatto`], including the
+    /// search for the reactant minimum. A sine basis does not count its own.
+    pub calls: Option<SurfaceCalls>,
     pub(crate) contributions: BarParts,
 }
 
@@ -204,7 +230,8 @@ pub struct GoldenRuleRate {
 ///
 /// The first seven multiply `|k|` because they are contributions to
 /// `δ ln k`. `mode_gap` is the certified cubic remainder of the computed
-/// rate, already in the units of `k`, and it is added once.
+/// rate, already in the units of `k`, and it is added once. A single rung has the
+/// estimate of [`golden_rule_rate_single_rung`] there.
 /// Nothing else is folded in. A refusal residual is not one of these fields.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BarParts {
@@ -408,6 +435,12 @@ pub fn certified_many_atom_diabatic() -> Result<GoldenRuleRate, SiError> {
 ///
 /// Solves the folded half-range trigonometric orbit at the exact mode count
 /// `options.modes` and returns the unextrapolated rate and diagnostics.
+///
+/// The mode term of the bar is an estimate and not the certified one of
+/// [`golden_rule_rate`]. The path is solved again on Lobatto elements, with an expansion
+/// of the surfaces about it that comes from their values at the quadrature nodes. This
+/// takes no evaluation of a surface. Too few modes for such an estimate are refused with
+/// [`GoldenRefusal::CoarsePath`].
 pub fn golden_rule_rate_single_rung<R, P>(
     pair: &mut DiabaticPair<R, P>,
     seed: &GoldenSeed,
@@ -417,7 +450,62 @@ where
     R: Pes + Send,
     P: Pes + Send,
 {
-    Ok(solve_golden(pair, seed, options)?.rate)
+    let solved = solve_golden(pair, seed, options)?;
+    let error = mode_error(pair, options, &solved)?;
+    let mut rate = solved.rate;
+    // An error of `ln k` that is not small changes the rate by more than its first order.
+    rate.contributions.mode_gap = rate.rate.abs() * rgsafemath_core::expm1_certified(error);
+    rate.bar = rate.contributions.rate_bar(rate.rate)?;
+    Ok(rate)
+}
+
+/// Estimated error of `ln k` from the number of modes of a path.
+fn mode_error<R, P>(
+    pair: &mut DiabaticPair<R, P>,
+    options: &GoldenOptions,
+    solved: &Solved,
+) -> Result<f64, SiError> {
+    let map = time_map(options.basis)?;
+    let rule = gauss_legendre(options.quadrature)?;
+    // A segment is one element, with -1 at the hop and 1 at the turning point.
+    let nodes: Vec<f64> = rule.phi.iter().map(|phi| 2.0 * phi - 1.0).collect();
+    let clock = |time: f64| -> Result<(f64, f64), SiError> {
+        let phi = inverse(&map, 0.5 * (time + 1.0))?;
+        let (_, ds_dphi) = forward(&map, phi)?;
+        Ok((2.0 * phi - 1.0, ds_dphi.recip()))
+    };
+    let samples = [0, 1].map(|segment| {
+        let Segment { xs, slopes, values } = &solved.segments[segment];
+        PanelSamples {
+            x: xs.clone(),
+            dx: slopes.iter().map(|slope| 0.5 * slope).collect(),
+            energy: values.energy.clone(),
+            gradient: values.gradient.clone(),
+        }
+    });
+    let masses = pair.masses.clone();
+    let size = masses.len() * masses.len();
+    let hessians = [0, 1].map(|segment| {
+        let all = &solved.segments[segment].values.hessian;
+        all.chunks_exact(size).map(<[f64]>::to_vec).collect()
+    });
+    let path = StoredPath {
+        masses: &masses,
+        period: pair.period,
+        hbar: pair.hbar,
+        free: false,
+        hop: &solved.rate.hop,
+        tau: solved.rate.tau,
+        action: solved.rate.action,
+        time: solved.rate.tau_curvature.into(),
+        beside_stop: false,
+        nodes: &nodes,
+        shares: &[vec![1.0], vec![1.0]],
+        samples: &samples,
+        hessians: &hessians,
+        clock: &clock,
+    };
+    path_error(&path, &mut |hop| pair.resolve_coupling(hop))
 }
 
 /// Golden-rule instanton rate.
@@ -500,7 +588,7 @@ where
     let mut out = solved[1].rate.clone();
     out.rate = rate;
     out.log_rate = if rate > 0.0 {
-        rate.ln()
+        rgsafemath_core::ln_certified(rate)
     } else {
         return Err(SiError::runtime("the golden-rule rate is not positive"));
     };
@@ -569,7 +657,17 @@ where
         return Err(SiError::golden(GoldenRefusal::VanishingCoupling));
     }
 
-    let (reactant, well) = reactant_minimum(pair, &seed.reactant, crate::hill::action_tolerance())?;
+    let mut calls = SurfaceCalls::default();
+    let (reactant, well) = reactant_minimum(
+        pair,
+        &seed.reactant,
+        crate::hill::action_tolerance(),
+        &mut calls,
+    )?;
+    // The elements of the determinant have degree 8 or more on their own mesh.
+    // Without a step of their own the two solves share them below that degree,
+    // and the bar does not contain their error.
+    let determinant = degree.max(8);
     let coarse = LobattoGoldenOptions {
         elements_reactant: elements,
         elements_product: elements,
@@ -578,10 +676,13 @@ where
         newton_tolerance: options.newton_tolerance,
         max_iterations: options.max_iterations,
         reactant_hessian_override: Some(well.hessian),
+        reactant_check: ReactantCheck::Gradient(well.gradient),
+        dtn_degree: Some(determinant),
         ..Default::default()
     };
     let fine = LobattoGoldenOptions {
         degree: degree_hi,
+        dtn_degree: Some(determinant + 2),
         ..coarse.clone()
     };
     let mut start = LobattoGoldenSeed {
@@ -592,17 +693,19 @@ where
         turning_reactant: turning_point_from_coefficients(&seed.hop, &seed.coefficients[0], dim),
         turning_product: turning_point_from_coefficients(&seed.hop, &seed.coefficients[1], dim),
     };
-    let low = lobatto_golden_rule_rate(pair, &start, &coarse)?;
-    start.hop.clone_from(&low.orbit.hop);
-    start.tau = low.orbit.tau;
-    start.turning_reactant = Some(low.orbit.turning_reactant.clone());
-    start.turning_product = Some(low.orbit.turning_product.clone());
-    let high = lobatto_golden_rule_rate(pair, &start, &fine)?;
+    let low = lobatto_rate_of_one_mesh(pair, &start, &coarse)?;
+    start.hop = low.orbit.hop().to_vec();
+    start.tau = low.orbit.tau();
+    start.turning_reactant = Some(low.orbit.turning_reactant().to_vec());
+    start.turning_product = Some(low.orbit.turning_product().to_vec());
+    let high = lobatto_rate_of_one_mesh(pair, &start, &fine)?;
+    calls += low.calls;
+    calls += high.calls;
     if !(high.log_rate.is_finite() && high.rate.is_finite()) {
         return Err(SiError::runtime("the golden-rule rate overflowed"));
     }
 
-    let action_gap = (high.orbit.action - low.orbit.action).abs() / pair.hbar;
+    let action_gap = (high.orbit.action() - low.orbit.action()).abs() / pair.hbar;
     let curvature_gap =
         0.5 * (high.tau_curvature - low.tau_curvature).abs() / high.tau_curvature.abs();
     let segment_gap = |alpha: usize| {
@@ -613,16 +716,17 @@ where
         .saturating_mul(dim);
     // The two degrees are compared through `ln k`, which exists where `k` is
     // below the smallest number.
-    let step =
-        (low.log_rate - high.log_rate).exp_m1().abs() + coordinates as f64 * 64.0 * f64::EPSILON;
+    let step = rgsafemath_core::expm1_certified(low.log_rate - high.log_rate).abs()
+        + coordinates as f64 * 64.0 * f64::EPSILON;
     let mut contributions = BarParts {
         action: action_gap,
         curvature: curvature_gap,
-        monodromy: (high.dtn.log_prefactor_ratio - low.dtn.log_prefactor_ratio).abs(),
+        monodromy: (high.dtn.log_prefactor_ratio - low.dtn.log_prefactor_ratio).abs()
+            + high.error.rounding,
         reactant_hill: (high.log_partition - low.log_partition).abs(),
         segment_hill_0: segment_gap(0),
         segment_hill_1: segment_gap(1),
-        newton: high.orbit.residual,
+        newton: high.orbit.residual(),
         mode_gap: step,
     };
     if contributions.rate_bar(1.0)? >= 1.0 {
@@ -637,15 +741,19 @@ where
         rate: high.rate,
         bar,
         log_rate: high.log_rate,
-        action: high.orbit.action,
-        tau: high.orbit.tau,
-        hop: high.orbit.hop,
+        action: high.orbit.action(),
+        tau: high.orbit.tau(),
+        hop: high.orbit.hop().to_vec(),
         log_partition: high.log_partition,
         tau_curvature: high.tau_curvature,
-        van_vleck: (2.0 * high.dtn.log_prefactor_ratio).exp(),
+        van_vleck: rgsafemath_core::exp_certified(2.0 * high.dtn.log_prefactor_ratio),
         reactant_hill: high.log_partition,
         segment_hill: high.dtn.log_det_neg_delta,
-        iterations: low.orbit.iterations.saturating_add(high.orbit.iterations),
+        iterations: low
+            .orbit
+            .iterations()
+            .saturating_add(high.orbit.iterations()),
+        calls: Some(calls),
         contributions,
     })
 }
@@ -1184,6 +1292,8 @@ fn require_aliasing(modes: usize, quadrature: usize) -> Result<(), SiError> {
 struct Solved {
     rate: GoldenRuleRate,
     coefficients: [Vec<f64>; 2],
+    /// Both segments at the nodes of the finer rule.
+    segments: Vec<Segment>,
 }
 
 fn pad_coefficients(coeff: &[f64], from: usize, to: usize, dim: usize) -> Vec<f64> {
@@ -1251,7 +1361,7 @@ where
             let d2_coarse = schur_tau(&coarse_assembly.hessian)?;
             return finish(
                 pair,
-                &assembly,
+                assembly,
                 &fluctuations,
                 &partition,
                 &z,
@@ -1319,17 +1429,35 @@ struct Partition {
     hill_raw: f64,
 }
 
+/// A surface with a count of its evaluations.
+struct Counted<'a, P> {
+    pes: &'a mut P,
+    calls: &'a mut SurfaceCalls,
+}
+
+impl<P: Pes> Pes for Counted<'_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        self.calls.count(self.pes, n_geom, deriv >= 2);
+        self.pes.evaluate(xs, n_geom, n_dof, deriv)
+    }
+}
+
 /// Minimum of the reactant surface near `start`, and the surface there.
 fn reactant_minimum<R, P>(
     pair: &mut DiabaticPair<R, P>,
     start: &[f64],
     tolerance: f64,
+    calls: &mut SurfaceCalls,
 ) -> Result<(Vec<f64>, SurfaceBatch), SiError>
 where
     R: Pes + Send,
     P: Pes,
 {
-    let report = crate::cartesian::canonical_minimum(&mut pair.reactant, start, tolerance)?;
+    let mut surface = Counted {
+        pes: &mut pair.reactant,
+        calls,
+    };
+    let report = crate::cartesian::canonical_minimum(&mut surface, start, tolerance)?;
     if out_of_bound(report.grad_norm, tolerance) {
         return Err(SiError::gamma2(Gamma2Refusal::ReactantOptimization {
             gradient: report.grad_norm,
@@ -1338,7 +1466,7 @@ where
     }
     let coords = report.coords.to_vec();
     let dim = pair.masses.len();
-    let got = surface_batch(&mut pair.reactant, &coords, 1, dim)?;
+    let got = surface_batch(&mut surface, &coords, 1, dim)?;
     let norm = exact_dot_f64(&got.gradient, &got.gradient).sqrt();
     if out_of_bound(norm, tolerance) {
         return Err(SiError::gamma2(Gamma2Refusal::ReactantOptimization {
@@ -1359,7 +1487,8 @@ where
     P: Pes,
 {
     let dim = pair.masses.len();
-    let (_, got) = reactant_minimum(pair, &seed.reactant, tolerance)?;
+    let mut calls = SurfaceCalls::default();
+    let (_, got) = reactant_minimum(pair, &seed.reactant, tolerance, &mut calls)?;
     let hess = &got.hessian;
     let mut weight = vec![0.0; dim * dim];
     for a in 0..dim {
@@ -1493,7 +1622,7 @@ struct OnShell {
 
 fn finish<R, P>(
     pair: &mut DiabaticPair<R, P>,
-    assembly: &Assembly,
+    assembly: Assembly,
     fluctuations: &Fluctuations,
     partition: &Partition,
     z: &[f64],
@@ -1520,20 +1649,20 @@ fn finish<R, P>(
     if !(log_van.is_finite() && sign_van > 0.0) {
         return Err(SiError::runtime("the golden-rule prefactor is not real"));
     }
-    let log_argument = log_van - (-d2).ln();
+    let log_argument = log_van - rgsafemath_core::ln_certified(-d2);
     let hbar = pair.hbar;
     let log_rate = exact_sum_f64(&[
-        0.5 * (2.0 * PI * hbar).ln(),
-        2.0 * (delta.abs() / hbar).ln(),
+        0.5 * rgsafemath_core::ln_certified(2.0 * PI * hbar),
+        2.0 * rgsafemath_core::ln_certified(delta.abs() / hbar),
         0.5 * log_argument,
         -assembly.action / hbar,
         -partition.log_z,
     ]);
-    let rate = log_rate.exp();
+    let rate = rgsafemath_core::exp_certified(log_rate);
     if !(log_rate.is_finite() && rate.is_finite()) {
         return Err(SiError::runtime("the golden-rule rate overflowed"));
     }
-    let van = sign_van * log_van.exp();
+    let van = sign_van * rgsafemath_core::exp_certified(log_van);
     let curvature_gap = 0.5 * (d2 - d2_coarse).abs() / d2.abs();
     // Each monodromy bar is already half a Neville gap of ln|det B|.
     // C_n and the endpoint determinant both move with those blocks, so the
@@ -1573,12 +1702,14 @@ fn finish<R, P>(
             reactant_hill: partition.hill_raw,
             segment_hill: fluctuations.segment_hill,
             iterations: on_shell.iterations,
+            calls: None,
             contributions,
         },
         coefficients: [
             z[start0..start0 + ncoeff].to_vec(),
             z[start1..start1 + ncoeff].to_vec(),
         ],
+        segments: assembly.segments,
     })
 }
 
@@ -1644,6 +1775,16 @@ struct Assembly {
     action: f64,
     gradient: Vec<f64>,
     hessian: Vec<f64>,
+    /// The reactant and the product segment.
+    segments: Vec<Segment>,
+}
+
+/// Path of a segment and its surface at the nodes of a rule, one row per node.
+struct Segment {
+    xs: Vec<f64>,
+    /// Derivative of the path by `φ`.
+    slopes: Vec<f64>,
+    values: SurfaceBatch,
 }
 
 fn assembly_finite(assembly: &Assembly) -> bool {
@@ -1696,6 +1837,7 @@ where
         action: 0.0,
         gradient: vec![0.0; nvar],
         hessian: vec![0.0; nvar * nvar],
+        segments: Vec::with_capacity(2),
     };
     let mut accum = QuadAccum::new(dim, 2 * quad.phi.len());
     add_segment(
@@ -1799,8 +1941,9 @@ fn add_segment<P: Pes>(
         let row_start = node * modes;
         for mode in 0..modes {
             let angle = (mode as f64 + 0.5) * PI * quad.phi[node];
-            psi[row_start + mode] = angle.sin();
-            dpsi[row_start + mode] = (mode as f64 + 0.5) * PI * angle.cos();
+            psi[row_start + mode] = rgsafemath_core::sin_certified(angle);
+            dpsi[row_start + mode] =
+                (mode as f64 + 0.5) * PI * rgsafemath_core::cos_certified(angle);
         }
         let psi_row = &psi[row_start..row_start + modes];
         let dpsi_row = &dpsi[row_start..row_start + modes];
@@ -1908,6 +2051,11 @@ fn add_segment<P: Pes>(
             assembly.hessian[tau_at * nvar + ic] = mixed;
         }
     }
+    assembly.segments.push(Segment {
+        xs,
+        slopes,
+        values: got,
+    });
     Ok(())
 }
 
@@ -2229,7 +2377,7 @@ fn bounce_point(
         Err(_) => return vec![f64::NAN; dim],
     };
     let basis: Vec<f64> = (0..modes)
-        .map(|mode| ((mode as f64 + 0.5) * PI * phi).sin())
+        .map(|mode| rgsafemath_core::sin_certified((mode as f64 + 0.5) * PI * phi))
         .collect();
     let mut x = hop.to_vec();
     let mut axis_coeff = vec![0.0; modes];
@@ -2256,7 +2404,7 @@ fn time_map(basis: SegmentBasis) -> Result<TimeMap, SiError> {
                 return Err(SiError::value("the chirp width must be positive"));
             }
             let h = 1.0 / sigma;
-            let sinh_h = h.sinh();
+            let sinh_h = rgsafemath_core::sinh_certified(h);
             if !(sinh_h > 0.0 && sinh_h.is_finite()) {
                 return Err(SiError::value("the chirp width overflows the spectral map"));
             }
@@ -2273,7 +2421,7 @@ fn forward(map: &TimeMap, phi: f64) -> Result<(f64, f64), SiError> {
         TimeMap::Cosine => Ok((phi, 1.0)),
         TimeMap::Chirp { h, sinh_h } => {
             let arg = phi * sinh_h;
-            let s = arg.asinh() / h;
+            let s = rgsafemath_core::asinh_certified(arg) / h;
             let ds = sinh_h / (h * (1.0 + arg * arg).sqrt());
             if !(s.is_finite() && ds.is_finite() && ds > 0.0) {
                 return Err(SiError::value("the chirp map is not finite"));
@@ -2287,7 +2435,7 @@ fn inverse(map: &TimeMap, s: f64) -> Result<f64, SiError> {
     match *map {
         TimeMap::Cosine => Ok(s),
         TimeMap::Chirp { h, sinh_h } => {
-            let phi = (h * s).sinh() / sinh_h;
+            let phi = rgsafemath_core::sinh_certified(h * s) / sinh_h;
             if !phi.is_finite() {
                 return Err(SiError::value("the chirp inverse is not finite"));
             }
@@ -2467,7 +2615,7 @@ fn validate_options(options: &GoldenOptions) -> Result<(), SiError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::error::GoldenRefusal;
 
@@ -2532,8 +2680,11 @@ mod tests {
             u - epsilon / gamma
         };
         for _ in 0..40 {
-            let residual = z.cosh() - z.sinh() / u.tanh() - target;
-            let slope = z.sinh() - z.cosh() / u.tanh();
+            let residual = rgsafemath_core::cosh_certified(z)
+                - rgsafemath_core::sinh_certified(z) / rgsafemath_core::tanh_certified(u)
+                - target;
+            let slope = rgsafemath_core::sinh_certified(z)
+                - rgsafemath_core::cosh_certified(z) / rgsafemath_core::tanh_certified(u);
             assert!(slope.abs() > 1e-14, "stationary-phase slope vanished");
             let next = z - residual / slope;
             if (next - z).abs() <= 1e-14 * (1.0 + z.abs()) {
@@ -2543,14 +2694,22 @@ mod tests {
             z = next;
         }
         let tau1 = z / omega;
-        let action = -epsilon * tau1 + gamma * ((1.0 - z.cosh()) / u.tanh() + z.sinh());
-        let curvature = gamma * omega * omega * (z.sinh() - z.cosh() / u.tanh());
+        let action = -epsilon * tau1
+            + gamma
+                * ((1.0 - rgsafemath_core::cosh_certified(z)) / rgsafemath_core::tanh_certified(u)
+                    + rgsafemath_core::sinh_certified(z));
+        let curvature = gamma
+            * omega
+            * omega
+            * (rgsafemath_core::sinh_certified(z)
+                - rgsafemath_core::cosh_certified(z) / rgsafemath_core::tanh_certified(u));
         assert!(curvature < 0.0, "spin-boson curvature {curvature}");
         let rate = delta * delta / (hbar * hbar)
             * (2.0 * PI * hbar / -curvature).sqrt()
-            * (-action / hbar).exp();
-        let hop = -xi * (0.5 * omega * (period - 2.0 * tau1)).sinh() / u.sinh();
-        let log_z = -(2.0 * u.sinh()).ln();
+            * rgsafemath_core::exp_certified(-action / hbar);
+        let hop = -xi * rgsafemath_core::sinh_certified(0.5 * omega * (period - 2.0 * tau1))
+            / rgsafemath_core::sinh_certified(u);
+        let log_z = -rgsafemath_core::ln_certified(2.0 * rgsafemath_core::sinh_certified(u));
         SpinExact {
             rate,
             bar: 32.0 * f64::EPSILON * rate.abs(),
@@ -2569,7 +2728,7 @@ mod tests {
             let s = (i as f64 + 0.5) / n as f64;
             let y = path(s);
             for (mode, slot) in coeff.iter_mut().enumerate() {
-                *slot += y * ((mode as f64 + 0.5) * PI * s).sin();
+                *slot += y * rgsafemath_core::sin_certified((mode as f64 + 0.5) * PI * s);
             }
         }
         for value in &mut coeff {
@@ -2591,10 +2750,14 @@ mod tests {
         let alpha0 = 0.5 * omega * tau0;
         let alpha1 = 0.5 * omega * tau1;
         let c0 = project(modes, |s| {
-            -xi + (hop + xi) * (alpha0 * (1.0 - s)).cosh() / alpha0.cosh() - hop
+            -xi + (hop + xi) * rgsafemath_core::cosh_certified(alpha0 * (1.0 - s))
+                / rgsafemath_core::cosh_certified(alpha0)
+                - hop
         });
         let c1 = project(modes, |s| {
-            xi + (hop - xi) * (alpha1 * (1.0 - s)).cosh() / alpha1.cosh() - hop
+            xi + (hop - xi) * rgsafemath_core::cosh_certified(alpha1 * (1.0 - s))
+                / rgsafemath_core::cosh_certified(alpha1)
+                - hop
         });
         GoldenSeed {
             hop: vec![hop],
@@ -2672,7 +2835,7 @@ mod tests {
             got.tau_curvature,
             exact.curvature
         );
-        let z = exact.log_z.exp();
+        let z = rgsafemath_core::exp_certified(exact.log_z);
         assert!(
             (got.van_vleck - z * z).abs() <= 1.0e-6 * z * z,
             "{}",
@@ -2726,6 +2889,43 @@ mod tests {
     }
 
     #[test]
+    fn the_bar_of_a_single_rung_covers_its_number_of_modes() {
+        let mut refused = Vec::new();
+        for basis in [SegmentBasis::Cosine, SegmentBasis::Chirped { sigma: 0.5 }] {
+            for (xi, epsilon, beta) in [(1.0, 0.0, 12.0), (2.0, 0.5, 8.0)] {
+                let exact = stationary_phase(beta, epsilon, xi, 1.0, 1.0, 0.05, 1.0);
+                for modes in [2, 4, 8] {
+                    let what = format!("{basis:?}, xi {xi}, {modes} modes");
+                    let options = GoldenOptions::new(modes, basis).expect("options");
+                    let seed = harmonic_seed(&exact, modes, xi, 1.0, beta);
+                    let mut pair = spin_pair(xi, 1.0, 1.0, epsilon, 0.05, 1.0, beta);
+                    match golden_rule_rate_single_rung(&mut pair, &seed, &options) {
+                        Ok(got) => {
+                            let gap = (got.rate - exact.rate).abs();
+                            assert!(
+                                gap <= got.bar + exact.bar && got.bar < 2.0 * gap,
+                                "{what}: {gap:.3e} and {:.3e}",
+                                got.bar
+                            );
+                        }
+                        Err(SiError::Golden(GoldenRefusal::CoarsePath { .. })) => {
+                            refused.push(what);
+                        }
+                        Err(error) => panic!("{what}: {error}"),
+                    }
+                }
+            }
+        }
+        // Without a bias and at this temperature `S''` changes by more than a quarter.
+        let expected = [
+            "Cosine, xi 1, 2 modes",
+            "Chirped { sigma: 0.5 }, xi 1, 2 modes",
+            "Chirped { sigma: 0.5 }, xi 1, 4 modes",
+        ];
+        assert_eq!(refused, expected);
+    }
+
+    #[test]
     fn high_temperature_spin_boson_approaches_marcus() {
         let delta = 0.05;
         let lambda = 2.0;
@@ -2738,7 +2938,10 @@ mod tests {
             let mut pair = spin_pair(1.0, 1.0, 1.0, 0.0, delta, 1.0, beta);
             let got = golden_rule_rate(&mut pair, &seed, &options).expect("rate");
             assert_matches(&got, &exact);
-            let marcus = delta * delta * (PI * beta / lambda).sqrt() * (-beta * lambda / 4.0).exp();
+            let marcus = delta
+                * delta
+                * (PI * beta / lambda).sqrt()
+                * rgsafemath_core::exp_certified(-beta * lambda / 4.0);
             let rel = (got.rate - marcus).abs() / marcus;
             assert!(rel < previous, "relative Marcus gap {rel} did not fall");
             previous = rel;
@@ -3049,7 +3252,9 @@ mod tests {
         let mut shifted = exact;
         let period = 4.0;
         shifted.tau0 = 1.2;
-        shifted.hop = -(0.5 * (period - 2.0 * (period - shifted.tau0))).sinh() / 2.0_f64.sinh();
+        shifted.hop =
+            -rgsafemath_core::sinh_certified(0.5 * (period - 2.0 * (period - shifted.tau0)))
+                / rgsafemath_core::sinh_certified(2.0_f64);
         let seed = harmonic_seed(&shifted, modes, 1.0, 1.0, period);
         let err = golden_rule_rate(&mut pair, &seed, &options).expect_err("tau");
         assert!(
@@ -3413,7 +3618,7 @@ mod tests {
         }
     }
 
-    struct HarnessRng(u64);
+    pub(crate) struct HarnessRng(pub(crate) u64);
 
     impl HarnessRng {
         fn next(&mut self) -> u64 {
@@ -3424,16 +3629,20 @@ mod tests {
             z ^ (z >> 31)
         }
 
-        fn uni(&mut self) -> f64 {
+        pub(crate) fn uni(&mut self) -> f64 {
             (self.next() >> 11) as f64 / (1u64 << 53) as f64
         }
 
-        fn range(&mut self, a: f64, b: f64) -> f64 {
+        pub(crate) fn range(&mut self, a: f64, b: f64) -> f64 {
             a + (b - a) * self.uni()
         }
 
         fn logu(&mut self, a: f64, b: f64) -> f64 {
-            (a.ln() + (b.ln() - a.ln()) * self.uni()).exp()
+            rgsafemath_core::exp_certified(
+                rgsafemath_core::ln_certified(a)
+                    + (rgsafemath_core::ln_certified(b) - rgsafemath_core::ln_certified(a))
+                        * self.uni(),
+            )
         }
 
         fn int(&mut self, a: usize, b: usize) -> usize {
@@ -3470,7 +3679,8 @@ mod tests {
             let amp = sign * rng.logu(1.0e-8, 10.0);
             let power = rng.range(0.5, 5.0);
             let samples = tail_samples(n, |q| {
-                1.0 - (q.powi(-3) * (1.0 + beta / q) + amp * q.powf(-power))
+                1.0 - (q.powi(-3) * (1.0 + beta / q)
+                    + amp * rgsafemath_core::pow_certified(q, -power))
             });
             if let Ok((rate, gap)) = super::certify_mode_tail(n, &samples, &[0.0; 5]) {
                 ok += 1;
@@ -3504,7 +3714,9 @@ mod tests {
             let a2 = sign(&mut rng) * rng.logu(1.0e-8, 10.0);
             let p2 = rng.range(0.5, 6.0);
             let samples = tail_samples(n, |q| {
-                1.0 - (q.powi(-3) * (1.0 + beta / q) + a1 * q.powf(-p1) + a2 * q.powf(-p2))
+                1.0 - (q.powi(-3) * (1.0 + beta / q)
+                    + a1 * rgsafemath_core::pow_certified(q, -p1)
+                    + a2 * rgsafemath_core::pow_certified(q, -p2))
             });
             if let Ok((rate, gap)) = super::certify_mode_tail(n, &samples, &[0.0; 5]) {
                 ok += 1;
@@ -3532,7 +3744,9 @@ mod tests {
                 let beta = -1.5 + 0.1 * ib as f64;
                 for ic in 0..=200 {
                     for sign in [-1.0, 1.0] {
-                        let coeff = sign * 1.0e-7 * 10f64.powf(ic as f64 * 4.0 / 200.0);
+                        let coeff = sign
+                            * 1.0e-7
+                            * rgsafemath_core::pow_certified(10f64, ic as f64 * 4.0 / 200.0);
                         let samples =
                             tail_samples(n, |q| 1.0 - (q.powi(-3) * (1.0 + beta / q) + coeff / q));
                         if let Ok((rate, gap)) = super::certify_mode_tail(n, &samples, &[0.0; 5]) {
@@ -3562,7 +3776,9 @@ mod tests {
         ];
         for (n, beta, a1, p1, a2, p2) in plants {
             let samples = tail_samples(n, |q| {
-                1.0 - (q.powi(-3) * (1.0 + beta / q) + a1 * q.powf(-p1) + a2 * q.powf(-p2))
+                1.0 - (q.powi(-3) * (1.0 + beta / q)
+                    + a1 * rgsafemath_core::pow_certified(q, -p1)
+                    + a2 * rgsafemath_core::pow_certified(q, -p2))
             });
             match super::certify_mode_tail(n, &samples, &[0.0; 5]) {
                 Ok((rate, gap)) => assert!(

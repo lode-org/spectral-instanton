@@ -1,0 +1,16 @@
+schema_version = 1
+temperatures = [300.0]
+
+[system]
+name = "electron transfer in a 12-mode Debye bath"
+
+[model]
+kind = "spin-boson"
+modes = 12
+reorganization_energy_kcal_mol = 40.0
+driving_force_kcal_mol = 10.0
+cutoff_cm1 = 500.0
+coupling_cm1 = 10.0
+
+[output]
+format = "json"

@@ -1,0 +1,16 @@
+schema_version = 1
+betas = [6.0]
+couplings = [0.25, 1.5, 3.0]
+
+[system]
+name = "double harmonic well at medium and strong coupling"
+
+[model]
+kind = "double-harmonic"
+x0 = 4.0
+omega = 1.0
+mass = 1.0
+hbar = 1.0
+
+[output]
+format = "json"

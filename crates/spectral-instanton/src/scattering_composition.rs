@@ -2,6 +2,7 @@
 //!
 //! A scattering block maps incoming amplitudes `(left, right)` to outgoing
 //! ones. Two blocks in series compose by the Redheffer star product
+//! (J. Math. and Phys. 39, 269 (1960), doi:10.1002/sapm1960391269)
 //!
 //! ```text
 //! t = t_a t_b / (1 − r'_a r_b),
@@ -42,7 +43,10 @@ impl Complex {
         Self::new(self.re, -self.im)
     }
     pub fn cis(phase: f64) -> Self {
-        Self::new(phase.cos(), phase.sin())
+        Self::new(
+            rgsafemath_core::cos_certified(phase),
+            rgsafemath_core::sin_certified(phase),
+        )
     }
 }
 

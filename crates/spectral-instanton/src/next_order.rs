@@ -83,7 +83,7 @@ pub fn apply_first_order(
             "the first-order factor lies outside the expansion disk",
         ));
     }
-    let linear = hbar_gamma1.ln_1p();
+    let linear = rgsafemath_core::ln1p_certified(hbar_gamma1);
     if !linear.is_finite() {
         return Err(SiError::runtime("the linear rate factor was not finite"));
     }
@@ -273,8 +273,8 @@ pub fn spectral_second_derivative(samples: &[f64], period: f64) -> Result<Vec<f6
         let mut im = 0.0;
         for (j, value) in samples.iter().enumerate() {
             let angle = 2.0 * PI * (k as f64) * (j as f64) / (n as f64);
-            re += value * libm::cos(angle);
-            im -= value * libm::sin(angle);
+            re += value * rgsafemath_core::cos_certified(angle);
+            im -= value * rgsafemath_core::sin_certified(angle);
         }
         let scale = n as f64;
         re /= scale;
@@ -282,7 +282,9 @@ pub fn spectral_second_derivative(samples: &[f64], period: f64) -> Result<Vec<f6
         let weight = -(omega * omega);
         for j in 0..n {
             let angle = 2.0 * PI * (k as f64) * (j as f64) / (n as f64);
-            out[j] += weight * (re * libm::cos(angle) - im * libm::sin(angle));
+            out[j] += weight
+                * (re * rgsafemath_core::cos_certified(angle)
+                    - im * rgsafemath_core::sin_certified(angle));
         }
     }
     if out.iter().any(|value| !value.is_finite()) {
@@ -458,7 +460,7 @@ pub(crate) fn sample_eckart(
 ) -> Result<EckartSamples, SiError> {
     let omega = (2.0 * barrier.barrier / (barrier.mass * barrier.width * barrier.width)).sqrt();
     let epsilon = reduced_energy(reduced_beta)?;
-    let turning = libm::acosh(1.0 / libm::sqrt(epsilon));
+    let turning = rgsafemath_core::acosh_certified(1.0 / epsilon.sqrt());
     let table = quarter_table(turning, omega, 8192)?;
     let beta = reduced_beta * 2.0 * PI / omega;
     let mut position = vec![0.0; nodes];
@@ -468,11 +470,12 @@ pub(crate) fn sample_eckart(
         let fraction = i as f64 / nodes as f64;
         let (u, sign) = orbit_coordinate(&table, fraction);
         let gap = sech2_gap(u.abs(), turning);
-        let speed = omega * libm::sqrt(gap);
+        let speed = omega * gap.sqrt();
         position[i] = barrier.width * u;
         velocity[i] = barrier.width * sign * speed;
-        let sech2 = 1.0 / libm::cosh(u).powi(2);
-        let gradient = -2.0 * barrier.barrier * sech2 * libm::tanh(u) / barrier.width;
+        let sech2 = 1.0 / rgsafemath_core::cosh_certified(u).powi(2);
+        let gradient =
+            -2.0 * barrier.barrier * sech2 * rgsafemath_core::tanh_certified(u) / barrier.width;
         acceleration[i] = gradient / barrier.mass;
     }
     let mut action = 0.0;
@@ -480,7 +483,7 @@ pub(crate) fn sample_eckart(
     for i in 0..nodes {
         let kinetic = 0.5 * barrier.mass * velocity[i] * velocity[i];
         let coordinate = position[i] / barrier.width;
-        let potential = barrier.barrier / libm::cosh(coordinate).powi(2);
+        let potential = barrier.barrier / rgsafemath_core::cosh_certified(coordinate).powi(2);
         action += (kinetic + potential - barrier.barrier) * dt;
     }
     if !action.is_finite() {
@@ -571,26 +574,28 @@ fn quarter_table(turning: f64, omega: f64, panels: usize) -> Result<QuarterTable
 
 fn turning_integrand(z: f64, turning: f64, omega: f64) -> Result<f64, SiError> {
     let speed = if z == 0.0 {
-        let sech_t = 1.0 / libm::cosh(turning);
-        let inside = 2.0 * sech_t * sech_t * libm::tanh(turning) * turning;
+        let sech_t = 1.0 / rgsafemath_core::cosh_certified(turning);
+        let inside = 2.0 * sech_t * sech_t * rgsafemath_core::tanh_certified(turning) * turning;
         if !(inside > 0.0) {
             return Err(SiError::runtime("the Eckart turning-point slope vanished"));
         }
-        2.0 * turning / libm::sqrt(inside)
+        2.0 * turning / inside.sqrt()
     } else {
         let coordinate = turning * (1.0 - z * z);
         let gap = sech2_gap(coordinate, turning);
         if !(gap > 0.0) {
             return Err(SiError::runtime("the Eckart orbit left the barrier"));
         }
-        2.0 * turning * z / libm::sqrt(gap)
+        2.0 * turning * z / gap.sqrt()
     };
     Ok(speed / omega)
 }
 
 fn sech2_gap(u: f64, turning: f64) -> f64 {
-    let numer = libm::sinh(turning + u) * libm::sinh(turning - u);
-    let denom = libm::cosh(u).powi(2) * libm::cosh(turning).powi(2);
+    let numer =
+        rgsafemath_core::sinh_certified(turning + u) * rgsafemath_core::sinh_certified(turning - u);
+    let denom = rgsafemath_core::cosh_certified(u).powi(2)
+        * rgsafemath_core::cosh_certified(turning).powi(2);
     numer / denom
 }
 
@@ -623,20 +628,20 @@ fn reduced_energy(reduced_beta: f64) -> Result<f64, SiError> {
 }
 
 fn quarter_integral(epsilon: f64) -> Result<f64, SiError> {
-    let turning = libm::acosh(1.0 / libm::sqrt(epsilon));
+    let turning = rgsafemath_core::acosh_certified(1.0 / epsilon.sqrt());
     let panels = 4096usize;
     let dz = 1.0 / panels as f64;
     let mut sum = 0.0;
     for i in 0..=panels {
         let z = i as f64 * dz;
         let weight = if z == 0.0 {
-            let sech_t = 1.0 / libm::cosh(turning);
-            let inside = 2.0 * sech_t * sech_t * libm::tanh(turning) * turning;
-            2.0 * turning / libm::sqrt(inside)
+            let sech_t = 1.0 / rgsafemath_core::cosh_certified(turning);
+            let inside = 2.0 * sech_t * sech_t * rgsafemath_core::tanh_certified(turning) * turning;
+            2.0 * turning / inside.sqrt()
         } else {
             let u = turning * (1.0 - z * z);
             let gap = sech2_gap(u, turning);
-            2.0 * turning * z / libm::sqrt(gap)
+            2.0 * turning * z / gap.sqrt()
         };
         let trap = if i == 0 || i == panels { 0.5 } else { 1.0 };
         sum += trap * weight;
@@ -691,7 +696,7 @@ pub fn quartic_window_gamma(half: f64, points: usize) -> Result<f64, SiError> {
     let mut acceleration = vec![0.0; n];
     for i in 0..n {
         let t = nodes[i];
-        let shape = 1.0 / (1.0 + libm::exp(-t));
+        let shape = 1.0 / (1.0 + rgsafemath_core::exp_certified(-t));
         let tower = hvp_tower_from_force(&[shape], &[1.0], quartic_force)?;
         curvature[i] = tower.hvp[0];
         third[i] = tower.cubic[0];

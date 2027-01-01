@@ -33,7 +33,9 @@
 //! Reference: G. Dusson, I. M. Sigal and B. Stamm, Math. Comp. 92, 217
 //! (2023), arXiv:2008.10871.
 
+use crate::outward::{div_up, mul_up, neg_ln_one_minus_up, sqrt_up};
 use crate::{linalg, SiError};
+use rgsafemath_core::expm1_certified;
 
 /// The approximate elimination and its bounds.
 #[derive(Debug, Clone)]
@@ -139,7 +141,10 @@ pub fn eliminate(
     // Σ_{j=0}^{p} (−E)^j and the trace series, by repeated products.
     let mut sum = linalg::eye(m);
     let mut power = linalg::eye(m);
-    let mut log_det_high: f64 = k_diag.iter().map(|x| x.ln()).sum();
+    let mut log_det_high: f64 = k_diag
+        .iter()
+        .map(|x| rgsafemath_core::ln_certified(*x))
+        .sum();
     for j in 1..=terms {
         power = matmul(&power, &e, m, m, m);
         let sign = if j % 2 == 1 { -1. } else { 1. };
@@ -169,11 +174,14 @@ pub fn eliminate(
     };
     let gap = ev.iter().fold(f64::INFINITY, |g, x| g.min(x.abs()));
     let negative = ev.iter().filter(|x| **x < 0.).count();
-    let log_abs_det_schur = ev.iter().map(|x| x.abs().ln()).sum();
+    let log_abs_det_schur = ev
+        .iter()
+        .map(|x| rgsafemath_core::ln_certified(x.abs()))
+        .sum();
     let (inverse_error, log_det_schur_error) = if gap > schur_error {
         (
             Some(schur_error / (gap * (gap - schur_error))),
-            Some(r as f64 * (gap / (gap - schur_error)).ln()),
+            Some(r as f64 * rgsafemath_core::ln_certified(gap / (gap - schur_error))),
         )
     } else {
         (None, None)
@@ -317,8 +325,14 @@ pub fn eliminate_hill_samples(
     let kept_s: Vec<f64> = ev_s.iter().copied().filter(|x| x.abs() > tol).collect();
     let kept_a: Vec<f64> = ev_a.iter().copied().filter(|x| x.abs() > tol).collect();
     let zero_modes_excluded = r.saturating_sub(kept_s.len());
-    let log_det_s_proj: f64 = kept_s.iter().map(|x| x.abs().ln()).sum();
-    let log_det_a_proj: f64 = kept_a.iter().map(|x| x.abs().ln()).sum();
+    let log_det_s_proj: f64 = kept_s
+        .iter()
+        .map(|x| rgsafemath_core::ln_certified(x.abs()))
+        .sum();
+    let log_det_a_proj: f64 = kept_a
+        .iter()
+        .map(|x| rgsafemath_core::ln_certified(x.abs()))
+        .sum();
     let schur_coupling_log_det_shift = log_det_s_proj - log_det_a_proj;
 
     let projected_gap = kept_s.iter().fold(f64::INFINITY, |g, x| g.min(x.abs()));
@@ -329,7 +343,10 @@ pub fn eliminate_hill_samples(
         (
             Some(feshbach.schur_error / (projected_gap * (projected_gap - feshbach.schur_error))),
             Some(
-                kept_s.len() as f64 * (projected_gap / (projected_gap - feshbach.schur_error)).ln(),
+                kept_s.len() as f64
+                    * rgsafemath_core::ln_certified(
+                        projected_gap / (projected_gap - feshbach.schur_error),
+                    ),
             ),
         )
     } else {
@@ -423,8 +440,10 @@ pub fn signed_factor_coupling(
         }
     }
     let t_norm = 1.0 / gap.sqrt();
-    let f_norm_bound = schur_error / gap;
-    let factor_error_bound = t_norm * ((1.0 - f_norm_bound).powf(-0.5) - 1.0);
+    let f_norm_bound = div_up(schur_error, gap);
+    // (1 − ρ)^{-1/2} − 1 = expm1(−½ ln(1 − ρ)) keeps the digits of a small ρ.
+    let growth = expm1_certified(0.5 * neg_ln_one_minus_up(f_norm_bound)).next_up();
+    let factor_error_bound = mul_up(sqrt_up(div_up(1.0, gap)), growth);
     Ok(SignedFactorCoupling {
         r,
         signs,
@@ -635,6 +654,22 @@ mod tests {
             prev_err = hf.feshbach.schur_error;
             // High-low coupling shifts ln|det S| relative to bare retained block A.
             assert!(hf.schur_coupling_log_det_shift.abs() > 1e-6);
+        }
+    }
+
+    #[test]
+    fn the_factor_error_bound_is_not_below_its_exact_value() {
+        // The smallest binary64 at or above `(1 - x)^(-1/2) - 1`, from mpmath.
+        for (ratio, exact) in [
+            (1.0e-17, 5.000_000_000_000_001e-18),
+            (1.017e-6, 5.085_003_878_587_037e-7),
+            (0.05, 0.025_978_352_085_154_1),
+        ] {
+            let bound = signed_factor_coupling(&[1.0], 1, ratio)
+                .unwrap()
+                .factor_error_bound;
+            assert!(bound >= exact, "{ratio:e}: {bound:e} is below {exact:e}");
+            assert!(bound <= exact * (1.0 + 2e-15), "{ratio:e}: {bound:e}");
         }
     }
 

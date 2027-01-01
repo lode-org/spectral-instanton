@@ -47,7 +47,9 @@ use crate::error::{SiError, TwoLoopRefusal};
 use crate::hill::{action_tolerance, LN_KAPPA_CERTIFICATION_BAR};
 use crate::linalg;
 use crate::orbit::{solve_orbit, OrbitSeed};
+use crate::outward::{add_up, div_up, neg_ln_one_minus_up, sub_down};
 use crate::pes::Pes;
+use crate::quad::gauss_legendre_rule;
 
 /// Largest Fourier truncation of the propagator the dense kernels hold.
 const K_TOP_LIMIT: usize = 512;
@@ -123,7 +125,9 @@ fn derivatives<P: Pes>(pes: &mut P, x: &[f64]) -> Result<Derivs, SiError> {
 }
 
 fn cos_matrix(k_count: usize, theta: &[f64]) -> Array2<f64> {
-    Array2::from_shape_fn((theta.len(), k_count), |(j, k)| (theta[j] * k as f64).cos())
+    Array2::from_shape_fn((theta.len(), k_count), |(j, k)| {
+        rgsafemath_core::cos_certified(theta[j] * k as f64)
+    })
 }
 
 fn full_circle(n: usize) -> Vec<f64> {
@@ -392,7 +396,7 @@ impl<'a> Setup<'a> {
         for (n, w) in what.iter_mut().enumerate() {
             let mut s = 0.0;
             for (v, th) in d.v2.iter().zip(theta.iter()) {
-                s += v * (n as f64 * th).cos();
+                s += v * rgsafemath_core::cos_certified(n as f64 * th);
             }
             *w = s / nf as f64;
         }
@@ -613,15 +617,18 @@ fn diagrams_on_grid(s: &Setup, sp: &Spectrum, n: usize) -> Result<Grid, SiError>
         ec[[j, 0]] = 1.0 / beta.sqrt();
         for k in 1..kf {
             let amp = (2.0 / beta).sqrt();
-            ec[[j, k]] = amp * (k as f64 * th).cos();
-            es[[j, k - 1]] = amp * (k as f64 * th).sin();
+            ec[[j, k]] = amp * rgsafemath_core::cos_certified(k as f64 * th);
+            es[[j, k - 1]] = amp * rgsafemath_core::sin_certified(k as f64 * th);
         }
     }
     let mut g = ec.dot(ge).dot(&ec.t());
     g += &es.dot(go).dot(&es.t());
-    let sh = (omega * beta / 2.0).sinh();
+    let sh = rgsafemath_core::sinh_certified(omega * beta / 2.0);
     let table: Vec<f64> = (0..n)
-        .map(|d| (omega * (beta / 2.0 - d as f64 * h)).cosh() / (2.0 * m * omega * sh))
+        .map(|d| {
+            rgsafemath_core::cosh_certified(omega * (beta / 2.0 - d as f64 * h))
+                / (2.0 * m * omega * sh)
+        })
         .collect();
     for i in 0..n {
         for j in 0..n {
@@ -846,7 +853,7 @@ pub struct SpatialSlope {
 
 impl TwoLoop {
     pub fn ln_kappa_linear(&self) -> f64 {
-        self.ln_kappa_instanton + (1.0 + self.gamma1).ln()
+        self.ln_kappa_instanton + rgsafemath_core::ln_certified(1.0 + self.gamma1)
     }
     pub fn ln_kappa_cumulant(&self) -> f64 {
         self.ln_kappa_instanton + self.gamma1
@@ -867,7 +874,7 @@ impl TwoLoop {
     /// where the transmission is one instead of `exp(-W)`. Neither the linear
     /// nor the cumulant form sees it.
     pub fn bar_top(&self) -> f64 {
-        (-self.action_deficit).exp()
+        rgsafemath_core::exp_certified(-self.action_deficit)
     }
     /// `(|dc̃/dβ| + bar) W''^{1/2}`: the variation of the spatial shift over
     /// the thermal energy window, which the series truncated at order ħ
@@ -898,9 +905,14 @@ impl TwoLoop {
     }
     /// Bound on the numerical error of [`Self::ln_kappa_linear`]:
     /// `|ln(1+Γ₁±δ) − ln(1+Γ₁)| ≤ −ln(1 − δ/(1+Γ₁))` for `δ < 1+Γ₁`, and
-    /// NaN or infinite otherwise.
+    /// NaN or infinite otherwise. Every step is rounded upward.
     pub fn numeric_bound_linear(&self) -> f64 {
-        self.bar_instanton - (1.0 - self.bar_numeric / (1.0 + self.gamma1)).ln()
+        let factor = sub_down(1.0, -self.gamma1);
+        if factor <= 0.0 {
+            return f64::NAN;
+        }
+        let ratio = div_up(self.bar_numeric, factor);
+        add_up(self.bar_instanton, neg_ln_one_minus_up(ratio))
     }
     /// Numerical bound of the uniform completion: its quadrature bound, the
     /// bounds of this expansion on `Γ₁`, the Laplace terms and `ln κ_inst`,
@@ -930,7 +942,7 @@ impl TwoLoop {
     /// `ln(1+Γ₁)` and their sum are finite. A non-finite input, logarithm
     /// or sum is [`TwoLoopRefusal::NonFinite`].
     pub fn certified_linear(&self) -> Result<f64, SiError> {
-        let ln_one_plus = (1.0 + self.gamma1).ln();
+        let ln_one_plus = rgsafemath_core::ln_certified(1.0 + self.gamma1);
         let estimate = self.ln_kappa_instanton + ln_one_plus;
         if !self.gamma1.is_finite()
             || !self.ln_kappa_instanton.is_finite()
@@ -1094,7 +1106,8 @@ fn finite_inputs(inputs: &[(&'static str, f64)]) -> Result<(), SiError> {
 }
 
 fn ln_kappa_instanton(saddle: &Saddle, beta: f64, j: &Jets, l: &Laplace) -> f64 {
-    beta.ln() + beta * (saddle.energy - j.e[0]) - j.w[0] + 0.5 * (2.0 * PI / l.w2).ln()
+    rgsafemath_core::ln_certified(beta) + beta * (saddle.energy - j.e[0]) - j.w[0]
+        + 0.5 * rgsafemath_core::ln_certified(2.0 * PI / l.w2)
 }
 
 /// The order-ħ correction at period `beta` about the instanton of the
@@ -1567,45 +1580,17 @@ fn expand<P: Pes>(
     })
 }
 
-fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut x = vec![0.0; n];
-    let mut w = vec![0.0; n];
-    for i in 0..n {
-        let mut z = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        let mut dp = 1.0;
-        for _ in 0..100 {
-            let (mut p0, mut p1) = (1.0, z);
-            for k in 2..=n {
-                let p2 = ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64;
-                p0 = p1;
-                p1 = p2;
-            }
-            let pn = if n == 1 { z } else { p1 };
-            let pm = if n == 1 { 1.0 } else { p0 };
-            dp = n as f64 * (z * pn - pm) / (z * z - 1.0);
-            let dz = pn / dp;
-            z -= dz;
-            if dz.abs() < 1e-16 {
-                break;
-            }
-        }
-        x[i] = z;
-        w[i] = 2.0 / ((1.0 - z * z) * dp * dp);
-    }
-    (x, w)
-}
-
 fn gl_integrate<F: FnMut(f64) -> Result<f64, SiError>>(
     a: f64,
     b: f64,
     n: usize,
     mut f: F,
 ) -> Result<f64, SiError> {
-    let (x, w) = gauss_legendre(n);
+    let rule = gauss_legendre_rule(n)?;
     let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
     let mut s = 0.0;
-    for i in 0..n {
-        s += w[i] * f(mid + half * x[i])?;
+    for (x, w) in rule.nodes.iter().zip(&rule.weights) {
+        s += w * f(mid + half * x)?;
     }
     Ok(half * s)
 }
@@ -1613,10 +1598,10 @@ fn gl_integrate<F: FnMut(f64) -> Result<f64, SiError>>(
 /// Kemble factor `1/(1 + e^w)` without overflow.
 fn kemble(w: f64) -> f64 {
     if w > 0.0 {
-        let e = (-w).exp();
+        let e = rgsafemath_core::exp_certified(-w);
         e / (1.0 + e)
     } else {
-        1.0 / (1.0 + w.exp())
+        1.0 / (1.0 + rgsafemath_core::exp_certified(w))
     }
 }
 
@@ -1716,10 +1701,11 @@ fn lookup(nodes: &[Node], beta: f64) -> Result<&Node, SiError> {
         .map_err(|_| SiError::runtime("family node missing from the chain"))
 }
 
-fn gl_points(a: f64, b: f64, n: usize) -> Vec<f64> {
-    let (x, _) = gauss_legendre(n);
+/// The points of [`gl_integrate`], bit for bit: [`lookup`] compares for equality.
+fn gl_points(a: f64, b: f64, n: usize) -> Result<Vec<f64>, SiError> {
+    let rule = gauss_legendre_rule(n)?;
     let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
-    x.iter().map(|z| mid + half * z).collect()
+    Ok(rule.nodes.iter().map(|x| mid + half * x).collect())
 }
 
 /// The uniform estimate. `threshold` is the energy below which the
@@ -1771,7 +1757,7 @@ fn uniform_chain<P: Pes>(
     let beta = tl.beta;
     let beta_c = crossover(mass, &saddle)?;
     let ctil = tl.spatial;
-    let weight = |e: f64| (beta * (saddle.energy - e)).exp();
+    let weight = |e: f64| rgsafemath_core::exp_certified(beta * (saddle.energy - e));
     let anchors = [
         beta_c + 0.25 * (beta - beta_c),
         beta_c + 0.5 * (beta - beta_c),
@@ -1783,11 +1769,11 @@ fn uniform_chain<P: Pes>(
 
     let mut betas: Vec<f64> = vec![anchors[0], anchors[1], beta_hi];
     for &n in &n_inner {
-        betas.extend(gl_points(anchors[0], anchors[1], n));
+        betas.extend(gl_points(anchors[0], anchors[1], n)?);
     }
     for &n in &n_outer {
-        betas.extend(gl_points(anchors[1], beta, n));
-        betas.extend(gl_points(beta, beta_hi, n));
+        betas.extend(gl_points(anchors[1], beta, n)?);
+        betas.extend(gl_points(beta, beta_hi, n)?);
     }
     betas.sort_by(f64::total_cmp);
     betas.dedup_by(|a, b| a.to_bits() == b.to_bits());
@@ -1825,7 +1811,7 @@ fn uniform_chain<P: Pes>(
         let above = |anchor: f64| -> Result<[f64; 2], SiError> {
             let nd = lookup(&nodes, anchor)?;
             let w2 = -1.0 / nd.slope;
-            let reach = -f64::EPSILON.ln() / beta;
+            let reach = -rgsafemath_core::ln_certified(f64::EPSILON) / beta;
             let mut out = [0.0; 2];
             for (i, &panels) in [8usize, 16].iter().enumerate() {
                 let mut sum = 0.0;
@@ -1856,7 +1842,8 @@ fn uniform_chain<P: Pes>(
     let model = tl.bar_series() + variation;
     let (up, _) = integral(ctil + model)?;
     let (dn, _) = integral(ctil - model)?;
-    let bar_model = 0.5 * (up[0].ln() - dn[0].ln()).abs();
+    let bar_model =
+        0.5 * (rgsafemath_core::ln_certified(up[0]) - rgsafemath_core::ln_certified(dn[0])).abs();
 
     let n_k = total1;
     if !lt(0.0, n_k) {
@@ -1864,7 +1851,7 @@ fn uniform_chain<P: Pes>(
             integral: n_k,
         }));
     }
-    let ln_kappa = beta.ln() + n_k.ln();
+    let ln_kappa = rgsafemath_core::ln_certified(beta) + rgsafemath_core::ln_certified(n_k);
     let physics_scale = (bar_tail + bar_cont) / n_k + bar_model;
     if !physics_scale.is_finite() {
         return Err(refuse(TwoLoopRefusal::NonFinite {
@@ -1903,13 +1890,13 @@ pub struct AsymmetricEckart {
 impl AsymmetricEckart {
     pub fn saddle(&self) -> f64 {
         let s = (self.a + self.b) / (2.0 * self.b);
-        self.ell * (s / (1.0 - s)).ln()
+        self.ell * rgsafemath_core::ln_certified(s / (1.0 - s))
     }
     pub fn barrier(&self) -> f64 {
         (self.a + self.b) * (self.a + self.b) / (4.0 * self.b)
     }
     fn derivs(&self, x: f64) -> [f64; 5] {
-        let s = 1.0 / (1.0 + (-x / self.ell).exp());
+        let s = 1.0 / (1.0 + rgsafemath_core::exp_certified(-x / self.ell));
         let mut poly = vec![0.0, self.a + self.b, -self.b];
         let mut out = [0.0; 5];
         let eval = |p: &[f64]| p.iter().rev().fold(0.0, |acc, c| acc * s + c);
@@ -2444,6 +2431,19 @@ mod tests {
             t.uniform_numeric_bound(1.0),
             1.0 + 0.5 + 0.0625 + 0.125 + action_tolerance()
         );
+        // `−ln(1 − x) > x`, also where `1 − x` rounds to one.
+        t.gamma1 = 0.0;
+        t.bar_numeric = 1e-17;
+        t.bar_instanton = 0.0;
+        assert!(t.numeric_bound_linear() > 1e-17);
+        t.bar_instanton = 0.125;
+        assert!(t.numeric_bound_linear() > 0.125);
+        // `1 + Γ₁` is negative, so `ln(1 + Γ₁)` has no value to bound.
+        t.gamma1 = -2.0;
+        for bar in [1e-17, 0.0] {
+            t.bar_numeric = bar;
+            assert!(t.numeric_bound_linear().is_nan());
+        }
     }
 
     #[test]
@@ -3012,22 +3012,6 @@ mod tests {
                 );
             }
             other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn gauss_legendre_integrates_polynomials_below_degree_two_n() {
-        for &n in &[1usize, 8, 12, 16, 24] {
-            let (x, w) = gauss_legendre(n);
-            for k in 0..2 * n {
-                let got: f64 = x.iter().zip(&w).map(|(z, w)| w * z.powi(k as i32)).sum();
-                let exact = if k % 2 == 0 {
-                    2.0 / (k as f64 + 1.0)
-                } else {
-                    0.0
-                };
-                assert!((got - exact).abs() < 1e-13, "n={n} k={k}: {got} vs {exact}");
-            }
         }
     }
 

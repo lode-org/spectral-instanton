@@ -12,6 +12,9 @@
 //! si-same-host --cbe build/libcbe.so --saddle testdata/cbe_saddle_x.f64 --samples 6 --out build/same-host-forces.json
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -228,7 +231,7 @@ where
         wall_s: wall - cursor.wall,
         cosines: climb.cosines(),
     };
-    let logdet = spectral_instanton::LOGDET_HVP.load(std::sync::atomic::Ordering::Relaxed);
+    let logdet = climb.logdet_products();
     eprintln!(
         "stage T {} ln {:.8e} bar {:.3e} steps {} forces {} hvp {} logdet_hvp {} wall_s {:.3} cosines {}",
         stage.temperature,
@@ -464,6 +467,17 @@ fn one_sample(
         }
     };
     blank.index_negative = index.negative as i64;
+    if index.unresolved > 0 {
+        eprintln!(
+            "warning: the saddle has {} negative modes and {} modes whose sign the noise of the forces leaves open",
+            index.negative, index.unresolved
+        );
+    } else if !index.is_first_order() {
+        eprintln!(
+            "warning: the saddle has {} negative modes, not 1",
+            index.negative
+        );
+    }
     let escape = rgsaddle_escape();
     let mut best_energy = f64::INFINITY;
     let mut best_x = x_ts.to_vec();
@@ -511,6 +525,7 @@ fn one_sample(
         &mut gate,
         &mut counter,
         spectral_instanton::action_tolerance(),
+        &spectral_instanton::OrbitOptions::default(),
     ) {
         Ok(amplitude) => amplitude,
         Err(err) => {

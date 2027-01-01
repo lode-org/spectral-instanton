@@ -4,7 +4,9 @@ use rgsafemath_core::log_sinh_positive;
 
 use super::{ZarotiadisDoubleHarmonic, PI};
 
-/// Classical Marcus theory `k_Marcus Z_R` for the symmetric double-harmonic model.
+/// Classical Marcus theory `k_Marcus Z_R` for the symmetric double-harmonic model, with the
+/// activation energy `lambda / 4` (Marcus, J. Chem. Phys. 24, 966 (1956),
+/// doi:10.1063/1.1742723).
 ///
 /// With `Z_R^cl = 1 / (beta hbar omega)` and `k_Marcus = (Delta^2 / hbar) sqrt(pi beta / lambda) exp(-beta lambda / 4)`:
 /// `k_Marcus Z_R = (Delta^2 / (beta hbar^2 omega)) sqrt(pi beta / lambda) exp(-beta lambda / 4)`.
@@ -12,13 +14,14 @@ pub fn marcus_rate_zr(model: &ZarotiadisDoubleHarmonic, delta: f64) -> f64 {
     let lam = model.reorganization_energy();
     let k_m = (delta * delta / model.hbar)
         * (PI * model.beta / lam).sqrt()
-        * (-0.25 * model.beta * lam).exp();
+        * rgsafemath_core::exp_certified(-0.25 * model.beta * lam);
     let z_r_cl = 1.0 / (model.beta * model.hbar * model.omega);
     k_m * z_r_cl
 }
 
 /// Classical Eyring transition-state theory `k_Eyring Z_R = (1 / (2 pi beta hbar)) exp(-beta V_ad^ddagger)`
-/// on the lower adiabatic surface `E_-(x) = V_bar(x) - sqrt(dV(x)^2 + Delta^2)`.
+/// on the lower adiabatic surface `E_-(x) = V_bar(x) - sqrt(dV(x)^2 + Delta^2)`
+/// (Eyring, J. Chem. Phys. 3, 107 (1935), doi:10.1063/1.1749604).
 /// Returns `None` when the adiabatic barrier vanishes (`Delta >= m omega^2 x0^2` or `V_ad^ddagger <= 0`).
 pub fn eyring_tst_rate_zr(model: &ZarotiadisDoubleHarmonic, delta: f64) -> Option<f64> {
     let k = model.mass * model.omega * model.omega;
@@ -30,7 +33,10 @@ pub fn eyring_tst_rate_zr(model: &ZarotiadisDoubleHarmonic, delta: f64) -> Optio
     if v_ddagger <= 0.0 {
         return None;
     }
-    Some((-model.beta * v_ddagger).exp() / (2.0 * PI * model.beta * model.hbar))
+    Some(
+        rgsafemath_core::exp_certified(-model.beta * v_ddagger)
+            / (2.0 * PI * model.beta * model.hbar),
+    )
 }
 
 /// Golden-rule instanton rate `k_GR Z_R` on harmonic wells without truncation.
@@ -52,7 +58,12 @@ pub fn golden_rule_analytic_rate_zr(model: &ZarotiadisDoubleHarmonic, delta: f64
         beta,
     } = *model;
     let u = 0.5 * omega * beta * hbar;
-    let action = 2.0 * mass * omega * x0 * x0 * (0.5 * u).tanh();
-    let ln_width = (PI * hbar / (mass * omega.powi(3) * x0 * x0)).ln() - log_sinh_positive(u);
-    (2.0 * (delta / hbar).ln() + 0.5 * ln_width - 2.0_f64.ln() - action / hbar).exp()
+    let action = 2.0 * mass * omega * x0 * x0 * rgsafemath_core::tanh_certified(0.5 * u);
+    let ln_width = rgsafemath_core::ln_certified(PI * hbar / (mass * omega.powi(3) * x0 * x0))
+        - log_sinh_positive(u);
+    rgsafemath_core::exp_certified(
+        2.0 * rgsafemath_core::ln_certified(delta / hbar) + 0.5 * ln_width
+            - rgsafemath_core::ln_certified(2.0_f64)
+            - action / hbar,
+    )
 }

@@ -16,11 +16,17 @@ What you get:
 
 - a command, =spectral-instanton rate|orbit|scan=, driven by one TOML file per
   system, that writes JSON or CSV;
+- the command =spectral-instanton golden-rule= for electron transfer in a bath,
+  a change of the state in a molecule or between two model states, at [[file:golden-rule-command.org][weak coupling only]];
+- the command =spectral-instanton any-coupling= for two states from a weak to a
+  strong coupling, [[file:any-coupling-command.org][in many coordinates or in one beside the exact rate]];
 - a Rust library with the same routes and a =Pes= trait for your own potential
   energy surface;
 - an optional Python module that runs the same TOML workflow;
-- a companion crate, =generic-pes-rate=, with a finite-bead ring-polymer rate
-  for comparison.
+- a companion crate, =generic-pes-rate=, for a potential of your own without
+  LAPACK, as a library and as a command that asks any program for the surface:
+  rates with error bars from the same kind of orbit for up to 64 coordinates,
+  and a ring of beads as an independent route.
 
 Every reported number carries a stopping bar, and a calculation that cannot meet
 its checks is reported as a typed refusal instead of a rate. The
@@ -38,6 +44,8 @@ Start with [[file:install.org][installation]], then the
    quickstart
    config
    output
+   golden-rule-command
+   any-coupling-command
    python
    environment
 

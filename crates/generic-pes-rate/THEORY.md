@@ -1,12 +1,105 @@
-# Finite-bead rate
+# The cosine route
 
-The controller keeps `find_instanton`.
-This crate refines a cosine warm start to a stationary ring.
+`rate` and `rate_sweep` follow the periodic orbit from the crossover to each
+temperature and score it. All formulas are at `ħ = 1`, with `s = β/2π` and
+`θ = τ/s`.
+
+## Orbit
+
+The orbit runs from one turning point to the other and back, so it is a cosine
+series `x(θ) = Σ_(n<K) c_n cos nθ`. Newton's method finds the stationary point
+of the action in the coefficients, with the exact Hessian of the action and on
+a grid fine enough that no product of three series is aliased into the first
+`K` cosines.
+
+Next to the crossover the period hardly tells one orbit from the next, and where
+a barrier is steeper than its parabola it falls before it rises. So the first
+orbits are followed by their size, the part of the first cosine along the
+unstable mode of the saddle, with the period as an unknown of a bordered linear
+system. From 1.5 times the period of the crossover on, the period itself takes
+steps of at most 15 percent, and shorter ones where Newton's method fails.
+
+## Determinant
+
+With the mass-weighted curvature `W̃(θ) = s² M^(-1/2) H M^(-1/2)` along the
+orbit, the fluctuation operator is `n² + W̃(θ)` in units of `1/s²`. Because
+`W̃` is even in `θ`, cosines and sines do not mix. The two real symmetric
+blocks on the Fourier indices `|n| ≤ M` are diagonalised: Hill's method
+(Deconinck and Kutz, doi:10.1016/j.jcp.2006.03.020; its convergence is analysed
+by Curtis and Deconinck, doi:10.1090/S0025-5718-09-02277-7).
+
+The determinant of the window alone converges like `1/M`, because each index
+outside contributes `tr W̃/n²`. These indices are summed in closed form: to
+every order in the part of `W̃` that is local in `θ`, and to second order in the
+rest, including the coupling to the window. What is left out falls like
+`M^(-6)`.
+
+The whole spectrum of the window is at hand, which is why this method was chosen
+for few coordinates. The velocity of the orbit names the eigenvalue of the time
+translation, exactly one other eigenvalue has to be negative, and none may be
+lost in the rounding. Integrating the variational equation over a period
+(Forman, doi:10.1007/BF01391828) needs no window, but its solutions grow like
+`exp(βω)` and show none of this; the tests use it as a check.
+
+## Rate
+
+`D` is the logarithm of the product of all `|λ|` but that of the time
+translation, relative to `Π_(n≠0) n^(2d)`. With `B = ∫ m ẋ² dτ` and
+`S = ∫ (V − V‡) dτ + B/2`,
+
+```
+ln κ = −D/2 − (d − 1) ln 2π + ½ ln(2πB) − S + Σ ln(2 sinh(βω_i/2))
+```
+
+A periodic cell is scored in coordinates relative to its centre of mass, which
+removes the three translations before the determinant is taken.
+
+## Error bar
+
+`K` and `M` double together until `ln κ` changes by at most `1e-7` or by no more
+than its rounding error. The bar is the last change plus that rounding error,
+
+```
+½ (|λ_t| + √N ε ‖λ‖) Σ 1/|λ|  +  the rounding of the action,
+```
+
+with the eigenvalue `λ_t` of the time translation, which is zero without
+rounding, and the order `N` of the matrix. The change is the error of the coarser
+level; the finer one is about 64 times better.
+
+## Above the crossover
+
+`κ = β e^(βV) ∫₀^∞ P(E) e^(−βE) dE` with `P = 1/(1 + e^(2π(V − E)/ω))`, by the
+trapezoidal rule in `β(E − V)`. The number of panels doubles until the result
+settles.
+
+## Checks
+
+The tests in `tests/rate.rs` compare `rate` with results that share none of its
+steps.
+
+| Compared with | Range | Largest error of `ln κ` |
+|---|---|---|
+| `sech²` barrier, closed form: alone, beside one to three harmonic coordinates, and in rotated axes with unequal masses | `T_c/T` from 1.0001 to 20 | 7e-10 |
+| the period and the action of the orbit as functions of its energy: a cubic well, a double well and a barrier steeper than its parabola | `T_c/T` from 1.0001 to 3 | 3e-8 |
+| the decay rate of a cubic well at zero temperature (Caldeira and Leggett, doi:10.1016/0003-4916(83)90202-6) | `βω` from 31 to 251 | 1e-9 |
+| the integral above the crossover, as a series | `T/T_c` from 1.1 to 3 | 3e-8 |
+| rings of 64, 128 and 256 beads on a curved orbit, extrapolated twice | `T_c/T` of 1.6 and 2.5 | 6e-6, where the rings are good to 6e-5 |
+
+Every error is inside its bar. The same holds on 1800 other temperatures of the
+first barrier in one to three coordinates, down to `T_c/T = 60` in one; the
+largest ratio of error to bar was 0.12 there.
+
+# The ring of beads
+
+`refine_index1` refines a cosine warm start to a stationary ring.
 The refinement is an index-1 Newton step on the bead action.
 The phase direction and the translations are projected out of the step.
 The negative curvature stays in the Hessian, so the search does not fall
 into a minimum of the action.
-The linear solve is the cyclic block factorization.
+The step is taken in the coordinates `sqrt(m) x`, where the spring between
+two beads is the same for every mass.
+The linear solve is the cyclic block factorization of `rgsaddle`.
 It has no coordinate cap at 1024.
 
 ## Measure
@@ -143,6 +236,33 @@ formula.
 A diagonal entry the block factorization would replace by ±1 is refused.
 That replacement changes later Schur complements, so it is not reported
 as an exact inertia.
+
+A ring without a time motion, that of a reactant, has to be free of zeros
+altogether.
+The elimination does not see one: its last block is then rounding and is
+compared with its own size.
+So the eigenvalues below `+2w` and below `−2w` are counted first, and the ring
+is refused if the counts differ.
+`w` is how far the elimination can displace an eigenvalue:
+
+`w = 7 (n + 2) ε ‖M‖`, `‖M‖ ≤ max_i ‖D_i‖ + 2 s`
+
+with `n` coordinates, the spring `s = (P/β)²`, the rounding unit
+`ε = 2.2e-16` and `‖D_i‖` the largest row sum of a diagonal block.
+If no bead has a negative curvature, `D_i ≥ 2 s`, every block
+`F_i = D_i − s² F_(i−1)⁻¹` lies between `s` and `D_i`, and nothing grows
+along the ring.
+The seven are three for a block (its eigenvalues, its inverse, the
+difference), two for the closing block and two for the matrix itself (the
+masses and the change of the basis).
+An eigenvalue up to `w` is refused for certain, and one above `3 w` is not
+refused.
+Two assumptions are in it: that the eigenvalues of a block are off by no more
+than `(n + 2) ε ‖D_i‖`, which is the usual rule and not proven for the
+eigensolver, and that no bead has a negative curvature.
+In 2300 random rings of 1 to 30 coordinates and 8 to 2048 beads the
+displacement was at most `0.017 w`.
+
 The time quasimode carries a residual `r = ‖(M − ρ I) v‖`.
 Block inertia of `M − σ I` and `M + σ I` counts eigenvalues in
 `[-σ, σ)`.
@@ -166,7 +286,7 @@ On the 2048-bead Eckart ring that count is 1.
 The spectral crate uses it for coefficient steps and for lowering a
 double well.
 A minimum step follows the negative curvature off the instanton.
-This crate leaves `rgmin` unused on the bead saddle.
+For the bead saddle this crate takes only vector products from `rgmin`.
 
 The bead saddle needs a full Cartesian Hessian on every bead.
 For 762 degrees of freedom that block is `762` by `762`.
@@ -180,8 +300,8 @@ The structured scalar-chain spectrum and that dense spectrum differ by
 The block score's kept logarithm agrees with the structured product to
 `2e-9`, with one kept negative and four modes removed.
 The same shape at 64 beads, through
-`refine_index1` and `rate_from_well`, finished in about `840` s with a
-high-water mark of `2.61` GB.
+`refine_index1` and `rate_from_well`, finished in about `300` s with a
+high-water mark of `2.80` GB.
 That public path allocated no dense ring, removed four modes, and kept
 one negative eigenvalue.
 It is not a molecular rate.

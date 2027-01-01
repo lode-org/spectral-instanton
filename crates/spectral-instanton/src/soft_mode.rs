@@ -28,8 +28,10 @@
 //! 549 (2010), arXiv:0807.1681; H. Schomerus and M. Sieber, J. Phys. A 30,
 //! 4537 (1997), arXiv:chao-dyn/9701022.
 
+use crate::golden::gauss_legendre;
 use crate::{linalg, SiError};
 use crate::log_jet::LogJet;
+use rgsafemath_core::expm1_certified;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 /// `Q[u⁴] − 3 cᵀ H_h⁻¹ c` with `c = C_h[u,u]` the mixed third derivative
@@ -60,30 +62,12 @@ pub fn ln_erfcx(z: f64) -> Result<f64, SiError> {
     }
     if z < 0. {
         // erfcx(z) = 2 exp(z²) − erfcx(−z), and erfcx(−z) exp(−z²) ≤ 1.
-        let rest = (-z * z + ln_erfcx(-z)?).exp();
-        return Ok(z * z + (2. - rest).ln());
+        return Ok(z * z
+            + rgsafemath_core::ln_certified(
+                2. - rgsafemath_core::exp_certified(-z * z) * erfcx(-z),
+            ));
     }
-    // erfc stays a normal number to z = 25, where its subnormal range is
-    // still far away; past that the series is accurate to rounding.
-    if z < 25. {
-        let e = libm::erfc(z);
-        if e > 0. {
-            return Ok(z * z + e.ln());
-        }
-    }
-    // Asymptotic series 1/(z√π) Σ (−1)^k (2k−1)!!/(2z²)^k, stopped at its
-    // smallest term; for z ≥ 25 that term is below 1e-270.
-    let x = 1. / (2. * z * z);
-    let (mut term, mut sum) = (1., 1.);
-    for k in 1..40 {
-        let next = -term * (2 * k - 1) as f64 * x;
-        if next.abs() >= term.abs() || next == 0. {
-            break;
-        }
-        term = next;
-        sum += term;
-    }
-    Ok(sum.ln() - (z * PI.sqrt()).ln())
+    Ok(rgsafemath_core::ln_certified(erfcx(z)))
 }
 
 /// `ln ∫ exp[−(a r²/2 + b r⁴/4)/ħ] d²x` for `b > 0` and `ħ > 0`.
@@ -94,7 +78,9 @@ pub fn ln_radial_quartic(a: f64, b: f64, hbar: f64) -> Result<f64, SiError> {
         ));
     }
     let z = a / (2. * (b * hbar).sqrt());
-    Ok(PI.ln() + 0.5 * (PI * hbar / b).ln() + ln_erfcx(z)?)
+    Ok(rgsafemath_core::ln_certified(PI)
+        + 0.5 * rgsafemath_core::ln_certified(PI * hbar / b)
+        + ln_erfcx(z)?)
 }
 
 #[allow(clippy::excessive_precision)]
@@ -335,7 +321,7 @@ pub fn crossover_pair_integral(a: f64, b: f64, hbar: f64) -> Result<CrossoverInt
     let crossover_scale = 2.0 * (b * hbar).sqrt();
     let z = a / crossover_scale;
     let pref = PI * (PI * hbar / b).sqrt();
-    let log_integral = pref.ln() + ln_erfcx(z)?;
+    let log_integral = rgsafemath_core::ln_certified(pref) + ln_erfcx(z)?;
     let integral = pref * erfcx(z);
     let gaussian_ratio = if a > 0.0 {
         // I_2 / (2π ħ / a) = z √π erfcx(z).
@@ -346,7 +332,7 @@ pub fn crossover_pair_integral(a: f64, b: f64, hbar: f64) -> Result<CrossoverInt
     let instanton_ratio = if a < 0.0 {
         // I_2 / (2π √(π ħ / b) exp(z²)) = 1 − ½ exp(−z²) erfcx(|z|).
         let az = -z;
-        Some(1.0 - 0.5 * (-(az * az)).exp() * erfcx(az))
+        Some(1.0 - 0.5 * rgsafemath_core::exp_certified(-(az * az)) * erfcx(az))
     } else {
         None
     };
@@ -419,24 +405,6 @@ pub struct RelaxedCrossoverResult {
     pub max_relax_residual: f64,
 }
 
-/// Golub–Welsch Gauss–Legendre nodes and weights on `[0, 1]`.
-fn gauss_legendre_01(n: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
-    if n == 0 {
-        return Err(SiError::value("quadrature order must be positive"));
-    }
-    let mut jac = vec![0.0; n * n];
-    for i in 1..n {
-        let k = i as f64;
-        let off = k / (4.0 * k * k - 1.0).sqrt();
-        jac[i * n + (i - 1)] = off;
-        jac[(i - 1) * n + i] = off;
-    }
-    let (evals, evecs) = linalg::eigh(&jac, n)?;
-    let nodes: Vec<f64> = evals.iter().map(|&x| 0.5 * (x + 1.0)).collect();
-    let weights: Vec<f64> = (0..n).map(|k| evecs[k] * evecs[k]).collect();
-    Ok((nodes, weights))
-}
-
 /// Relax `y*(r)` solving `∇_y S(r, y) = 0` by Newton's method starting from `y_init`.
 fn relax_hard<A: SoftHardAction>(
     model: &A,
@@ -503,7 +471,7 @@ fn log_abs_det_sym(h: &[f64], m: usize) -> Result<f64, SiError> {
         if !(lam.is_finite() && lam.abs() > 1e-15) {
             return Err(SiError::runtime("singular hard Hessian along relaxed path"));
         }
-        sum += lam.abs().ln();
+        sum += rgsafemath_core::ln_certified(lam.abs());
     }
     Ok(sum)
 }
@@ -537,7 +505,7 @@ pub fn relaxed_reduced_action_integral<A: SoftHardAction>(
 
     // Derived radial length scale covering both the quartic width (ħ/b)^{1/4}
     // and, below T_c, the instanton radius sqrt(-a/b).
-    let r_quartic = (hbar / b_eff).powf(0.25);
+    let r_quartic = rgsafemath_core::pow_certified(hbar / b_eff, 0.25);
     let r_bounce = if a_soft < 0.0 {
         (-a_soft / b_eff).sqrt()
     } else {
@@ -545,7 +513,7 @@ pub fn relaxed_reduced_action_integral<A: SoftHardAction>(
     };
     let r_scale = r_quartic.max(r_bounce);
 
-    let (nodes, weights) = gauss_legendre_01(n_quad)?;
+    let rule = gauss_legendre(n_quad)?;
 
     // Evaluate along ascending r so Newton continuation tracks the smooth relaxed branch.
     struct Sample {
@@ -561,7 +529,7 @@ pub fn relaxed_reduced_action_integral<A: SoftHardAction>(
     let mut min_s = 0.0_f64;
     let mut min_r = 0.0_f64;
 
-    for (&t, &wt) in nodes.iter().zip(&weights) {
+    for (&t, &wt) in rule.phi.iter().zip(&rule.weight) {
         let one_minus_t = 1.0 - t;
         let r = r_scale * t / one_minus_t;
         let dr_dt = r_scale / (one_minus_t * one_minus_t);
@@ -619,7 +587,7 @@ pub fn relaxed_reduced_action_integral<A: SoftHardAction>(
     let mut sum_lo = 0.0;
     let mut sum_nlo = 0.0;
     for s in &samples {
-        let e = (s.log_weight_lo - shift).exp();
+        let e = rgsafemath_core::exp_certified(s.log_weight_lo - shift);
         let term = s.jac_weight * e;
         sum_lo += term;
         sum_nlo += term * s.nlo_factor;
@@ -628,16 +596,16 @@ pub fn relaxed_reduced_action_integral<A: SoftHardAction>(
     if !(sum_lo > 0.0 && sum_lo.is_finite()) {
         return Err(SiError::runtime("non-positive relaxed crossover integral"));
     }
-    let log_integral_lo = shift + sum_lo.ln();
+    let log_integral_lo = shift + rgsafemath_core::ln_certified(sum_lo);
     let log_integral_with_hard_nlo = if sum_nlo > 0.0 {
-        shift + sum_nlo.ln()
+        shift + rgsafemath_core::ln_certified(sum_nlo)
     } else {
         log_integral_lo
     };
 
     Ok(RelaxedCrossoverResult {
-        integral_lo: log_integral_lo.exp(),
-        integral_with_hard_nlo: log_integral_with_hard_nlo.exp(),
+        integral_lo: rgsafemath_core::exp_certified(log_integral_lo),
+        integral_with_hard_nlo: rgsafemath_core::exp_certified(log_integral_with_hard_nlo),
         log_integral_lo,
         log_integral_with_hard_nlo,
         min_reduced_action: min_s,
@@ -669,7 +637,7 @@ pub fn hard_matsubara_product_1d(beta: f64, omega_b: f64) -> Result<f64, SiError
         let den = 1.0 - dx * dx / 6.0 + dx.powi(4) / 120.0;
         return Ok(num / den);
     }
-    Ok((1.0 - (x / PI).powi(2)) * x / x.sin())
+    Ok((1.0 - (x / PI).powi(2)) * x / rgsafemath_core::sin_certified(x))
 }
 
 /// 1D Eckart barrier `V(x) = A / (1 + e^{-αx}) + B / (4 cosh²(αx / 2))`
@@ -722,7 +690,8 @@ impl EckartSoftModeModel {
         // At x_top: V''(x_top) = -α² (B² − A²)² / (8 B³) = -ω_b².
         let alpha =
             omega_b * (8.0 * b_param.powi(3)).sqrt() / (b_param * b_param - asymptote * asymptote);
-        let x_top = -((b_param - asymptote) / (b_param + asymptote)).ln() / alpha;
+        let x_top =
+            -rgsafemath_core::ln_certified((b_param - asymptote) / (b_param + asymptote)) / alpha;
 
         let mut hard_harmonics = Vec::with_capacity(k_max);
         hard_harmonics.push(0);
@@ -747,13 +716,14 @@ impl EckartSoftModeModel {
     pub fn pot_jet(&self, dx: f64) -> (f64, f64, f64, f64, f64) {
         let z = self.alpha * (self.x_top + dx);
         // σ = 1 / (1 + e^{-z}) = 0.5 * (1 + tanh(z/2)), stable for all z.
-        let sig = if z >= 0.0 {
-            1.0 / (1.0 + (-z).exp())
+        let tail = rgsafemath_core::exp_certified(-z.abs());
+        let (major, minor) = (1.0 / (1.0 + tail), tail / (1.0 + tail));
+        // (σ, 1 - σ), each without a difference.
+        let (sig, q) = if z >= 0.0 {
+            (major, minor)
         } else {
-            let ez = z.exp();
-            ez / (1.0 + ez)
+            (minor, major)
         };
-        let q = 1.0 - sig; // 1 - σ
         let pq = sig * q; // σ(1 - σ) = 1 / (4 cosh^2(z/2))
         let d1 = q - sig; // 1 - 2σ
 
@@ -831,56 +801,69 @@ impl EckartSoftModeModel {
         if k == 0 {
             1.0 / self.beta.sqrt()
         } else {
-            (2.0 / self.beta).sqrt() * ((k as f64) * theta).cos()
+            (2.0 / self.beta).sqrt() * rgsafemath_core::cos_certified((k as f64) * theta)
         }
+    }
+
+    /// Eckart (1930) transmission probability `T(E)`, zero up to the asymptote:
+    /// `sinh(2πa₁) sinh(2πa₂) / (sinh²(π(a₁ + a₂)) + cosh²(πd))` with
+    /// `a₁ = √(2E)/α`, `a₂ = √(2(E − A))/α` and `4d² = 8B/α² − 1`. For `d² < 0`
+    /// the last term is `cos²(π|d|)`, small when `8B/α²` is. This form keeps the
+    /// digits that the ratio of sums of `cosh` loses for small arguments.
+    fn transmission(&self, e: f64) -> f64 {
+        let a = self.asymptote;
+        let al = self.alpha;
+        if e <= a {
+            return 0.0;
+        }
+        let depth = 8.0 * self.b_param / (al * al);
+        let a1 = 2.0 * PI * (2.0 * e).sqrt() / al;
+        let a2 = 2.0 * PI * (2.0 * (e - a)).sqrt() / al;
+        let p = a1 + a2;
+        let t = if p > 40.0 {
+            // Numerator and denominator over `¼ e^p`, which can overflow.
+            let num = expm1_certified(-2.0 * a1) * expm1_certified(-2.0 * a2);
+            let barrier = if depth >= 1.0 {
+                let d_arg = PI * (depth - 1.0).sqrt();
+                rgsafemath_core::exp_certified(d_arg - p)
+                    + rgsafemath_core::exp_certified(-(p + d_arg))
+            } else {
+                2.0 * rgsafemath_core::exp_certified(-p)
+                    * rgsafemath_core::cos_certified(PI * (1.0 - depth).sqrt())
+            };
+            num / (1.0 + rgsafemath_core::exp_certified(-2.0 * p) + barrier)
+        } else {
+            let barrier = if depth >= 1.0 {
+                rgsafemath_core::cosh_certified(0.5 * PI * (depth - 1.0).sqrt())
+            } else {
+                // cos(½π√(1 − x)) = sin(½π (1 − √(1 − x)))
+                rgsafemath_core::sin_certified(0.5 * PI * depth / (1.0 + (1.0 - depth).sqrt()))
+            };
+            rgsafemath_core::sinh_certified(a1) * rgsafemath_core::sinh_certified(a2)
+                / (rgsafemath_core::sinh_certified(0.5 * p).powi(2) + barrier * barrier)
+        };
+        t.clamp(0.0, 1.0)
     }
 
     /// Exact quantum tunneling factor `κ_exact(β) = β ∫_A^∞ e^{-β(E-1)} T(E) dE`
     /// from the closed-form Eckart (1930) transmission probability `T(E)`.
     pub fn exact_quantum_kappa(&self) -> Result<f64, SiError> {
-        let (nodes, weights) = gauss_legendre_01(96)?;
+        let rule = gauss_legendre(96)?;
         let a = self.asymptote;
-        let b = self.b_param;
-        let al = self.alpha;
-        let disc = 8.0 * b / (al * al) - 1.0;
-        let cosh_2pi_d = if disc >= 0.0 {
-            (PI * disc.sqrt()).cosh()
-        } else {
-            (PI * (-disc).sqrt()).cos()
-        };
-        let transmission = |e: f64| -> f64 {
-            if e <= a {
-                return 0.0;
-            }
-            let a1 = (2.0 * e).sqrt() / al;
-            let a2 = (2.0 * (e - a)).sqrt() / al;
-            let p = 2.0 * PI * (a1 + a2);
-            let m = 2.0 * PI * (a1 - a2).abs();
-            // Overflow-safe T(E) = (cosh(p) - cosh(m)) / (cosh(p) + cosh(2*pi*d))
-            // = 2 sinh((p+m)/2) sinh((p-m)/2) / (cosh(p) + cosh(2*pi*d)).
-            if p > 40.0 && disc >= 0.0 {
-                let d_arg = PI * disc.sqrt();
-                let em = (m - p).exp();
-                let ed = (d_arg - p).exp();
-                // cosh(p) ≈ 0.5 e^p, cosh(m) ≈ 0.5 e^p e^{m-p} (plus e^{-m-p}), cosh(d) ≈ 0.5 e^p e^{d-p}
-                let num = 1.0 + (-2.0 * p).exp() - em - (-(p + m)).exp();
-                let den = 1.0 + (-2.0 * p).exp() + ed + (-(p + d_arg)).exp();
-                (num / den).clamp(0.0, 1.0)
-            } else {
-                let cp = p.cosh();
-                let cm = m.cosh();
-                ((cp - cm) / (cp + cosh_2pi_d)).clamp(0.0, 1.0)
-            }
-        };
+        let transmission = |e: f64| self.transmission(e);
         // Split integral at E = 1 (barrier top): [A, 1] and [1, inf) via E = 1 + u / beta.
         let mut integral = 0.0;
         let span = 1.0 - a;
-        for (&u, &w) in nodes.iter().zip(&weights) {
+        for (&u, &w) in rule.phi.iter().zip(&rule.weight) {
             let e = a + span * u;
-            integral += w * span * self.beta * (-self.beta * (e - 1.0)).exp() * transmission(e);
+            integral += w
+                * span
+                * self.beta
+                * rgsafemath_core::exp_certified(-self.beta * (e - 1.0))
+                * transmission(e);
         }
         // [1, inf): substitute E = 1 + t / beta, t = u / (1 - u).
-        for (&u, &w) in nodes.iter().zip(&weights) {
+        for (&u, &w) in rule.phi.iter().zip(&rule.weight) {
             let om = 1.0 - u;
             let t = u / om;
             let dt = 1.0 / (om * om);
@@ -888,7 +871,7 @@ impl EckartSoftModeModel {
                 continue;
             }
             let e = 1.0 + t / self.beta;
-            integral += w * dt * (-t).exp() * transmission(e);
+            integral += w * dt * rgsafemath_core::exp_certified(-t) * transmission(e);
         }
         Ok(integral)
     }
@@ -921,8 +904,12 @@ impl EckartSoftModeModel {
             reduction: ls,
             kappa_erfcx_bare: prefactor * erfcx_bare.integral,
             kappa_erfcx_ls: prefactor * erfcx_ls.integral,
-            kappa_relaxed_lo: (prefactor.ln() + relaxed.log_integral_lo).exp(),
-            kappa_relaxed_hard_nlo: (prefactor.ln() + relaxed.log_integral_with_hard_nlo).exp(),
+            kappa_relaxed_lo: rgsafemath_core::exp_certified(
+                rgsafemath_core::ln_certified(prefactor) + relaxed.log_integral_lo,
+            ),
+            kappa_relaxed_hard_nlo: rgsafemath_core::exp_certified(
+                rgsafemath_core::ln_certified(prefactor) + relaxed.log_integral_with_hard_nlo,
+            ),
             z_ls: erfcx_ls.z,
             max_relax_residual: relaxed.max_relax_residual,
         })
@@ -1056,8 +1043,8 @@ impl SoftHardAction for EckartSoftModeModel {
             let (_, _, v2, _, _) = self.pot_jet(dx);
             for (idx, &k) in pos_ks.iter().enumerate() {
                 let ang = (k as f64) * theta;
-                phi_c[idx] = norm * ang.cos();
-                phi_s[idx] = norm * ang.sin();
+                phi_c[idx] = norm * rgsafemath_core::cos_certified(ang);
+                phi_s[idx] = norm * rgsafemath_core::sin_certified(ang);
             }
             for a in 0..mp {
                 let wc = dt * v2 * phi_c[a];
@@ -1272,6 +1259,34 @@ mod tests {
     }
 
     #[test]
+    fn eckart_transmission_keeps_its_digits_near_the_threshold() {
+        // Energies `2^n` above the asymptote; the values are from mpmath.
+        for (asymptote, opacity, n, want) in [
+            (0.0, 0.1, -20, 0.0009384521683414598),
+            (0.0, 12.0, -34, 1.5560341633776857e-18),
+            (0.5, 80.0, -40, 2.178786782112982e-33),
+        ] {
+            let model = EckartSoftModeModel::new(asymptote, opacity, 1.0, 2).unwrap();
+            let got = model.transmission(asymptote + f64::powi(2.0, n));
+            assert!(
+                (got / want - 1.0).abs() < 1e-13,
+                "{opacity}: {got:e} vs {want:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_eckart_slope_keeps_its_digits_far_from_the_barrier() {
+        // `V'` at `α x = ±30` for `A = 0`, from mpmath.
+        let model = EckartSoftModeModel::new(0.0, 12.0, 1.0, 2).unwrap();
+        for side in [1.0, -1.0] {
+            let slope = model.pot_jet(side * 30.0 / model.alpha).1;
+            let want = -side * 2.771_654_895_330_885_6e-13;
+            assert!((slope / want - 1.0).abs() < 1e-13, "{slope:e} vs {want:e}");
+        }
+    }
+
+    #[test]
     fn the_radial_integral_matches_quadrature_through_the_crossover() {
         for (a, b, hbar) in [
             (2.0, 0.5, 0.1),
@@ -1321,13 +1336,13 @@ mod tests {
     fn erfcx_matches_quadrature_and_asymptotics() {
         // Check erfcx(x) = (2/sqrt(pi)) ∫_0^∞ exp(-t^2 - 2 x t) dt via Gauss-Legendre
         // on t = u / (1 - u) for positive x, and reflection for negative x.
-        let (nodes, weights) = gauss_legendre_01(96).unwrap();
+        let rule = gauss_legendre(96).unwrap();
         for x in [0.0, 0.1, 0.45, 0.5, 1.2, 3.9, 4.1, 10.0, 26.0, 30.0, 200.0] {
             let got = erfcx(x);
             if x <= 30.0 {
                 let scale = 1.0 / (1.0 + x);
                 let mut quad = 0.0;
-                for (&u, &w) in nodes.iter().zip(&weights) {
+                for (&u, &w) in rule.phi.iter().zip(&rule.weight) {
                     let t = scale * u / (1.0 - u);
                     let dt = scale / ((1.0 - u) * (1.0 - u));
                     quad += w * dt * (-(t * t + 2.0 * x * t)).exp();
@@ -1356,7 +1371,7 @@ mod tests {
 
     #[test]
     fn crossover_pair_integral_matches_direct_2d_quadrature_and_limits() {
-        let (nodes, weights) = gauss_legendre_01(128).unwrap();
+        let rule = gauss_legendre(128).unwrap();
         let hbar = 0.7;
         let b = 1.3;
         for a in [-3.5, -1.0, 0.0, 0.8, 4.0] {
@@ -1365,7 +1380,7 @@ mod tests {
                 .powf(0.25)
                 .max(if a < 0.0 { (-a / b).sqrt() } else { 0.0 });
             let mut quad = 0.0;
-            for (&t, &w) in nodes.iter().zip(&weights) {
+            for (&t, &w) in rule.phi.iter().zip(&rule.weight) {
                 let r = scale * t / (1.0 - t);
                 let dr = scale / ((1.0 - t) * (1.0 - t));
                 let s = 0.5 * a * r * r + 0.25 * b * r.powi(4);

@@ -1,0 +1,51 @@
+name: Checks
+
+# The short checks, for every change.
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older run, and so does closing or
+# merging it: that run joins the group and starts no job. The group takes the
+# number, because github.ref names the target branch after a merge.
+# A push to develop cancels the older run there. A run on main is never cancelled.
+concurrency:
+  group: >-
+    ci-${{ github.workflow }}-${{
+    github.event_name == 'pull_request' &&
+    format('refs/pull/{0}/merge', github.event.pull_request.number)
+    || github.ref == 'refs/heads/develop' && github.ref
+    || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  deny:
+    name: cargo deny
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install cargo-deny 0.22.3
+        run: |
+          curl -fsSL -o cargo-deny.tar.gz https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf cargo-deny.tar.gz
+          sudo install -m 755 cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny /usr/local/bin/cargo-deny
+      - name: cargo deny check
+        run: |
+          cargo deny --manifest-path crates/spectral-instanton/Cargo.toml check
+          cargo deny --manifest-path crates/generic-pes-rate/Cargo.toml check
+
+  docs:
+    name: build the Org-mode Sphinx documentation
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+      - name: Build the documentation
+        run: uv run --script docs/build.py --output target/site

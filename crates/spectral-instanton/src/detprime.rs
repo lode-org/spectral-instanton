@@ -10,14 +10,9 @@ use rustfft::num_complex::Complex;
 #[cfg(test)]
 use rustfft::FftPlanner;
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use crate::error::SiError;
-
-/// Bead products in the path-averaged spectrum.
-pub static LOGDET_HVP: AtomicU64 = AtomicU64::new(0);
 use crate::linalg::{self, EPS};
-use crate::pes::Pes;
+use crate::pes::{rows, Pes};
 use crate::spectral::{cosine_path, PI};
 
 /// Log-absolute primed determinant on the uniform grid, and the grid length.
@@ -60,7 +55,7 @@ pub fn mean_spectrum<P: Pes>(
     masses: &[f64],
     pes: &mut P,
     nq: usize,
-) -> Result<Vec<f64>, SiError> {
+) -> Result<(Vec<f64>, u64), SiError> {
     let d = masses.len();
     if nq < 2 || d == 0 || coeff.len() != k_count * d {
         return Err(SiError::value("fluctuation grid"));
@@ -69,6 +64,7 @@ pub fn mean_spectrum<P: Pes>(
     let path = cosine_path(coeff, k_count, d, beta, &tau);
     // A cosine orbit obeys x(τ) = x(β − τ). Bead nq − i repeats bead i,
     // and the images at τ = 0 and at the half period are fixed points.
+    let mut products = 0u64;
     let mut apply = |vector: &[f64]| -> Result<Vec<f64>, SiError> {
         let mut acc = vec![0.0; d];
         let mut beads = 0u64;
@@ -82,7 +78,7 @@ pub fn mean_spectrum<P: Pes>(
                 acc[a] += weight * image[a];
             }
         }
-        LOGDET_HVP.fetch_add(beads, Ordering::Relaxed);
+        products += beads;
         let scale = nq as f64;
         for value in &mut acc {
             *value /= scale;
@@ -92,14 +88,15 @@ pub fn mean_spectrum<P: Pes>(
     let mut start = vec![0.0; d];
     let mut norm = 0.0;
     for i in 0..d {
-        start[i] = ((i + 1) as f64).sin();
+        start[i] = rgsafemath_core::sin_certified((i + 1) as f64);
         norm += start[i] * start[i];
     }
     let norm = norm.sqrt();
     for value in &mut start {
         *value /= norm;
     }
-    lanczos_from(&mut apply, &start, d)
+    let spectrum = lanczos_from(&mut apply, &start, d)?;
+    Ok((spectrum, products))
 }
 
 /// Free-ring normalization of a constant curvature.
@@ -145,12 +142,12 @@ pub fn matsubara_raw(
         let omega2 = eigenvalues[index];
         let (phi, dphi) = oscillator_ratio(omega2, beta)?;
         // k ≠ 0, both signs, plus the kept k = 0 eigenvalue.
-        log_ratio += phi + phi + omega2.abs().ln();
+        log_ratio += phi + phi + rgsafemath_core::ln_certified(omega2.abs());
         let deriv = -dphi - 0.5 / omega2;
         slope += deriv.abs();
         kept += 1.0;
     }
-    let raw = -0.5 * log_ratio - kept * beta.ln();
+    let raw = -0.5 * log_ratio - kept * rgsafemath_core::ln_certified(beta);
     finite_pair(raw, slope)
 }
 
@@ -192,7 +189,7 @@ fn ln_sinh_over(a: f64) -> Result<(f64, f64), SiError> {
         let u_bar = f64::EPSILON * (1.0 + u.abs());
         let du_bar = f64::EPSILON * (1.0 + du.abs());
         if term.abs() <= u_bar && dterm.abs() <= du_bar {
-            return finite_pair(u.ln_1p(), du / (1.0 + u));
+            return finite_pair(rgsafemath_core::ln1p_certified(u), du / (1.0 + u));
         }
         let next = term * (a * a) / ((2.0 * m + 2.0) * (2.0 * m + 3.0));
         if next.abs() >= term.abs() {
@@ -204,13 +201,14 @@ fn ln_sinh_over(a: f64) -> Result<(f64, f64), SiError> {
         dterm = term * (2.0 * (m + 1.0)) / a;
         m += 1.0;
     }
-    let hidden = (-2.0 * a).exp();
-    let phi = a - 2.0f64.ln() - a.ln() + (-hidden).ln_1p();
+    let hidden = rgsafemath_core::exp_certified(-2.0 * a);
+    let phi = a - rgsafemath_core::ln_certified(2.0f64) - rgsafemath_core::ln_certified(a)
+        + rgsafemath_core::ln1p_certified(-hidden);
     // `cosh/sinh` is the derivative while both are finite. Past the overflow
     // they are `coth(a) = (1 + e^{-2a}) / (1 - e^{-2a})`, the derivative of
     // the closed form above.
-    let sinh = a.sinh();
-    let cosh = a.cosh();
+    let sinh = rgsafemath_core::sinh_certified(a);
+    let cosh = rgsafemath_core::cosh_certified(a);
     let dphi = if sinh.is_finite() && cosh.is_finite() {
         cosh / sinh - 1.0 / a
     } else {
@@ -247,7 +245,7 @@ fn ln_sin_over(a: f64) -> Result<(f64, f64), SiError> {
                     "a negative curvature sat on a Matsubara node",
                 ));
             }
-            return finite_pair(base.ln(), du / base);
+            return finite_pair(rgsafemath_core::ln_certified(base), du / base);
         }
         let next = -term * (a * a) / ((2.0 * m + 2.0) * (2.0 * m + 3.0));
         if next.abs() >= term.abs() {
@@ -259,7 +257,7 @@ fn ln_sin_over(a: f64) -> Result<(f64, f64), SiError> {
         dterm = term * (2.0 * (m + 1.0)) / a;
         m += 1.0;
     }
-    let sine = a.sin();
+    let sine = rgsafemath_core::sin_certified(a);
     if sine == 0.0 {
         return Err(SiError::value(
             "a negative curvature sat on a Matsubara node",
@@ -271,7 +269,10 @@ fn ln_sin_over(a: f64) -> Result<(f64, f64), SiError> {
             "a negative curvature sat on a Matsubara node",
         ));
     }
-    finite_pair(ratio.abs().ln(), a.cos() / sine - 1.0 / a)
+    finite_pair(
+        rgsafemath_core::ln_certified(ratio.abs()),
+        rgsafemath_core::cos_certified(a) / sine - 1.0 / a,
+    )
 }
 
 fn bead_primed<P: Pes>(
@@ -320,7 +321,7 @@ fn cancelled_kept(eigenvalues: &[f64], removed: &[f64], alpha: f64) -> Result<f6
         if ratio == 0.0 || !ratio.is_finite() {
             return Err(SiError::value("kept mode cancelled the shift"));
         }
-        back += ratio.abs().ln();
+        back += rgsafemath_core::ln_certified(ratio.abs());
     }
     Ok(shifted - back)
 }
@@ -352,6 +353,7 @@ fn potential_product<P: Pes>(
     pes: &mut P,
 ) -> Result<Vec<f64>, SiError> {
     let mut out = vec![0.0; nq * d];
+    pes.expect_products(&mut rows(path, direction, d));
     for bead in 0..nq {
         let geometry = &path[bead * d..(bead + 1) * d];
         let step = &direction[bead * d..(bead + 1) * d];
@@ -538,7 +540,7 @@ mod tests {
         let nq = 8usize;
         let masses = [1.0, 1.0];
         let mut pes = AlongPosition;
-        let got = mean_spectrum(&coeff, k, beta, &masses, &mut pes, nq).expect("spectrum");
+        let (got, _) = mean_spectrum(&coeff, k, beta, &masses, &mut pes, nq).expect("spectrum");
         let tau: Vec<f64> = (0..nq).map(|i| i as f64 * beta / nq as f64).collect();
         let path = cosine_path(&coeff, k, d, beta, &tau);
         let mut average = vec![0.0; d];

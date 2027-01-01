@@ -163,10 +163,10 @@ c
       CALL EUNITZERO
       IF(NDER.NE.0) THEN
 c
-c 0.0201723 conversion factor from 10(5)j/mol/A to hartrees/bohr
+c 0.0201723416 = 0.03812*0.52918, from 10(5)j/mol/A to hartrees/bohr
 c
          do i=1,18
-            DEGSDR(i)=pdot(i)*0.0201723d0
+            DEGSDR(i)=pdot(i)*0.0201723416d0
          enddo
          CALL RTOCART
          CALL DEDCOU

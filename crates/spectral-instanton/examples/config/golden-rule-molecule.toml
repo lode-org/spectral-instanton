@@ -1,0 +1,19 @@
+schema_version = 1
+temperatures = [600.0]
+
+[system]
+name = "model of a pyramid that loses one of three hydrogen atoms"
+
+[model]
+kind = "molecule"
+masses_amu = [14.003074, 1.00782503, 1.00782503, 1.00782503]
+coupling_cm1 = 10.0
+
+[model.surfaces]
+kind = "quadratic"
+minimum = "../../testdata/model_pyramid_minimum.json"
+reactant = "../../testdata/model_pyramid_reactant.json"
+product = "../../testdata/model_pyramid_product.json"
+
+[output]
+format = "json"

@@ -1,0 +1,19 @@
+schema_version = 1
+temperatures = [300.0, 200.0]
+
+[system]
+name = "carbon atom that leaves its well through a third state"
+
+[model]
+kind = "bridge"
+masses_amu = [12.0]
+
+[model.states]
+kind = "polynomial"
+file = "../../testdata/model_well_bridge_and_line.json"
+reactant = "bound"
+bridge = "ion pair"
+product = "repulsive"
+
+[output]
+format = "json"

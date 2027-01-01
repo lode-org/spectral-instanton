@@ -2,6 +2,9 @@
 //!
 //! Every suite writes one JSON file with the numbers that it computed.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -14,7 +17,9 @@ mod molecular;
 mod orca;
 mod output;
 mod predissociation;
+mod published;
 mod surfaces;
+mod symmetry;
 
 type BenchError = Box<dyn std::error::Error + Send + Sync>;
 

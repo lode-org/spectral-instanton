@@ -27,6 +27,9 @@
 //! Gamma2 certificate. Those modes no longer print a per-temperature Gamma2
 //! JSON record and do not add the diagnostic to a rate. A multi-temperature
 //! run exits 2 at the first Wick diagnostic.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 #[path = "common/cpmd.rs"]
 mod cpmd;
 #[path = "common/refine.rs"]
@@ -49,14 +52,13 @@ use spectral_instanton::{
         active_curvature_refine, certify_production_saddle, enforce_monotonic_instanton_policy,
         ln_kappa_from_ts_product, probe_displacement_bohr, reactant_log_2sinh,
         reactant_rigid_count, spectrum_log_2sinh, verified_hill_ratio, CrystalFrame, CrystalLayout,
-        DftPes, HillVerifyOrbit, TA_H_DIFFUSION_FACTOR_CM2,
+        DftPes, HillVerifyOrbit, VerifiedHill, TA_H_DIFFUSION_FACTOR_CM2,
     },
     dealias_m, fluctuation_nq, hill_grid, imaginary_mode, kinetic_integrals, potential_integral,
-    production_prefactor_with_limit, set_amplitude_bracket, set_amplitude_root, solve_orbit,
-    surrogate_orbit, thermal_phase, vibrational_spectrum, AmplitudeRoot, CallCounter, CbePes,
-    ColdGridMap, ColdOptions, ColdSystem, CoupledWell, GpCurvaturePes, HillPolicy, Instanton,
-    OrbitFrame, OrbitSeed, Pes, PesDeriv, Phase, PrefactorLimit, ProductionPrefactor, SiError,
-    KB_DEFAULT,
+    production_prefactor_with_limit, solve_orbit_with, surrogate_orbit, thermal_phase,
+    vibrational_spectrum, AmplitudeRoot, CallCounter, CbePes, ColdGridMap, ColdOptions, ColdSystem,
+    CoupledWell, GpCurvaturePes, HillPolicy, Instanton, OrbitFrame, OrbitOptions, OrbitSeed, Pes,
+    PesDeriv, Phase, PrefactorLimit, ProductionPrefactor, SiError, KB_DEFAULT,
 };
 
 fn arg(name: &str) -> Option<String> {
@@ -787,32 +789,17 @@ fn ladder_prefactor<P: Pes>(
     production_prefactor_with_limit(coeff, k_count, beta, masses, &mut *surface, n_remove, limit)
 }
 
-/// Rigid motion of the host frame, and the `--nq-max` node ceiling.
+/// Rigid motion of the host frame, the `--nq-max` node ceiling, and the rungs.
 struct LadderSettings {
     motion: spectral_instanton::ExternalMotion,
     limit: PrefactorLimit,
+    samples: usize,
+    /// Kelvin, in the order of the climb.
+    temperatures: Vec<f64>,
 }
 
-/// CPMD temperature ladder. Curvature is `Pes::directional` on the surrogate.
-///
-/// `GpCurvaturePes` takes that derivative from `gpridge_directional`. This
-/// function calls the trait, so that module is the one line in the impl.
-fn surrogate_ladder<P: Pes + 'static>(
-    mut pes: P,
-    x_ts: &[f64],
-    masses: &[f64],
-    energy: f64,
-    mode: &[f64],
-    out: &Path,
-    settings: LadderSettings,
-) -> Result<(), SiError> {
-    use spectral_instanton::{
-        action_tolerance, bracket_amplitude, initial_coefficients, OrbitMethod, RgpotGate,
-        TemperatureClimb, COSINE_LIMIT, KB_DEFAULT,
-    };
-    use std::sync::atomic::Ordering;
-    use std::sync::{Arc, Mutex};
-    let LadderSettings { motion, limit } = settings;
+/// `--samples` and `--temperatures`.
+fn ladder_rungs() -> Result<(usize, Vec<f64>), SiError> {
     let samples: usize = match arg("--samples") {
         Some(text) => text
             .parse()
@@ -843,6 +830,57 @@ fn surrogate_ladder<P: Pes + 'static>(
         }
         None => return Err(SiError::runtime("--temperatures is required")),
     };
+    Ok((samples, temperatures))
+}
+
+/// Names the temperature of a rung that was refused. The error itself is
+/// returned unchanged, because the caller decides on the exit by its type.
+fn at_rung<T>(temperature: f64, rung: Result<T, SiError>) -> Result<T, SiError> {
+    rung.inspect_err(|err| eprintln!("stopped at {temperature} K: {err}"))
+}
+
+/// A refused index is an answer about the orbit and not a fault of the program.
+fn exit_on_index<T>(result: Result<T, SiError>) -> Result<T, SiError> {
+    if matches!(result, Err(SiError::Index { .. })) {
+        std::process::exit(2);
+    }
+    result
+}
+
+fn write_ladder(out: &Path, rows: &[String]) -> Result<(), SiError> {
+    fs::write(
+        out.join("ladder.json"),
+        format!("[\n{}\n]\n", rows.join(",\n")),
+    )
+    .map_err(|err| SiError::runtime(format!("write ladder: {err}")))
+}
+
+/// CPMD temperature ladder. Curvature is `Pes::directional` on the surrogate.
+///
+/// `GpCurvaturePes` takes that derivative from `gpridge_directional`. This
+/// function calls the trait, so that module is the one line in the impl.
+fn surrogate_ladder<P: Pes + 'static>(
+    mut pes: P,
+    x_ts: &[f64],
+    masses: &[f64],
+    energy: f64,
+    mode: &[f64],
+    out: &Path,
+    settings: LadderSettings,
+    options: &OrbitOptions,
+) -> Result<(), SiError> {
+    use spectral_instanton::{
+        action_tolerance, bracket_amplitude, initial_coefficients, OrbitMethod, RgpotGate,
+        TemperatureClimb, COSINE_LIMIT, KB_DEFAULT,
+    };
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+    let LadderSettings {
+        motion,
+        limit,
+        samples,
+        temperatures,
+    } = settings;
     if mode.len() != x_ts.len() || mode.is_empty() {
         return Err(SiError::runtime(
             "the saddle mode does not match the saddle",
@@ -860,10 +898,11 @@ fn surrogate_ladder<P: Pes + 'static>(
     }
     let shared = Arc::new(Mutex::new(SerialSurface(pes)));
     let started = std::time::Instant::now();
-    let mut rows = String::from("[\n");
+    let mut rows: Vec<String> = Vec::new();
+    // The file of an earlier run in this directory is not of this ladder.
+    write_ladder(out, &rows)?;
     // The phase mode is bordered explicitly.
     let n_remove = 1usize;
-    let mut row_n = 0usize;
     for sample in 0..samples {
         let eval = Arc::clone(&shared);
         let mut gate = RgpotGate::new(move |x: &[f64]| {
@@ -902,9 +941,11 @@ fn surrogate_ladder<P: Pes + 'static>(
             &mut gate,
             &mut counter,
             action_tolerance(),
+            options,
         )?;
         let coeff = initial_coefficients(x_ts, mode, amplitude, 2);
         let mut climb = TemperatureClimb::new(gate, masses, motion, energy, coeff, 2, mode);
+        climb.set_rigid_generators(options.rigid_generators);
         climb.set_method(OrbitMethod::Newton);
         climb.set_saddle(x_ts);
         climb.polish_here(beta0)?;
@@ -952,12 +993,8 @@ fn surrogate_ladder<P: Pes + 'static>(
                           label: f64|
          -> Result<(), SiError> {
             let produced = settle(climb, beta, label)?;
-            if row_n > 0 {
-                rows.push_str(",\n");
-            }
-            row_n += 1;
             let hvp = climb.product_calls()?;
-            rows.push_str(&format!(
+            rows.push(format!(
                 "{{\"sample\":{sample},\"temperature_K\":{label},\"ln_det\":{:.8e},\"bar\":{:.8e},\"products\":{},\"nodes\":{},\"wall_s\":{:.6},\"forces\":{},\"hvp\":{hvp}}}",
                 produced.log_det,
                 produced.bar,
@@ -966,30 +1003,27 @@ fn surrogate_ladder<P: Pes + 'static>(
                 started.elapsed().as_secs_f64(),
                 climb.calls()
             ));
+            // After every rung, so that a later refusal keeps the earlier ones.
+            write_ladder(out, &rows)?;
             eprintln!(
                 "{label} K ln det {:.8e} bar {:.3e} products {} nodes {}",
                 produced.log_det, produced.bar, produced.products, produced.nodes
             );
             Ok(())
         };
-        scored(&mut climb, beta0, temperatures[0])?;
-        if temperatures.len() > 1 {
-            climb.restore(&at_four);
-            let beta = 1.0 / (KB_DEFAULT * temperatures[1]);
-            climb.continue_beta(beta)?;
-            climb.at_beta(beta)?;
-            scored(&mut climb, beta, temperatures[1])?;
-        }
-        for temperature in temperatures.iter().skip(2) {
+        at_rung(temperatures[0], scored(&mut climb, beta0, temperatures[0]))?;
+        for (rung, &temperature) in temperatures.iter().enumerate().skip(1) {
+            if rung == 1 {
+                climb.restore(&at_four);
+            }
             let beta = 1.0 / (KB_DEFAULT * temperature);
-            climb.continue_beta(beta)?;
-            climb.at_beta(beta)?;
-            scored(&mut climb, beta, *temperature)?;
+            let done = climb
+                .continue_beta(beta)
+                .and_then(|_| climb.at_beta(beta))
+                .and_then(|_| scored(&mut climb, beta, temperature));
+            at_rung(temperature, done)?;
         }
     }
-    rows.push_str("\n]\n");
-    fs::write(out.join("ladder.json"), rows)
-        .map_err(|err| SiError::runtime(format!("write ladder: {err}")))?;
     eprintln!(
         "host wall_s {:.3} samples {samples}",
         started.elapsed().as_secs_f64()
@@ -1061,6 +1095,17 @@ fn shared_cbe_climb(
     });
     let (gate, mode, _) = lowest_mode(gate, &x_ts)?;
     let (mut gate, index) = saddle_index(gate, &x_ts)?;
+    if index.unresolved > 0 {
+        eprintln!(
+            "warning: the saddle has {} negative modes and {} modes whose sign the noise of the forces leaves open",
+            index.negative, index.unresolved
+        );
+    } else if !index.is_first_order() {
+        eprintln!(
+            "warning: the saddle has {} negative modes, not 1",
+            index.negative
+        );
+    }
     let rayleigh = match index.values.first() {
         Some(value) => *value,
         None => return Err(SiError::runtime("the saddle Lanczos spectrum is empty")),
@@ -1077,6 +1122,7 @@ fn shared_cbe_climb(
         &mut gate,
         &mut counter,
         action_tolerance(),
+        &OrbitOptions::default(),
     )?;
     let coeff = initial_coefficients(&x_ts, &mode, amplitude, 2);
     let mut climb = TemperatureClimb::new(
@@ -1141,16 +1187,16 @@ fn shared_cbe_climb(
             climb.double_and_polish(beta)?;
         }
     };
-    report(&mut climb, beta_150, "150 K")?;
+    at_rung(150.0, report(&mut climb, beta_150, "150 K"))?;
     climb.restore(&at_four);
-    let beta_100 = 1.0 / (KB_DEFAULT * 100.0);
-    climb.continue_beta(beta_100)?;
-    climb.at_beta(beta_100)?;
-    report(&mut climb, beta_100, "100 K")?;
-    let beta_75 = 1.0 / (KB_DEFAULT * 75.0);
-    climb.continue_beta(beta_75)?;
-    climb.at_beta(beta_75)?;
-    report(&mut climb, beta_75, "75 K")?;
+    for temperature in [100.0, 75.0] {
+        let beta = 1.0 / (KB_DEFAULT * temperature);
+        let done = climb
+            .continue_beta(beta)
+            .and_then(|_| climb.at_beta(beta))
+            .and_then(|_| report(&mut climb, beta, &format!("{temperature} K")));
+        at_rung(temperature, done)?;
+    }
     let hvp = climb.product_calls()?;
     eprintln!(
         "host wall_s {:.3} forces {} hvp {}",
@@ -1698,7 +1744,7 @@ fn diffusion_cm2_s_from_ln_k_s(ln_k_s: f64) -> Result<f64, SiError> {
     if !ln_k_s.is_finite() {
         return Err(SiError::NonFiniteCurvature);
     }
-    let diff_cm2_s = TA_H_DIFFUSION_FACTOR_CM2 * ln_k_s.exp();
+    let diff_cm2_s = TA_H_DIFFUSION_FACTOR_CM2 * rgsafemath_core::exp_certified(ln_k_s);
     if !diff_cm2_s.is_finite() {
         return Err(SiError::NonFiniteCurvature);
     }
@@ -1895,6 +1941,8 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             },
         )?;
         pes.set_full_gradient_hook(|oracle, x| oracle.full_gradient_for(x));
+        let (major, minor) = pes.abi_version()?;
+        let gpridge_abi = format!("{major}.{minor}");
 
         let mut init_full_g = Vec::with_capacity(5 * layout.n_total_dof());
         for i in 0..5 {
@@ -2006,10 +2054,11 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 hvp_total = hvp_total
                     .checked_add(products)
                     .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
-                let ln_k_qtst = -(2.0 * std::f64::consts::PI * beta).ln() + log_2sinh_r
+                let ln_k_qtst = -rgsafemath_core::ln_certified(2.0 * std::f64::consts::PI * beta)
+                    + log_2sinh_r
                     - log_2sinh_ts
                     - beta * barrier_ha;
-                let ln_k_s = ln_k_qtst - AU_TIME_S.ln();
+                let ln_k_s = ln_k_qtst - rgsafemath_core::ln_certified(AU_TIME_S);
                 let diff_cm2_s = diffusion_cm2_s_from_ln_k_s(ln_k_s)?;
                 let dft_total = pes.oracle().calls();
                 let dft_delta = dft_total - dft_before;
@@ -2018,7 +2067,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 }
                 row_count += 1;
                 rows_json.push_str(&format!(
-                    "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"1.12\",\"temperature_K\":{temp},\"regime\":\"qtst\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"ln_k_qtst_s\":{ln_k_s:.9},\"ln_kappa\":0.0,\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0}}",
+                    "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"regime\":\"qtst\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"ln_k_qtst_s\":{ln_k_s:.9},\"ln_kappa\":0.0,\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0}}",
                     barrier_ha / HARTREE_PER_EV,
                     t_start.elapsed().as_secs_f64(),
                     started.elapsed().as_secs_f64(),
@@ -2043,7 +2092,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                     beta_from: *beta_prev,
                 },
             };
-            let initial_inst = solve_orbit(
+            let initial_inst = solve_orbit_with(
                 &surr_seed,
                 &OrbitFrame {
                     masses: &masses,
@@ -2054,6 +2103,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 &mut pes,
                 &mut counter,
                 action_tolerance(),
+                &OrbitOptions::default(),
             )?;
             let seed_orbit = OrbitSeed::Orbit {
                 coeff: &initial_inst.coeff,
@@ -2069,6 +2119,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 &mut counter,
                 tol,
                 surrogate_passes,
+                &OrbitOptions::default(),
                 |pass, orbit, res| {
                     eprintln!(
                         "Ta+H {temp} K pass {pass}: k={} true_res={res:.3e} tol={tol:.3e}",
@@ -2081,7 +2132,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             } else {
                 pes.set_freeze_learning(true);
                 pes.set_phase(Phase::Orbit);
-                let direct_res = solve_orbit(
+                let direct_res = solve_orbit_with(
                     &OrbitSeed::Orbit {
                         coeff: &inst.coeff,
                         k: inst.k_count,
@@ -2095,6 +2146,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                     &mut pes,
                     &mut counter,
                     tol,
+                    &OrbitOptions::default(),
                 );
                 pes.set_freeze_learning(false);
                 direct_res?
@@ -2141,7 +2193,8 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             hvp_total = hvp_total
                 .checked_add(products)
                 .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
-            let ln_k_qtst = -(2.0 * std::f64::consts::PI * beta).ln() + log_2sinh_r
+            let ln_k_qtst = -rgsafemath_core::ln_certified(2.0 * std::f64::consts::PI * beta)
+                + log_2sinh_r
                 - log_2sinh_ts
                 - beta * barrier_ha;
 
@@ -2152,6 +2205,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             let hill_verify_tol = action_tolerance() + noise_floor;
             let hill_orbit = HillVerifyOrbit {
                 coeff: &final_inst.coeff,
+                correction: &final_inst.correction,
                 k_count: k,
                 beta,
                 masses: &masses,
@@ -2159,11 +2213,21 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 tol: hill_verify_tol,
                 motion,
             };
-            let (ratio, hill_hvps, hill_nodes, hill_grid_gap) =
-                verified_hill_ratio(&mut pes, &hill_orbit, &mut counter)?;
+            let VerifiedHill {
+                ratio,
+                products: hill_hvps,
+                nodes: hill_nodes,
+                grid_gap: hill_grid_gap,
+                orbit_response,
+                ..
+            } = verified_hill_ratio(&mut pes, &hill_orbit, &mut counter)?;
             // `spec_ts` is the spectrum taken before orbit training. The
             // published bar includes that product's shift against the surface
-            // Hill just used.
+            // Hill just used, and what the residual of the orbit that was
+            // kept does to the action, the determinant and the phase.
+            let orbit_charge = final_inst
+                .action_change
+                .map(|change| change.abs() + orbit_response.charge());
             let (certification, published) = certify_production_saddle(
                 hill_grid_gap,
                 hill_verify_tol,
@@ -2172,6 +2236,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 beta,
                 &spec_ts.eigenvalues,
                 &spec_ts_live.eigenvalues,
+                orbit_charge,
             )?;
             pes.set_freeze_learning(false);
             let accepted = certification.accepted();
@@ -2190,7 +2255,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             let phase = thermal_phase(b_int)?;
             let ln_kappa = ln_kappa_from_ts_product(ratio.raw, phase, log_2sinh_ts, action)?;
             let ln_k_au = ln_k_qtst + ln_kappa;
-            let ln_k_s = ln_k_au - AU_TIME_S.ln();
+            let ln_k_s = ln_k_au - rgsafemath_core::ln_certified(AU_TIME_S);
             if !action.is_finite()
                 || !phase.is_finite()
                 || !ln_kappa.is_finite()
@@ -2241,11 +2306,11 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             }
             row_count += 1;
             rows_json.push_str(&format!(
-                "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"1.12\",\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"regime\":\"instanton\",\"rate_policy\":\"empirical_non_increasing_cooling\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"cosines\":{k},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"ln_k_qtst_s\":{:.9},\"ln_kappa\":{ln_kappa:.9},\"action\":{action:.9},\"ln_det\":{:.9},\"hill_bar\":{published:.3e},\"hill_third_order\":{:.3e},\"phase\":{phase:.9},\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0,\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}",
+                "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"regime\":\"instanton\",\"rate_policy\":\"empirical_non_increasing_cooling\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"cosines\":{k},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"ln_k_qtst_s\":{:.9},\"ln_kappa\":{ln_kappa:.9},\"action\":{action:.9},\"ln_det\":{:.9},\"hill_bar\":{published:.3e},\"hill_third_order\":{:.3e},\"phase\":{phase:.9},\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0,\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}",
                 barrier_ha / HARTREE_PER_EV,
                 ratio.modes,
                 ratio.n_negative_kept,
-                ln_k_qtst - AU_TIME_S.ln(),
+                ln_k_qtst - rgsafemath_core::ln_certified(AU_TIME_S),
                 ratio.raw,
                 ratio.third_order.abs(),
                 t_start.elapsed().as_secs_f64(),
@@ -2567,13 +2632,14 @@ fn main() -> Result<(), SiError> {
     }
     if let Some(cbe) = arg("--cbe") {
         let saddle = arg("--saddle").expect("--saddle is required");
-        match shared_cbe_climb(
+        match exit_on_index(shared_cbe_climb(
             Path::new(&cbe),
             Path::new(&saddle),
             PrefactorLimit {
                 nodes_ceiling: hill_nodes_ceiling,
+                ..PrefactorLimit::default()
             },
-        ) {
+        )) {
             Ok(()) => return Ok(()),
             Err(err @ SiError::GridCeiling { .. }) => {
                 eprintln!("{err}");
@@ -2608,8 +2674,8 @@ fn main() -> Result<(), SiError> {
     // larger of that floor and the analytic tolerance.
     let gradient_noise = parse_gradient_noise(arg("--gradient-noise").as_deref(), 2.0e-5)?;
     let hill_modes = arg("--hill-modes");
-    // Optional replacement for the process ln κ target, used by the Hill
-    // prefactor below. Absent, the analytic target stays in force.
+    // Optional tolerance of the log-determinant of the Hill prefactor below.
+    // Absent, its grid refines down to the rounding.
     let hill_tol: Option<f64> = match arg("--hill-tol") {
         Some(raw) => Some(
             raw.parse::<f64>()
@@ -2619,9 +2685,14 @@ fn main() -> Result<(), SiError> {
     };
     let nq_max = arg("--nq-max");
     // Every slope of the amplitude bracket is one CPMD batch: take the secant root.
-    if !std::env::args().any(|a| a == "--bisection") {
-        set_amplitude_root(AmplitudeRoot::Secant);
-    }
+    let mut orbit_options = OrbitOptions {
+        amplitude_root: if std::env::args().any(|a| a == "--bisection") {
+            AmplitudeRoot::Bisection
+        } else {
+            AmplitudeRoot::Secant
+        },
+        ..OrbitOptions::default()
+    };
     // A bracket measured by an earlier host on this saddle: lo,slope_lo,hi,slope_hi.
     if let Some(b) = arg("--amplitude-bracket") {
         let v: Vec<f64> = b
@@ -2637,7 +2708,7 @@ fn main() -> Result<(), SiError> {
             4,
             "--amplitude-bracket takes lo,slope_lo,hi,slope_hi"
         );
-        set_amplitude_bracket(Some((v[0], v[1], v[2], v[3])));
+        orbit_options.amplitude_bracket = Some((v[0], v[1], v[2], v[3]));
     }
 
     let frame = con_or_exit(read_con(&saddle_path));
@@ -2851,19 +2922,32 @@ fn main() -> Result<(), SiError> {
         cfg.jitter_sigma2 = gp_jitter;
     })
     .expect("gpridge curvature");
-    // The ladder returns from this process. The rigid-generator opt-out has
-    // to be in place before that return; the frame below is what the ladder
-    // projects, and the flag only turns that projection off.
-    spectral_instanton::set_rigid_generators(std::env::args().any(|a| a == "--rigid-generators"));
+    // The ladder returns from this process. The frame below is what it
+    // projects, and the flag turns that projection on.
+    orbit_options.rigid_generators = std::env::args().any(|a| a == "--rigid-generators");
     let motion = cell_frame(&frame).unwrap_or_else(|err| panic!("cpmd frame: {err}"));
     if std::env::args().any(|flag| flag == "--ladder") {
+        let (samples, temperatures) =
+            ladder_rungs().unwrap_or_else(|err| panic!("cpmd ladder: {err}"));
         let settings = LadderSettings {
             motion,
             limit: PrefactorLimit {
                 nodes_ceiling: hill_nodes_ceiling,
+                ..PrefactorLimit::default()
             },
+            samples,
+            temperatures,
         };
-        if let Err(err) = surrogate_ladder(pes, &x_ts, &masses, e_ts, &mode, &out, settings) {
+        if let Err(err) = exit_on_index(surrogate_ladder(
+            pes,
+            &x_ts,
+            &masses,
+            e_ts,
+            &mode,
+            &out,
+            settings,
+            &orbit_options,
+        )) {
             panic!("cpmd ladder: {err}");
         }
         return Ok(());
@@ -2937,9 +3021,7 @@ fn main() -> Result<(), SiError> {
         .unwrap_or(8);
     let direct = std::env::args().any(|a| a == "--direct");
     if let Some(r) = arg("--surrogate-stall-ratio") {
-        spectral_instanton::set_surrogate_stall_ratio(
-            r.parse().expect("--surrogate-stall-ratio X"),
-        );
+        orbit_options.stall_ratio = r.parse().expect("--surrogate-stall-ratio X");
     }
     let seed_final = std::env::args().any(|a| a == "--seed-final");
     let found: Result<Instanton, SiError> = if seed_final {
@@ -2949,16 +3031,7 @@ fn main() -> Result<(), SiError> {
                 eprintln!(
                     "seed taken as the converged orbit: {k} cosines, index 1 from the earlier host"
                 );
-                Ok(Instanton {
-                    coeff: c.clone(),
-                    tangent: vec![0.0; c.len()],
-                    correction: vec![0.0; c.len()],
-                    k_count: *k,
-                    n_dof: d,
-                    index: 1,
-                    from_saddle: false,
-                    newton: Vec::new(),
-                })
+                Instanton::from_converged(c.clone(), *k, d, 1)
             }
             None => Err(SiError::value(
                 "--seed-final needs --seed-coeff and --seed-k",
@@ -2967,7 +3040,7 @@ fn main() -> Result<(), SiError> {
     } else if direct {
         // Every residual on the true surface, the Jacobian from the surrogate.
         pes.set_phase(Phase::Orbit);
-        solve_orbit(
+        solve_orbit_with(
             &orbit_seed,
             &OrbitFrame {
                 masses: &masses,
@@ -2978,6 +3051,7 @@ fn main() -> Result<(), SiError> {
             &mut pes,
             &mut counter,
             tol,
+            &orbit_options,
         )
     } else {
         // Surrogate loop: the orbit is solved on the fitted surface, where a
@@ -2994,6 +3068,7 @@ fn main() -> Result<(), SiError> {
             &mut counter,
             tol,
             passes,
+            &orbit_options,
             |pass, inst, _gmax| {
                 save_f64_or_exit(
                     &out_dir.join(format!("orbit_pass{pass}_coeff_bohr.f64")),
@@ -3013,7 +3088,7 @@ fn main() -> Result<(), SiError> {
                 inst.k_count
             );
             pes.set_phase(Phase::Orbit);
-            solve_orbit(
+            solve_orbit_with(
                 &OrbitSeed::Orbit {
                     coeff: &inst.coeff,
                     k: inst.k_count,
@@ -3027,6 +3102,7 @@ fn main() -> Result<(), SiError> {
                 &mut pes,
                 &mut counter,
                 tol,
+                &orbit_options,
             )
         })
     };
@@ -3081,9 +3157,6 @@ fn main() -> Result<(), SiError> {
     // Fixed-environment score: phase mode only, 2 sinh over the stable saddle modes.
     // ln kappa takes the adaptively certified full Hill prefactor.
     pes.set_phase(Phase::Hill);
-    if let Some(hill_tol) = hill_tol {
-        spectral_instanton::set_ln_kappa_target(Some(hill_tol))?;
-    }
     let (n_remove, nq) = cpmd_hill_controls(k, hill_modes.as_deref(), nq_max.as_deref())?;
     let produced = match production_prefactor_with_limit(
         &inst.coeff,
@@ -3094,6 +3167,7 @@ fn main() -> Result<(), SiError> {
         n_remove,
         PrefactorLimit {
             nodes_ceiling: hill_nodes_ceiling,
+            tolerance: hill_tol,
         },
     ) {
         Ok(produced) => produced,
@@ -3170,8 +3244,10 @@ fn main() -> Result<(), SiError> {
             .sum::<Result<f64, SiError>>()?;
         let barrier = e_ts - e_r;
         // k_QTST = (1/2 pi beta) * prod_R 2sinh / prod_TS' 2sinh * exp(-beta dV), hbar = 1.
-        let ln_k_qtst =
-            -(2.0 * std::f64::consts::PI * beta).ln() + log_2sinh_r - log_2sinh - beta * barrier;
+        let ln_k_qtst = -rgsafemath_core::ln_certified(2.0 * std::f64::consts::PI * beta)
+            + log_2sinh_r
+            - log_2sinh
+            - beta * barrier;
         let ln_k = ln_k_qtst + log_kappa;
         rate_rows.push(("reactant_energy_ha", format!("{e_r:.12}")));
         rate_rows.push(("reactant_gmax_ev_a", format!("{gmax_r:.3e}")));
@@ -3182,12 +3258,21 @@ fn main() -> Result<(), SiError> {
         rate_rows.push(("ln_k_au", format!("{ln_k:.9}")));
         rate_rows.push((
             "k_qtst_per_s",
-            format!("{:.6e}", ln_k_qtst.exp() / AU_TIME_S),
+            format!(
+                "{:.6e}",
+                rgsafemath_core::exp_certified(ln_k_qtst) / AU_TIME_S
+            ),
         ));
-        rate_rows.push(("k_per_s", format!("{:.6e}", ln_k.exp() / AU_TIME_S)));
+        rate_rows.push((
+            "k_per_s",
+            format!("{:.6e}", rgsafemath_core::exp_certified(ln_k) / AU_TIME_S),
+        ));
         rate_rows.push((
             "log10_k_per_s",
-            format!("{:.4}", (ln_k - AU_TIME_S.ln()) / std::f64::consts::LN_10),
+            format!(
+                "{:.4}",
+                (ln_k - rgsafemath_core::ln_certified(AU_TIME_S)) / std::f64::consts::LN_10
+            ),
         ));
     }
     let stats = pes.stats;
@@ -3209,7 +3294,10 @@ fn main() -> Result<(), SiError> {
         ("phase", format!("{phase:.9}")),
         ("log_2sinh_ts", format!("{log_2sinh:.9}")),
         ("ln_kappa", format!("{log_kappa:.9}")),
-        ("kappa", format!("{:.9e}", log_kappa.exp())),
+        (
+            "kappa",
+            format!("{:.9e}", rgsafemath_core::exp_certified(log_kappa)),
+        ),
         ("solver_energy_calls", format!("{}", counter.energy)),
         ("solver_gradient_calls", format!("{}", counter.gradient)),
         ("solver_hessian_calls", format!("{}", counter.hessian)),
@@ -3236,8 +3324,106 @@ fn main() -> Result<(), SiError> {
 #[cfg(test)]
 mod ladder_ceiling_tests {
     use super::*;
-    use spectral_instanton::solved_coupled_orbit;
+    use spectral_instanton::{solved_coupled_orbit, DirectionalProduct, PesDeriv};
     use std::sync::Mutex;
+
+    /// `v (1 - x²)² + (rest - bend x²) y² / 2`. The saddle has one unstable
+    /// mode, and an orbit that spends its time at a large `x` has two.
+    struct Widening {
+        v: f64,
+        rest: f64,
+        bend: f64,
+    }
+
+    impl Widening {
+        fn hessian(&self, q: &[f64]) -> [f64; 4] {
+            let (x, y) = (q[0], q[1]);
+            let mixed = -2.0 * self.bend * x * y;
+            [
+                self.v * (12.0 * x * x - 4.0) - self.bend * y * y,
+                mixed,
+                mixed,
+                self.rest - self.bend * x * x,
+            ]
+        }
+    }
+
+    impl Pes for Widening {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, _: u8) -> PesDeriv {
+            let (mut energy, mut gradient, mut hessian) = (vec![], vec![], vec![]);
+            for q in xs.chunks_exact(d).take(n) {
+                let (x, y) = (q[0], q[1]);
+                let gap = 1.0 - x * x;
+                let across = self.rest - self.bend * x * x;
+                energy.push(self.v * gap * gap + 0.5 * across * y * y);
+                gradient.extend([-4.0 * self.v * x * gap - self.bend * x * y * y, across * y]);
+                hessian.extend(self.hessian(q));
+            }
+            PesDeriv {
+                energy,
+                gradient: Some(gradient),
+                hessian: Some(hessian),
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let h = self.hessian(x);
+            let value = vec![h[0] * v[0] + h[1] * v[1], h[2] * v[0] + h[3] * v[1]];
+            let scale = h.iter().fold(0.0f64, |most, item| most.max(item.abs()));
+            Ok(DirectionalProduct::quadratic(value, 8, scale))
+        }
+    }
+
+    #[test]
+    fn a_rung_with_a_second_unstable_mode_is_refused_and_the_rungs_before_it_stay() {
+        let mass = 1836.0;
+        let crossover = 1.0 / (KB_DEFAULT * 200.0);
+        let barrier = 2.0 * std::f64::consts::PI / crossover;
+        let v = mass * barrier * barrier / 4.0;
+        let rest = 0.02 * mass * barrier * barrier;
+        let surface = Widening {
+            v,
+            rest,
+            bend: 3.0 * rest,
+        };
+        let out = std::env::temp_dir().join(format!("ladder-rungs-{}", std::process::id()));
+        fs::create_dir_all(&out).expect("output directory");
+        fs::write(out.join("ladder.json"), "an earlier run").expect("stale file");
+        let refused = surrogate_ladder(
+            surface,
+            &[0.0; 2],
+            &[mass; 2],
+            v,
+            &[1.0, 0.0],
+            &out,
+            LadderSettings {
+                motion: spectral_instanton::ExternalMotion::None,
+                limit: PrefactorLimit::default(),
+                samples: 1,
+                temperatures: vec![180.0, 80.0],
+            },
+            &OrbitOptions::default(),
+        );
+        let text = fs::read_to_string(out.join("ladder.json")).expect("ladder.json");
+        fs::remove_dir_all(&out).expect("remove the directory");
+        assert!(
+            matches!(
+                refused,
+                Err(SiError::Index {
+                    expected: 1,
+                    found: 2,
+                    ..
+                })
+            ),
+            "{refused:?}\n{text}"
+        );
+        assert!(text.contains("\"temperature_K\":180"), "{text}");
+        assert!(!text.contains("\"temperature_K\":80"), "{text}");
+        assert!(
+            text.starts_with("[\n{") && text.ends_with("}\n]\n"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn ladder_prefactor_honours_the_nq_max_ceiling() {
@@ -3254,6 +3440,7 @@ mod ladder_ceiling_tests {
                 1,
                 PrefactorLimit {
                     nodes_ceiling: ceiling,
+                    ..PrefactorLimit::default()
                 },
             )
         };
@@ -3328,12 +3515,16 @@ mod nq_max_parse_tests {
 mod shared_cbe_tests {
     use super::*;
 
+    /// A process holds one handle on the surface at a time.
+    static CBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
         ignore = "needs the H + CH4 surface: build with --features cbe-surface"
     )]
     fn cbe_shared_continuation_survives_the_prefactor() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         shared_cbe_climb(
             &spectral_instanton::locate_cbe_library().expect("libcbe"),
@@ -3349,6 +3540,7 @@ mod shared_cbe_tests {
         ignore = "needs the H + CH4 surface: build with --features cbe-surface"
     )]
     fn cbe_nq_max_one_is_the_typed_ceiling_refusal() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let cbe = spectral_instanton::locate_cbe_library().expect("libcbe");
         let saddle = root.join("testdata/cbe_saddle_x.f64");
@@ -3357,6 +3549,7 @@ mod shared_cbe_tests {
             &saddle,
             PrefactorLimit {
                 nodes_ceiling: Some(1),
+                ..PrefactorLimit::default()
             },
         )
         .expect_err("a one-node ceiling admits no doubled grid");

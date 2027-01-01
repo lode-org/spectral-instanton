@@ -202,7 +202,7 @@ impl<const K: usize> TaylorJet<K> {
         if K == 0 {
             return Self { c: w };
         }
-        w[0] = self.c[0].exp();
+        w[0] = rgsafemath_core::exp_certified(self.c[0]);
         for k in 1..K {
             let mut sum = 0.0;
             for j in 1..=k {
@@ -221,7 +221,7 @@ impl<const K: usize> TaylorJet<K> {
         if K == 0 {
             return Self { c: w };
         }
-        w[0] = self.c[0].ln();
+        w[0] = rgsafemath_core::ln_certified(self.c[0]);
         for k in 1..K {
             let mut sum = 0.0;
             for j in 1..k {
@@ -240,7 +240,7 @@ impl<const K: usize> TaylorJet<K> {
         if K == 0 {
             return (Self { c: s }, Self { c });
         }
-        let (s0, c0) = self.c[0].sin_cos();
+        let (s0, c0) = rgsafemath_core::sincos_certified(self.c[0]);
         s[0] = s0;
         c[0] = c0;
         for k in 1..K {
@@ -275,8 +275,8 @@ impl<const K: usize> TaylorJet<K> {
         if K == 0 {
             return (Self { c: sh }, Self { c: ch });
         }
-        sh[0] = self.c[0].sinh();
-        ch[0] = self.c[0].cosh();
+        sh[0] = rgsafemath_core::sinh_certified(self.c[0]);
+        ch[0] = rgsafemath_core::cosh_certified(self.c[0]);
         for k in 1..K {
             let mut sum_sh = 0.0;
             let mut sum_ch = 0.0;
@@ -1055,14 +1055,15 @@ pub fn chirped_hill_matvec_ad<P: Pes + Clone + Send + Sync>(
                         dphi[(k, m)] = 0.0;
                     } else {
                         let kf = k as f64;
-                        phi[(k, m)] = sqrt2 * (kf * pi * u).cos();
-                        dphi[(k, m)] = -sqrt2 * kf * pi * (kf * pi * u).sin();
+                        phi[(k, m)] = sqrt2 * rgsafemath_core::cos_certified(kf * pi * u);
+                        dphi[(k, m)] =
+                            -sqrt2 * kf * pi * rgsafemath_core::sin_certified(kf * pi * u);
                     }
                 }
                 HillSector::OddDirichlet => {
                     let kf = (k + 1) as f64;
-                    phi[(k, m)] = sqrt2 * (kf * pi * u).sin();
-                    dphi[(k, m)] = sqrt2 * kf * pi * (kf * pi * u).cos();
+                    phi[(k, m)] = sqrt2 * rgsafemath_core::sin_certified(kf * pi * u);
+                    dphi[(k, m)] = sqrt2 * kf * pi * rgsafemath_core::cos_certified(kf * pi * u);
                 }
             }
         }
@@ -1179,10 +1180,12 @@ pub fn chirped_whitened_hill_matvec_ad<P: Pes + Clone + Send + Sync>(
                     if k == 0 {
                         1.0
                     } else {
-                        sqrt2 * ((k as f64) * pi * u).cos()
+                        sqrt2 * rgsafemath_core::cos_certified((k as f64) * pi * u)
                     }
                 }
-                HillSector::OddDirichlet => sqrt2 * (((k + 1) as f64) * pi * u).sin(),
+                HillSector::OddDirichlet => {
+                    sqrt2 * rgsafemath_core::sin_certified(((k + 1) as f64) * pi * u)
+                }
             };
             for l in k..n_modes {
                 let pl = match config.sector {
@@ -1190,10 +1193,12 @@ pub fn chirped_whitened_hill_matvec_ad<P: Pes + Clone + Send + Sync>(
                         if l == 0 {
                             1.0
                         } else {
-                            sqrt2 * ((l as f64) * pi * u).cos()
+                            sqrt2 * rgsafemath_core::cos_certified((l as f64) * pi * u)
                         }
                     }
-                    HillSector::OddDirichlet => sqrt2 * (((l + 1) as f64) * pi * u).sin(),
+                    HillSector::OddDirichlet => {
+                        sqrt2 * rgsafemath_core::sin_certified(((l + 1) as f64) * pi * u)
+                    }
                 };
                 g_1d[(k, l)] += w * jac * pk * pl;
             }
@@ -1322,16 +1327,16 @@ pub fn chirped_anharmonic_action_jet_ad<P: Pes>(
                     } else {
                         let kf = k as f64;
                         (
-                            sqrt2 * (kf * pi * u).cos(),
-                            -sqrt2 * kf * pi * (kf * pi * u).sin(),
+                            sqrt2 * rgsafemath_core::cos_certified(kf * pi * u),
+                            -sqrt2 * kf * pi * rgsafemath_core::sin_certified(kf * pi * u),
                         )
                     }
                 }
                 HillSector::OddDirichlet => {
                     let kf = (k + 1) as f64;
                     (
-                        sqrt2 * (kf * pi * u).sin(),
-                        sqrt2 * kf * pi * (kf * pi * u).cos(),
+                        sqrt2 * rgsafemath_core::sin_certified(kf * pi * u),
+                        sqrt2 * kf * pi * rgsafemath_core::cos_certified(kf * pi * u),
                     )
                 }
             };
@@ -1407,10 +1412,10 @@ pub fn goswami_schedule_ad_sensitivities(
     let eval_with =
         |a: TaylorJet<2>, d1: TaylorJet<2>, d2: TaylorJet<2>| -> (TaylorJet<2>, TaylorJet<2>) {
             let pi = std::f64::consts::PI;
-            let s1 = TaylorJet::<2>::constant((pi * u).sin());
-            let c1 = TaylorJet::<2>::constant((pi * u).cos());
-            let s2 = TaylorJet::<2>::constant((2.0 * pi * u).sin());
-            let c2 = TaylorJet::<2>::constant((2.0 * pi * u).cos());
+            let s1 = TaylorJet::<2>::constant(rgsafemath_core::sin_certified(pi * u));
+            let c1 = TaylorJet::<2>::constant(rgsafemath_core::cos_certified(pi * u));
+            let s2 = TaylorJet::<2>::constant(rgsafemath_core::sin_certified(2.0 * pi * u));
+            let c2 = TaylorJet::<2>::constant(rgsafemath_core::cos_certified(2.0 * pi * u));
             let u_jet = TaylorJet::<2>::constant(u);
             let one = TaylorJet::<2>::constant(1.0);
             let inv_pi = TaylorJet::<2>::constant(1.0 / pi);
@@ -1543,14 +1548,15 @@ fn assemble_unweighted_chirped_system<P: Pes>(
                         dphi[(k, m)] = 0.0;
                     } else {
                         let kf = k as f64;
-                        phi[(k, m)] = sqrt2 * (kf * pi * u).cos();
-                        dphi[(k, m)] = -sqrt2 * kf * pi * (kf * pi * u).sin();
+                        phi[(k, m)] = sqrt2 * rgsafemath_core::cos_certified(kf * pi * u);
+                        dphi[(k, m)] =
+                            -sqrt2 * kf * pi * rgsafemath_core::sin_certified(kf * pi * u);
                     }
                 }
                 HillSector::OddDirichlet => {
                     let kf = (k + 1) as f64;
-                    phi[(k, m)] = sqrt2 * (kf * pi * u).sin();
-                    dphi[(k, m)] = sqrt2 * kf * pi * (kf * pi * u).cos();
+                    phi[(k, m)] = sqrt2 * rgsafemath_core::sin_certified(kf * pi * u);
+                    dphi[(k, m)] = sqrt2 * kf * pi * rgsafemath_core::cos_certified(kf * pi * u);
                 }
             }
         }
@@ -1760,7 +1766,8 @@ pub fn chirped_instanton_implicit_mass_sensitivities<P: Pes>(
                 "singular H_S or non-positive H_{S,0} in chirped_instanton_implicit_mass_sensitivities",
             ));
         }
-        log_abs_det_ratio += evals[r].abs().ln() - evals0[r].ln();
+        log_abs_det_ratio += rgsafemath_core::ln_certified(evals[r].abs())
+            - rgsafemath_core::ln_certified(evals0[r]);
     }
     let ln_kappa_semiclassical = -2.0 * half_action - 0.5 * log_abs_det_ratio;
 
@@ -1868,10 +1875,12 @@ pub fn chirped_instanton_implicit_mass_sensitivities<P: Pes>(
                     if k == 0 {
                         1.0
                     } else {
-                        sqrt2 * ((k as f64) * pi * u).cos()
+                        sqrt2 * rgsafemath_core::cos_certified((k as f64) * pi * u)
                     }
                 }
-                HillSector::OddDirichlet => sqrt2 * (((k + 1) as f64) * pi * u).sin(),
+                HillSector::OddDirichlet => {
+                    sqrt2 * rgsafemath_core::sin_certified(((k + 1) as f64) * pi * u)
+                }
             };
         }
 

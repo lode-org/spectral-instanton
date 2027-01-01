@@ -1,0 +1,17 @@
+schema_version = 1
+temperatures = [300.0]
+strictness = "certified"
+kb_convention = "pre_codata"
+
+[system]
+name = "H + CH4 CBE"
+geometry = "../geometries/h-ch4-cbe.xyz"
+masses_amu = [1.00794, 12.0107, 1.00794, 1.00794, 1.00794, 1.00794]
+molecule = true
+
+[pes]
+kind = "potlibc"
+surface = "ch52008"
+
+[output]
+format = "json"

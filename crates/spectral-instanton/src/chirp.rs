@@ -20,8 +20,12 @@
 use crate::counter::CallCounter;
 use crate::dct;
 use crate::error::SiError;
-use crate::pes::Pes;
+use crate::linalg;
+use crate::pes::{rows, Pes};
 use crate::spectral::PI;
+
+/// Refusal of a path that does not move.
+pub(crate) const PATH_AT_REST: &str = "the orbit has no kinetic density to place the chirp";
 
 pub use gauss_jacobi_quad::MapPoint;
 
@@ -81,7 +85,7 @@ impl AmplitudeProfile {
     }
 
     fn value(self, phi: f64) -> f64 {
-        1.0 + self.coefficient * (2.0 * phi).cos()
+        1.0 + self.coefficient * rgsafemath_core::cos_certified(2.0 * phi)
     }
 
     fn measure(self, phi: f64) -> f64 {
@@ -184,8 +188,8 @@ impl ChirpMap {
         }
         let wave = k as f64;
         let angle = wave * phi;
-        let cosine = angle.cos();
-        let sine = angle.sin();
+        let cosine = rgsafemath_core::cos_certified(angle);
+        let sine = rgsafemath_core::sin_certified(angle);
         if self.amplitude.mode() != AmplitudeMode::Envelope {
             return match order {
                 0 => cosine,
@@ -195,8 +199,8 @@ impl ChirpMap {
         }
         let amplitude = self.amplitude.value(phi);
         let twice = 2.0 * phi;
-        let slope = -2.0 * self.amplitude.coefficient() * twice.sin();
-        let curvature = -4.0 * self.amplitude.coefficient() * twice.cos();
+        let slope = -2.0 * self.amplitude.coefficient() * rgsafemath_core::sin_certified(twice);
+        let curvature = -4.0 * self.amplitude.coefficient() * rgsafemath_core::cos_certified(twice);
         match order {
             0 => amplitude * cosine,
             1 => slope * cosine - amplitude * wave * sine,
@@ -495,7 +499,7 @@ pub fn kinetic_gradient(
 }
 
 /// `2 Σ_t w_t cos(kφ_t) f_t / φ̇_t`.
-fn potential_projection(
+pub(crate) fn potential_projection(
     samples: &[f64],
     k_count: usize,
     d: usize,
@@ -536,6 +540,8 @@ pub struct ChirpEval {
     pub path: Vec<f64>,
     /// `∇V` at every node of `path`, `nodes × d`.
     pub gradient: Vec<f64>,
+    /// `V` at every node of `path`.
+    pub energy: Vec<f64>,
     /// Absolute error of reporting `action`, from the one chirp boundary.
     pub action_width: f64,
 }
@@ -602,6 +608,7 @@ pub fn evaluate<P: Pes>(
         b_int,
         path,
         gradient,
+        energy: got.energy,
         action_width,
     })
 }
@@ -620,6 +627,7 @@ pub fn jacobian_matvec<P: Pes>(
     let nodes = grid.nodes();
     let dx = on_grid(v, k_count, d, grid, 0)?;
     let mut hv = vec![0.0; nodes * d];
+    pes.expect_products(&mut rows(path, &dx, d));
     for t in 0..nodes {
         let product = pes.product(&path[t * d..(t + 1) * d], &dx[t * d..(t + 1) * d])?;
         if product.len() != d {
@@ -636,7 +644,10 @@ pub fn jacobian_matvec<P: Pes>(
     Ok(out)
 }
 
-/// `J v` with the nodal products `H(x_t) δx_t` supplied by `product(t, δx_t)`.
+/// [`jacobian_matvec`] with the curvature at node `t` supplied by
+/// `product(t, δx_t)` in place of the surface. The kinetic part is the same.
+/// A product of the wrong length is [`SiError::value`]. A non-finite product,
+/// mass, direction, or image is [`SiError::NonFinite`].
 pub fn jacobian_matvec_nodal<F>(
     k_count: usize,
     masses: &[f64],
@@ -647,6 +658,11 @@ pub fn jacobian_matvec_nodal<F>(
 where
     F: FnMut(usize, &[f64]) -> Result<Vec<f64>, SiError>,
 {
+    if masses.iter().any(|mass| !mass.is_finite()) || v.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("a nodal Jacobian input"),
+        });
+    }
     let d = masses.len();
     let nodes = grid.nodes();
     let dx = on_grid(v, k_count, d, grid, 0)?;
@@ -656,12 +672,22 @@ where
         if image.len() != d {
             return Err(SiError::value("directional product length"));
         }
+        if image.iter().any(|value| !value.is_finite()) {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal curvature product"),
+            });
+        }
         hv[t * d..(t + 1) * d].copy_from_slice(&image);
     }
     let mut out = potential_projection(&hv, k_count, d, grid)?;
     let kin = kinetic_gradient(v, k_count, masses, grid)?;
     for i in 0..out.len() {
         out[i] += kin[i];
+    }
+    if out.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("a nodal Jacobian image"),
+        });
     }
     Ok(out)
 }
@@ -682,33 +708,82 @@ pub fn gram_matrices(k_count: usize, grid: &ChirpGrid) -> Result<(Vec<f64>, Vec<
         .ok_or_else(|| SiError::value("the Gram dimension overflowed"))?;
     let mut kin = vec![0.0; n];
     let mut pot = vec![0.0; n];
-    for t in 0..grid.nodes() {
-        let w = 2.0 * grid.weights[t];
-        let p = grid.phi[t];
-        let measure = grid.map.amplitude.measure(p);
-        for k in 0..k_count {
-            let (sk, ck) = if grid.map.amplitude.mode() == AmplitudeMode::None {
-                (k as f64 * (k as f64 * p).sin(), (k as f64 * p).cos())
-            } else {
-                (-basis_value(grid, k, p, 1), basis_value(grid, k, p, 0))
-            };
-            for l in 0..k_count {
-                let (sl, cl) = if grid.map.amplitude.mode() == AmplitudeMode::None {
-                    (l as f64 * (l as f64 * p).sin(), (l as f64 * p).cos())
+    let plain = grid.map.amplitude.mode() == AmplitudeMode::None;
+    sum_gram_nodes(
+        &mut kin,
+        &mut pot,
+        k_count,
+        grid.nodes(),
+        |t, slopes, values| {
+            let p = grid.phi[t];
+            for k in 0..k_count {
+                (slopes[k], values[k]) = if plain {
+                    (
+                        k as f64 * rgsafemath_core::sin_certified(k as f64 * p),
+                        rgsafemath_core::cos_certified(k as f64 * p),
+                    )
                 } else {
-                    (-basis_value(grid, l, p, 1), basis_value(grid, l, p, 0))
+                    (-basis_value(grid, k, p, 1), basis_value(grid, k, p, 0))
                 };
-                if grid.map.amplitude.mode() == AmplitudeMode::None {
-                    kin[k * k_count + l] += w * sk * sl * grid.rate[t];
-                    pot[k * k_count + l] += w * ck * cl / grid.rate[t];
-                } else {
-                    kin[k * k_count + l] += w * measure * sk * sl * grid.rate[t];
-                    pot[k * k_count + l] += w * measure * ck * cl / grid.rate[t];
-                }
             }
-        }
-    }
+            let mut weight = 2.0 * grid.weights[t];
+            if !plain {
+                weight *= grid.map.amplitude.measure(p);
+            }
+            Ok((weight, grid.rate[t]))
+        },
+    )?;
     Ok((kin, pot))
+}
+
+/// Nodes whose terms [`sum_gram_nodes`] adds in one matrix product. The basis at
+/// that many nodes is small beside the matrices once they are larger than the cache.
+const GRAM_NODE_BLOCK: usize = 128;
+
+/// Add the terms of `nodes` nodes to the lower halves of the zero `k_count` by
+/// `k_count` Gram matrices `kin` and `pot`, and mirror them.
+///
+/// `node(t, slopes, values)` writes the slopes and the values of the basis at
+/// node `t` and returns the weight and the phase rate there. It is called once
+/// per node, because at several hundred functions the evaluations would
+/// otherwise cost more than the rest of the orbit search. Both matrices are
+/// symmetric to the last bit.
+pub(crate) fn sum_gram_nodes<F>(
+    kin: &mut [f64],
+    pot: &mut [f64],
+    k_count: usize,
+    nodes: usize,
+    mut node: F,
+) -> Result<(), SiError>
+where
+    F: FnMut(usize, &mut [f64], &mut [f64]) -> Result<(f64, f64), SiError>,
+{
+    if k_count == 0 {
+        return Ok(());
+    }
+    let block = GRAM_NODE_BLOCK.min(nodes);
+    let mut slopes = vec![0.0; block * k_count];
+    let mut values = vec![0.0; block * k_count];
+    let mut kinetic = Vec::with_capacity(block);
+    let mut potential = Vec::with_capacity(block);
+    for start in (0..nodes).step_by(GRAM_NODE_BLOCK) {
+        kinetic.clear();
+        potential.clear();
+        for ((t, slope), value) in (start..nodes)
+            .zip(slopes.chunks_exact_mut(k_count))
+            .zip(values.chunks_exact_mut(k_count))
+        {
+            let (weight, rate) = node(t, slope, value)?;
+            kinetic.push(weight * rate);
+            potential.push(weight / rate);
+        }
+        let filled = kinetic.len() * k_count;
+        linalg::add_weighted_rows(kin, &slopes[..filled], &kinetic, k_count);
+        linalg::add_weighted_rows(pot, &values[..filled], &potential, k_count);
+    }
+    linalg::mirror_lower(kin, k_count);
+    linalg::mirror_lower(pot, k_count);
+    Ok(())
 }
 
 /// `(∫ρ τ dτ / ∫ρ dτ, (∫ρ dτ)² / ∫ρ² dτ)` for the kinetic density
@@ -737,12 +812,13 @@ pub fn kink_moments(
         first += rho * grid.tau[t] * dtau;
         second += rho * rho * dtau;
     }
-    if !(zeroth > 0.0 && second > 0.0) {
-        return Err(SiError::runtime(
-            "the orbit has no kinetic density to place the chirp",
-        ));
+    // A path that fell back to the saddle can leave a density whose square is
+    // below the smallest number.
+    let square = zeroth * zeroth;
+    if !(square > 0.0 && second > 0.0) {
+        return Err(SiError::runtime(PATH_AT_REST));
     }
-    Ok((first / zeroth, zeroth * zeroth / second))
+    Ok((first / zeroth, square / second))
 }
 
 /// The map whose band `|u − u*| ≤ σ` is the kink of `coeff`:
@@ -760,7 +836,8 @@ pub fn fitted_map(
     if grid.map.is_plain() {
         return grid.map.with_centre(theta_star);
     }
-    let sigma = theta_star.sin() * (omega * width).sin();
+    let sigma =
+        rgsafemath_core::sin_certified(theta_star) * rgsafemath_core::sin_certified(omega * width);
     let mut fitted = ChirpMap::new(theta_star, sigma)?;
     fitted.amplitude = grid.map.amplitude;
     Ok(fitted)
@@ -1061,13 +1138,13 @@ pub fn chirped_strip(
     for pair in index.windows(2) {
         let left = amplitude[pair[0]];
         let right = amplitude[pair[1]];
-        let local = -(right / left).ln() / (pair[1] - pair[0]) as f64;
+        let local = -rgsafemath_core::ln_certified(right / left) / (pair[1] - pair[0]) as f64;
         if !(local > 0.0 && local.is_finite()) {
             return Ok(hold);
         }
         slope = slope.min(local);
     }
-    let tail_modes = (-allowance.get().ln()) / slope;
+    let tail_modes = (-rgsafemath_core::ln_certified(allowance.get())) / slope;
     if !tail_modes.is_finite() || tail_modes < 1.0 || tail_modes > usize::MAX as f64 {
         return Ok(hold);
     }
@@ -1089,7 +1166,7 @@ pub struct RefinedPoleWidth {
     pub map: ChirpMap,
     /// AAA support count.
     pub support: usize,
-    /// Node-fit residual plus the accepted refinement residual.
+    /// Largest miss of the fits, at their nodes and at twice as many.
     pub residual: f64,
 }
 
@@ -1097,8 +1174,9 @@ pub struct RefinedPoleWidth {
 ///
 /// The sample starts at one Chebyshev node per retained cosine and doubles
 /// until the barycentric residual on an independent refinement is at most
-/// the orbit allowance. AAA is the only fit. A residual that does not
-/// strictly fall, a non-finite sample, or a pole the chirp map refuses is
+/// the orbit allowance. AAA is the only fit, on no more support points than
+/// the sample determines. A residual that does not strictly fall, a
+/// non-finite sample, or a pole the chirp map refuses is
 /// [`SiError::value`]. The kinetic map is not returned in those cases.
 pub fn pole_fitted_map(
     coeff: &[f64],
@@ -1130,7 +1208,7 @@ pub fn pole_width(
     let moment = fitted_map(coeff, k_count, masses, grid)?;
     let d = masses.len();
     let (nodes, samples, gap) = refined_samples(coeff, k_count, d, &grid.map, allowance)?;
-    let u_star = moment.theta_star.cos();
+    let u_star = rgsafemath_core::cos_certified(moment.theta_star);
     if !u_star.is_finite() {
         return Err(SiError::value(
             "the orbit coordinate has no refinement-checked pole width",
@@ -1147,12 +1225,8 @@ pub fn pole_width(
         if !coordinate_moves(&values) {
             continue;
         }
-        let fit = rgmin::aaa(
-            &nodes,
-            &values,
-            rgmin::AaaParams::new(allowance.get(), nodes.len()),
-        )
-        .map_err(|_| SiError::value("the AAA fit of the orbit coordinate failed"))?;
+        let fit = rational_fit(&nodes, &values, allowance)
+            .map_err(|_| SiError::value("the AAA fit of the orbit coordinate failed"))?;
         let node_fit = fit.max_residual();
         if !(node_fit.is_finite() && node_fit <= allowance.get()) {
             continue;
@@ -1187,11 +1261,31 @@ pub fn pole_width(
             best = Some(RefinedPoleWidth {
                 map: candidate,
                 support: fit.len(),
-                residual: node_fit + gap,
+                residual: gap,
             });
         }
     }
     best.ok_or_else(|| SiError::value("the orbit coordinate has no refinement-checked pole width"))
+}
+
+/// The AAA fit of one coordinate that its samples determine.
+///
+/// The weights of `m` support points span the null space of a Loewner matrix
+/// with `n - m` rows, which has one direction only up to `m = (n + 1) / 2`.
+/// With more support points the quotient reproduces every sample, and its
+/// values between them and its poles are those of whichever null vector the
+/// elimination returns.
+fn rational_fit(
+    nodes: &[f64],
+    values: &[f64],
+    allowance: OrbitAllowance,
+) -> rgmin::Result<rgmin::Barycentric> {
+    let support = nodes.len().div_ceil(2);
+    rgmin::aaa(
+        nodes,
+        values,
+        rgmin::AaaParams::new(allowance.get(), support),
+    )
 }
 
 fn coordinate_moves(values: &[f64]) -> bool {
@@ -1263,20 +1357,24 @@ fn refined_samples(
 fn pole_phase(map: &ChirpMap) -> impl Fn(f64) -> Result<f64, SiError> {
     let half = 0.5 * map.theta_star;
     let sigma = map.sigma;
-    let endpoint = |x: f64| libm::asinh(2.0 * x.powi(2) / sigma).sinh();
-    let plus = endpoint(half.sin());
-    let minus = endpoint(half.cos());
+    let endpoint = |x: f64| {
+        rgsafemath_core::sinh_certified(rgsafemath_core::asinh_certified(2.0 * x.powi(2) / sigma))
+    };
+    let plus = endpoint(rgsafemath_core::sin_certified(half));
+    let minus = endpoint(rgsafemath_core::cos_certified(half));
     // log((p + hypot(1,p)) / (q + hypot(1,q))) without subtracting
     // nearly equal logarithms. The half angle supplies delta = p - q.
     let gap = |p: f64, q: f64, delta: f64| {
         let scale = (1.0 + p * p).sqrt() + (1.0 + q * q).sqrt();
         let displacement = delta * (1.0 + (p + q) / scale);
-        (displacement * (-libm::asinh(q)).exp()).ln_1p()
+        rgsafemath_core::ln1p_certified(
+            displacement * rgsafemath_core::exp_certified(-rgsafemath_core::asinh_certified(q)),
+        )
     };
     move |u| {
-        let half_angle = 0.5 * u.acos();
-        let from_plus = 2.0 * half_angle.sin().powi(2) / sigma;
-        let from_minus = 2.0 * half_angle.cos().powi(2) / sigma;
+        let half_angle = 0.5 * rgsafemath_core::acos_certified(u);
+        let from_plus = 2.0 * rgsafemath_core::sin_certified(half_angle).powi(2) / sigma;
+        let from_minus = 2.0 * rgsafemath_core::cos_certified(half_angle).powi(2) / sigma;
         let interior = plus - from_plus;
         let top = gap(plus, interior, from_plus);
         let bottom = gap(minus, -interior, from_minus);
@@ -1285,7 +1383,7 @@ fn pole_phase(map: &ChirpMap) -> impl Fn(f64) -> Result<f64, SiError> {
         {
             return Err(SiError::value("invalid pole sample in the chirp map"));
         }
-        Ok(2.0 * top.sqrt().atan2(bottom.sqrt()))
+        Ok(2.0 * rgsafemath_core::atan2_certified(top.sqrt(), bottom.sqrt()))
     }
 }
 
@@ -1297,7 +1395,7 @@ fn sample_on_chebyshev(
     let mut phase = Vec::with_capacity(n);
     let angle = pole_phase(series.map);
     for j in 0..n {
-        let u = ((j as f64 + 0.5) * PI / n as f64).cos();
+        let u = rgsafemath_core::cos_certified((j as f64 + 0.5) * PI / n as f64);
         let phi = angle(u)?;
         nodes.push(u);
         phase.push(phi);
@@ -1332,11 +1430,7 @@ fn refined_gap(
         if !coordinate_moves(&values) && !coordinate_moves(&fine_values) {
             continue;
         }
-        let Ok(fit) = rgmin::aaa(
-            nodes,
-            &values,
-            rgmin::AaaParams::new(series.allowance.get(), nodes.len()),
-        ) else {
+        let Ok(fit) = rational_fit(nodes, &values, series.allowance) else {
             return f64::INFINITY;
         };
         if !fit.max_residual().is_finite() {
@@ -1385,7 +1479,7 @@ fn trusted_sigma(poles: &[TrustedPole], u_star: f64, theta_star: f64) -> Option<
         if pole.im == 0.0 && pole.re.abs() <= 1.0 {
             continue;
         }
-        let sigma = (pole.re - u_star).hypot(pole.im);
+        let sigma = rgsafemath_core::hypot_certified(pole.re - u_star, pole.im);
         if ChirpMap::new(theta_star, sigma).is_err() {
             continue;
         }
@@ -1399,10 +1493,6 @@ fn trusted_sigma(poles: &[TrustedPole], u_star: f64, theta_star: f64) -> Option<
 
 #[cfg(test)]
 mod tests {
-    /// Units in the last place a pinned value may move between BLAS and libm
-    /// builds.
-    const PIN_ULPS: u64 = 1 << 12;
-
     use super::*;
 
     /// Two finite kinetic nodes sum `b_int` past the overflow line while the
@@ -1739,6 +1829,74 @@ mod tests {
     }
 
     #[test]
+    fn gram_matrices_are_the_symmetric_sums_over_the_nodes() {
+        // 400 nodes are more than one block.
+        for k_count in [24usize, 200] {
+            for mode in [
+                AmplitudeMode::None,
+                AmplitudeMode::Envelope,
+                AmplitudeMode::WeightedGram,
+            ] {
+                let map = ChirpMap::new(0.8, 5.0e-2)
+                    .unwrap()
+                    .with_amplitude(mode, 0.3)
+                    .unwrap();
+                let grid = ChirpGrid::new(map, 7.0, 2 * k_count).unwrap();
+                let nodes: Vec<(f64, f64, Vec<[f64; 2]>)> = (0..grid.nodes())
+                    .map(|t| {
+                        let p = grid.phi[t];
+                        let mut w = 2.0 * grid.weights[t];
+                        if mode != AmplitudeMode::None {
+                            w *= grid.map.amplitude.measure(p);
+                        }
+                        let basis = (0..k_count)
+                            .map(|k| {
+                                if mode == AmplitudeMode::None {
+                                    [k as f64 * (k as f64 * p).sin(), (k as f64 * p).cos()]
+                                } else {
+                                    [-basis_value(&grid, k, p, 1), basis_value(&grid, k, p, 0)]
+                                }
+                            })
+                            .collect();
+                        (w * grid.rate[t], w / grid.rate[t], basis)
+                    })
+                    .collect();
+                let (kin, pot) = gram_matrices(k_count, &grid).expect("gram");
+                // Twice the bound of one sum with the four roundings of each term.
+                let gamma = 2.0 * crate::cbe::rounding_gamma(grid.nodes() + 4).unwrap();
+                for k in 0..k_count {
+                    for l in 0..k_count {
+                        let (mut sum, mut moduli) = ([0.0; 2], [0.0; 2]);
+                        for (kinetic, potential, basis) in &nodes {
+                            for (i, weight) in [kinetic, potential].into_iter().enumerate() {
+                                let term = weight * basis[k][i] * basis[l][i];
+                                sum[i] += term;
+                                moduli[i] += term.abs();
+                            }
+                        }
+                        let at = k * k_count + l;
+                        for (i, matrix) in [&kin, &pot].into_iter().enumerate() {
+                            assert!(
+                                (matrix[at] - sum[i]).abs() <= gamma * moduli[i],
+                                "{mode:?} {k} {l}: {} beside {}",
+                                matrix[at],
+                                sum[i]
+                            );
+                            assert_eq!(
+                                matrix[at].to_bits(),
+                                matrix[l * k_count + k].to_bits(),
+                                "{mode:?} {k} {l}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let grid = ChirpGrid::new(ChirpMap::new(0.8, 5.0e-2).unwrap(), 7.0, 4).unwrap();
+        assert_eq!(gram_matrices(0, &grid).unwrap(), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
     fn quadratic_surface_gives_the_gram_operator() {
         // On V = ½ xᵀAx every Galerkin quantity is the constant-curvature
         // operator L = K ⊗ m + M ⊗ A: R = L c, J v = L v, S = ½ cᵀ L c.
@@ -1807,6 +1965,105 @@ mod tests {
         );
         assert_eq!(counter.gradient, grid.nodes() as u64);
         assert_eq!(counter.hessian, grid.nodes() as u64);
+    }
+
+    #[test]
+    fn nodal_matvec_with_exact_blocks_is_the_product_matvec() {
+        let d = 2usize;
+        let k_count = 12usize;
+        let masses = vec![3.0, 0.5];
+        let a = vec![-0.4, 0.1, 0.1, 0.9];
+        let mut pes = Quadratic { a: a.clone(), d };
+        let grid = ChirpGrid::new(ChirpMap::new(0.8, 5.0e-2).unwrap(), 7.0, 2 * k_count).unwrap();
+        let coeff: Vec<f64> = (0..k_count * d)
+            .map(|i| ((i * 7 + 3) % 11) as f64 / 11.0 - 0.5)
+            .collect();
+        let v: Vec<f64> = (0..k_count * d)
+            .map(|i| ((i * 5 + 1) % 13) as f64 / 13.0 - 0.5)
+            .collect();
+        let mut counter = CallCounter::default();
+        let eval = evaluate(&coeff, k_count, &masses, &grid, 0.0, &mut pes, &mut counter).unwrap();
+        assert_eq!(eval.gradient.len(), grid.nodes() * d);
+        for t in 0..grid.nodes() {
+            let x = &eval.path[t * d..(t + 1) * d];
+            assert_eq!(&eval.gradient[t * d..(t + 1) * d], pes.apply(x).as_slice());
+        }
+        let jv = jacobian_matvec(
+            &eval.path,
+            k_count,
+            &masses,
+            &grid,
+            &v,
+            &mut pes,
+            &mut counter,
+        )
+        .unwrap();
+        let before = counter;
+        let mut visited = vec![false; grid.nodes()];
+        let nodal = jacobian_matvec_nodal(k_count, &masses, &grid, &v, |t, dx| {
+            visited[t] = true;
+            Ok(pes.apply(dx))
+        })
+        .unwrap();
+        assert!(visited.iter().all(|seen| *seen));
+        assert_eq!(counter, before);
+        assert_eq!(nodal, jv);
+    }
+
+    #[test]
+    fn nodal_matvec_refuses_a_non_finite_product() {
+        let masses = [1.0, 1.0];
+        let grid = ChirpGrid::new(ChirpMap::new(0.8, 5.0e-2).unwrap(), 4.0, 8).unwrap();
+        let v = vec![0.1; 4];
+        let refused =
+            jacobian_matvec_nodal(2, &masses, &grid, &v, |_t, _dx| Ok(vec![f64::NAN, 0.0]));
+        assert!(matches!(
+            refused,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal curvature product"),
+            })
+        ));
+        let infinite = jacobian_matvec_nodal(2, &masses, &grid, &v, |_t, _dx| {
+            Ok(vec![f64::INFINITY, 0.0])
+        });
+        assert!(matches!(
+            infinite,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal curvature product"),
+            })
+        ));
+    }
+
+    #[test]
+    fn nodal_matvec_refuses_a_non_finite_mass_or_image() {
+        let grid = ChirpGrid::new(ChirpMap::new(0.8, 5.0e-2).unwrap(), 4.0, 8).unwrap();
+        let v = vec![0.1; 4];
+        fn finite(_t: usize, _dx: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(vec![0.0, 0.0])
+        }
+        let nan_mass = jacobian_matvec_nodal(2, &[f64::NAN, 1.0], &grid, &v, finite);
+        assert!(matches!(
+            nan_mass,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal Jacobian input"),
+            })
+        ));
+        let infinite_mass = jacobian_matvec_nodal(2, &[f64::INFINITY, 1.0], &grid, &v, finite);
+        assert!(matches!(
+            infinite_mass,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal Jacobian input"),
+            })
+        ));
+        let overflow = jacobian_matvec_nodal(2, &[1.0, 1.0], &grid, &v, |_t, _dx| {
+            Ok(vec![1.0e308, -1.0e308])
+        });
+        assert!(matches!(
+            overflow,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal Jacobian image"),
+            })
+        ));
     }
 
     /// Trapezoid sums on `[0, π]` of integrands even about both ends, doubled
@@ -2532,11 +2789,17 @@ mod tests {
         let (fine_nodes, fine_samples) =
             sample_on_chebyshev(k_count * 2, &series_one).expect("fine");
         let gap = refined_gap(&nodes, &samples, &fine_nodes, &fine_samples, &series_one);
-        // 6.320896706339996, the barycentric gap of this geometric cosine.
-        let pin = f64::from_bits(4_618_802_715_440_217_954);
+        // The fit stops at three of the six nodes: a fourth support point would
+        // leave two samples for four weights. The value is
+        // scripts/chirp_pole_mpmath.py in 60 digits, and the bound the
+        // first-order effect of rounding: 2.1e3 times the largest error of a
+        // sample (2.4e-13, a phase good to 200 roundings times the mode
+        // number), 1.0e4 times that of a node (10 roundings) and 5.4e3 times
+        // the relative backward error of the singular vector (180 roundings).
+        let (exact, bound) = (8.988_863_738_883_213, 6.3e-10);
         assert!(
-            crate::ulps_apart(gap, pin) <= PIN_ULPS,
-            "gap {gap:e} against {pin:e}"
+            (gap - exact).abs() <= bound,
+            "gap {gap:e} against {exact:e}"
         );
         let mut two = vec![0.0; k_count * 2];
         for k in 0..k_count {
@@ -2707,25 +2970,30 @@ mod tests {
         );
         assert_eq!(width.support, 8);
         assert!(width.residual <= allowance.get());
-        // σ = 0.9494419606842784 at θ* whose bits are 0x3fe2152a8474a28a.
-        for (got, pin) in [
-            (width.map.sigma, 4_606_727_032_465_971_675_u64),
-            (width.map.theta_star, 0x3fe2152a8474a28a),
+        // Values of scripts/chirp_pole_mpmath.py in 60 digits, each with the
+        // first-order effect of rounding on it. The largest error of a sample
+        // is 4.3e-13 (a phase good to 200 roundings times the mode number),
+        // that of a node 10 roundings, and the relative backward error of the
+        // singular vector 1280. The distance of the pole moves by 245, 3.3e3
+        // and 1.8e3 times these: the fit has 8 support points of 16 nodes and
+        // its singular values 2.9e-6 and 7.0e-2 are the closest. The residual is
+        // the gap of the other coordinate and moves by 16, 510 and 87 times
+        // these. The centre is a quotient of positive sums.
+        for (name, got, exact, bound) in [
+            ("sigma", width.map.sigma, 0.949_441_960_684_209_4, 3.2e-10),
+            (
+                "theta",
+                width.map.theta_star,
+                0.565_083_750_440_935_2,
+                6.5e-14,
+            ),
+            ("residual", width.residual, 2.927_078_952_015_75e-4, 2e-11),
         ] {
-            let pin = f64::from_bits(pin);
             assert!(
-                crate::ulps_apart(got, pin) <= PIN_ULPS,
-                "{got:e} against {pin:e}"
+                (got - exact).abs() <= bound,
+                "{name} {got:e} against {exact:e}"
             );
         }
-        // Node-fit residual plus the accepted refinement gap.
-        let pin = f64::from_bits(0x3f33a4b511397800);
-        assert!(
-            crate::ulps_apart(width.residual, pin) <= PIN_ULPS,
-            "residual {:e} ({:x}) against {pin:e}",
-            width.residual,
-            width.residual.to_bits()
-        );
         let fitted = pole_fitted_map(&both, k_count, &[1.0, 1.0], &grid, allowance).expect("map");
         assert_eq!(fitted.sigma, width.map.sigma);
         assert_eq!(fitted.theta_star, width.map.theta_star);

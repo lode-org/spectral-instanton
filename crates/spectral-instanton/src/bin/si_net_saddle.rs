@@ -4,6 +4,9 @@
 //! thermal scoreboard is `certify/net_saddle_scoreboard.py`. Expected typed
 //! refusals are printed and are not a nonzero exit.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::cmp::Ordering;
 use std::path::PathBuf;
 
@@ -225,7 +228,7 @@ fn eckart() -> Result<(), SiError> {
         }
     }
     let height = 4.0;
-    let inflection = (-0.5_f64).exp();
+    let inflection = rgsafemath_core::exp_certified(-0.5_f64);
     let (lo, hi) = comparison_edge(0.05, 0.2, |fraction| {
         let pair = gaussian_actions(height, 1.0, fraction * height)?;
         Ok(comparison_transmission(pair.w0, pair.w2).is_ok())
@@ -291,10 +294,10 @@ fn eckart() -> Result<(), SiError> {
 
 fn kemble_of(w0: f64) -> Result<f64, SiError> {
     let probability = if !lt(w0, 0.0) {
-        let decay = (-w0).exp();
+        let decay = rgsafemath_core::exp_certified(-w0);
         decay / (1.0 + decay)
     } else {
-        1.0 / (1.0 + w0.exp())
+        1.0 / (1.0 + rgsafemath_core::exp_certified(w0))
     };
     if !probability.is_finite() {
         return Err(SiError::runtime("Kemble transmission is not finite"));

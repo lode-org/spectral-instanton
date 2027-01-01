@@ -99,11 +99,10 @@ fn span_rank(values: &[f64], bar: f64) -> Result<usize, SiError> {
 /// `k` is the rank of the centred coordinate Gram matrix. One atom has no
 /// rotation. A certified span of zero for two or more atoms, in a dimension
 /// with a nontrivial rotation group, is coincident and is refused. A span
-/// of one is linear: three dimensions then have two rotations. The centred
-/// spectrum is ranked on [`crate::spectral::moment_floor`], which is first
-/// order in epsilon. In three dimensions the count has to agree with
-/// [`crate::spectral::molecule_is_linear`]; a bar that cannot separate the
-/// two ranks is refused rather than returned.
+/// of one is linear: three dimensions then have two rotations, and there
+/// [`crate::spectral::molecule_is_linear`] says whether the span is one. The
+/// centred spectrum of any other dimension is ranked on
+/// [`crate::spectral::moment_floor`], which is first order in epsilon.
 fn derive_rigid_counts(
     x: &[f64],
     masses: &[f64],
@@ -221,23 +220,14 @@ fn derive_rigid_counts(
     if span == 0 && so_dimension(spatial_dimension)? > 0 {
         return Err(SiError::degenerate());
     }
-    let rotations = rotation_count(spatial_dimension, span)?;
-    if spatial_dimension == 3 {
-        let linear = crate::spectral::molecule_is_linear(x, masses)?;
-        let agrees = if linear {
-            rotations == 2
-        } else {
-            rotations == 3
-        };
-        if !agrees {
-            return Err(SiError::runtime(
-                "the coordinate span does not separate the linear rank",
-            ));
-        }
-    }
+    let span = match spatial_dimension {
+        3 if crate::spectral::molecule_is_linear(x, masses)? => 1,
+        3 => span.max(2),
+        _ => span,
+    };
     Ok(RigidSymmetry {
         translations: spatial_dimension,
-        rotations,
+        rotations: rotation_count(spatial_dimension, span)?,
     })
 }
 

@@ -4,7 +4,7 @@
 * What a default build needs
 - *Linux on x86-64.* Other platforms are not tested. Part of the test suite reads =/proc=.
 
-- *Rust through [[https://rustup.rs][rustup]].* =crates/spectral-instanton= pins Rust 1.89.0 in =rust-toolchain.toml=; rustup installs that version the first time you run =cargo= there. =crates/generic-pes-rate= builds with 1.89 or newer.
+- *Rust through [[https://rustup.rs][rustup]].* =crates/spectral-instanton= pins Rust 1.91.1 in =rust-toolchain.toml=; rustup installs that version the first time you run =cargo= there. =crates/generic-pes-rate= needs 1.91.1 or newer.
 
 - *A system LAPACK and BLAS.* The crate links =-llapack -lblas=.
 
@@ -34,7 +34,9 @@ cd ../generic-pes-rate
 cargo build --release
 #+end_src
 
-There is no workspace manifest; each crate has its own =Cargo.lock= and its own =target= directory.
+The executable is =target/release/generic-pes-rate= under that directory. Its =README.md= shows an input file and a surface computed by another program.
+
+There is no workspace manifest; each crate has its own =Cargo.lock= and its own =target= directory. Checkouts can share a target directory only for =spectral-instanton=, one build at a time, with Cargo started inside the checkout that it builds; otherwise the executable there can be that of another checkout.
 
 * Test
 #+begin_src sh
@@ -42,7 +44,7 @@ cd crates/spectral-instanton && cargo test
 cd ../generic-pes-rate && cargo test --release
 #+end_src
 
-The library of =generic-pes-rate= needs no system LAPACK, but its validation tests (=tests/validate.rs=) call LAPACK directly and link the system library. Run them with =--release=: two of them work on matrices of order 762 and take minutes even when optimised.
+The library of =generic-pes-rate= needs no system LAPACK, but its validation tests (=tests/validate.rs=) call LAPACK directly and link the system library. Run them with =--release=: two of them work on matrices of order 762 and take minutes even when optimised. The tests of its command (=tests/cli.rs=) run a small =python3= program.
 
 * Cargo features of =spectral-instanton=
 All features are off by default.
@@ -54,7 +56,26 @@ All features are off by default.
 | =con=         | The research programs that read =.con= geometries for CPMD and rgpot engines                                       | At run time, the engine shared library        |
 | =rgpot=       | The =RgpotPes= closure adapter                                                                                     | ---                                           |
 | =pyo3=        | The Python extension module                                                                                        | Python 3.9 or newer; build with maturin       |
-| =rayon=       | Reserved; it does not enable threading                                                                             | ---                                           |
+| =gjp-native=  | The quadrature rules of =quad= from the Fortran library =libgjp_cinterp= in place of the same rules in Rust        | That library, at build time and at run time   |
+
+* The native quadrature library
+=--features gjp-native= links =libgjp_cinterp=, the C interface of the Fortran library [[https://github.com/HaoZeke/GaussJacobiQuad][GaussJacobiQuad]]. In a checkout of its release with the version of the crate =gauss-jacobi-quad= in =Cargo.lock=:
+
+#+begin_src sh
+meson setup bbdir -Dfcoarray=single
+meson compile -C bbdir
+export GJP_CINTERP=$PWD/bbdir/libgjp_cinterp.so
+export LD_LIBRARY_PATH=$PWD/bbdir:$LD_LIBRARY_PATH
+#+end_src
+
+Then build this crate with the feature in the same shell. The build takes the first of these:
+
+1. the shared library that =GJP_CINTERP= names;
+2. =lib= below the directory =GJP_CINTERP_DIR= or =GJP_PREFIX=, or that directory when it has no =lib=;
+3. the answer of =pkg-config= for =gjp_cinterp=;
+4. the library on the search path of the linker.
+
+It links the runtime library of =gfortran= too. The build does not write the directory of the library into a program. =LD_LIBRARY_PATH= is therefore needed whenever the program starts, unless the library is installed or the linker of the toolchain adds the directory by itself.
 
 * The H + CH4 surface
 The Corchado--Bravo--Espinosa-García surface for H + CH4 is Fortran. Its sources are vendored under =crates/spectral-instanton/cbe-surface/pot=. A default build does not compile them. There are two ways to get the library:
@@ -69,6 +90,16 @@ The Corchado--Bravo--Espinosa-García surface for H + CH4 is Fortran. Its source
 2. Build the crate with =--features cbe-surface=, which runs the same script and keeps the result under cargo's =OUT_DIR=.
 
 At run time the library is looked for, in this order: the path in =SPECTRAL_INSTANTON_CBE_LIB=; the library the =cbe-surface= feature built; =build/libcbe.so= under the working directory or any directory above it; =libcbe.so= beside the executable.
+
+Build a library from before 27 December 2026 again: its forces are too small by 2 parts in a million. =crates/spectral-instanton/cbe-surface/pot/README.md= has a test that shows it.
+
+* The potlibc surfaces
+=kind = "potlibc"= in a configuration needs [[https://github.com/OmniPotentRPC/potlibc][potlibc]], which has its own installation instructions. No cargo feature is needed: the library is loaded when the program runs.
+
+- The library is the file that =pes.library= names, or =model.states.library= for the command =golden-rule=. Without that key it is =libpotlibc.so.0= on the search path of the system's loader, for example in a directory in =LD_LIBRARY_PATH=.
+- potlibc looks for its surfaces, the files =libpotlibc-*.so=, in the directory where they were installed. The environment variable =POTLIBC_PLUGIN_DIR= names another one. It is needed for a potlibc that was built and not installed.
+- Diabatic states need potlibc 0.3.0 or later.
+- The library and the surface files must come from the same version of potlibc. Version 0.3.0 refuses surface files of 0.2.2, so install both again after an update, and let =POTLIBC_PLUGIN_DIR= name the new files.
 
 * Python module
 #+begin_src sh

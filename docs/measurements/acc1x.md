@@ -1,6 +1,8 @@
 # acc1x: first-order instanton correction
 
 Code-owned rows are the stdout of `si-acc1x` (release, `OPENBLAS_NUM_THREADS=1`).
+The systems run in parallel. `RAYON_NUM_THREADS` sets the number of threads;
+the order of the rows and their digits do not depend on it.
 `ln κ` is `ln(k/k_TST)`. The error columns are `ln κ_approx − ln κ_exact`.
 A negative error is a rate below the exact rate. Bars are sums of the named
 pieces. No bar in this file is a maximum of its pieces. The stdout appends

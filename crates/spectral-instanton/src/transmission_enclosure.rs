@@ -77,8 +77,8 @@ pub fn constant_forbidden_transfer(q: f64, dx: f64, k: f64) -> Transfer2x2 {
     }
     let kappa = q.sqrt();
     let theta = kappa * dx;
-    let ch = theta.cosh();
-    let sh = theta.sinh();
+    let ch = rgsafemath_core::cosh_certified(theta);
+    let sh = rgsafemath_core::sinh_certified(theta);
     Transfer2x2 {
         a: ch,
         b: (k / kappa) * sh,
@@ -224,9 +224,10 @@ pub fn boonserm_visser_bound(t0: f64, l_int: f64) -> Result<(f64, f64), SiError>
     if !(t0.is_finite() && t0 > 0.0 && t0 <= 1.0 && l_int.is_finite() && l_int >= 0.0) {
         return Err(SiError::value("invalid boonserm_visser_bound inputs"));
     }
-    let chi0 = (1.0 / t0.sqrt()).acosh();
-    let t_lo = 1.0 / (chi0 + l_int).cosh().powi(2);
-    let t_hi = 1.0 / (chi0 - l_int).max(0.0).cosh().powi(2);
+    // sinh²χ_0 = (1 − T_0) / T_0 keeps the digits of a transmission near one.
+    let chi0 = rgsafemath_core::asinh_certified(((1.0 - t0) / t0).sqrt());
+    let t_lo = 1.0 / rgsafemath_core::cosh_certified(chi0 + l_int).powi(2);
+    let t_hi = 1.0 / rgsafemath_core::cosh_certified((chi0 - l_int).max(0.0)).powi(2);
     Ok((t_lo, t_hi))
 }
 
@@ -256,8 +257,9 @@ pub fn amplitude_tilt_sandwich(
     let (mut lo, mut hi) = (0.0, 0.0);
     for (&d, &w) in depths.iter().zip(norm_weights) {
         let delta = d - d_star;
-        lo += w * (slope_c * delta + 0.5 * m_curv * delta * delta).exp();
-        hi += w * (slope_c * delta + 0.5 * cap_m_curv * delta * delta).exp();
+        lo += w * rgsafemath_core::exp_certified(slope_c * delta + 0.5 * m_curv * delta * delta);
+        hi +=
+            w * rgsafemath_core::exp_certified(slope_c * delta + 0.5 * cap_m_curv * delta * delta);
     }
     Ok((lo, hi))
 }
@@ -288,6 +290,13 @@ mod tests {
         let ratio = enc512.rel_width / enc2048.rel_width;
         assert!(ratio > 14.0 && ratio < 18.0, "expected ~16x, got {ratio}");
         assert!(enc2048.rel_width < 3e-5, "rel_width={}", enc2048.rel_width);
+    }
+
+    #[test]
+    fn boonserm_visser_bound_keeps_a_small_reflection() {
+        // `sech²(acosh(1 / √T_0) + 0.01)` at `T_0 = 1 - 2^-53`.
+        let (lo, _) = boonserm_visser_bound(1.0 - 0.5 * f64::EPSILON, 0.01).unwrap();
+        assert!((lo - 0.999_900_006_455_582_6).abs() < 1e-15, "{lo}");
     }
 
     #[test]

@@ -12,9 +12,10 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
 use ndarray::ArrayView1;
-use rgsaddle::{index_at, IndexCheck};
+use rgsaddle::IndexCheck;
 
 use crate::error::SiError;
+use crate::index::{settled_index, FreeMotion};
 use crate::linalg;
 use crate::pes::{DirectionalProduct, Pes};
 use crate::surface::PesPoint;
@@ -314,6 +315,10 @@ impl Mul<f64> for Rect {
 }
 
 /// Thermal `ln kappa` from a first-order saddle of `pes`.
+///
+/// A surface that declares a free molecule or a periodic cell with
+/// [`Pes::spatial_dimension`] and [`Pes::periodic`] has its translations and
+/// rotations left out when the index of the saddle is counted.
 pub fn kemble_ln_kappa<P: Pes + Send>(
     pes: P,
     query: KembleQuery<'_>,
@@ -386,10 +391,14 @@ fn model_from_surface<P: Pes + Send>(pes: P, query: &KembleQuery<'_>) -> Result<
         }
     }
     let (inv_sqrt_point, inv_sqrt) = inv_sqrts(query.masses)?;
+    let motion = FreeMotion::declared(pes.spatial_dimension(), pes.periodic());
     let point = PesPoint::new(pes);
-    let check = IndexCheck::first_order().with_lowest(n);
-    let report = index_at(&point, ArrayView1::from(query.coordinate), check)
-        .map_err(|err| SiError::runtime(format!("rgsaddle index: {err}")))?;
+    let report = settled_index(
+        &point,
+        ArrayView1::from(query.coordinate),
+        IndexCheck::first_order(),
+        motion,
+    )?;
     if report.negative != 1 {
         return Err(SiError::Index {
             expected: 1,
@@ -866,6 +875,9 @@ fn search_certified(model: &Model, left: f64, right: f64) -> Result<f64, SiError
     Err(KembleRefusal::Radicand { energy: left }.into())
 }
 
+/// Sixty steps of a three-way radicand class. A negative class is an error
+/// and the result is the high end. It stays separate from the sign brackets
+/// and the predicate searches.
 fn bisect_certified(model: &Model, mut low: f64, mut high: f64) -> Result<f64, SiError> {
     for _ in 0..60 {
         let Some(mid) = separated(low, high) else {
@@ -1335,7 +1347,7 @@ fn remainder_with_kernel(model: &Model, a: f64, b: f64, mu: f64, kernel: f64) ->
 }
 
 fn asinh_ratio(ratio: f64) -> f64 {
-    (ratio + (ratio * ratio + 1.0).sqrt()).ln()
+    rgsafemath_core::ln_certified(ratio + (ratio * ratio + 1.0).sqrt())
 }
 
 fn best_remainder(model: &Model, a: f64, b: f64, target: f64) -> Option<f64> {
@@ -1662,12 +1674,12 @@ fn point_integrand(nominal: &Nominal, energy: f64) -> Option<f64> {
     let theta = std::f64::consts::PI * reduced / (nominal.hbar * nominal.omega);
     let two = 2.0 * theta;
     let log_p = if two > 0.0 {
-        -two - (1.0 + (-two).exp()).ln()
+        -two - rgsafemath_core::ln_certified(1.0 + rgsafemath_core::exp_certified(-two))
     } else {
-        -(1.0 + two.exp()).ln()
+        -rgsafemath_core::ln_certified(1.0 + rgsafemath_core::exp_certified(two))
     };
     let logged = log_p - nominal.beta * (energy - nominal.barrier);
-    let value = logged.exp();
+    let value = rgsafemath_core::exp_certified(logged);
     if value.is_finite() && value >= 0.0 {
         Some(value)
     } else {

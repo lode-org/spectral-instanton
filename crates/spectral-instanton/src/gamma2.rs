@@ -12,11 +12,14 @@
 //! is `−½ ln(b−1) + π²/(4γ)`.
 
 use crate::chirp::ChirpMap;
+use crate::outward::{add_up, div_down, div_up, mul_down, mul_up, sqrt_down, sqrt_up, sub_down};
 use crate::cold::{AmplitudeMode, ColdMap, ColdRate};
 use crate::error::{CollectiveGenerator, Gamma2Refusal, SiError};
 use crate::linalg;
+use crate::log_domain::{log_cosh, softplus};
 use crate::pes::Pes;
 use crate::spectral::{cosine_at, cosine_path, PI as SPECTRAL_PI};
+use rgsafemath_core::log_sinh_positive;
 use twofloat::TwoFloat;
 
 const PI: f64 = SPECTRAL_PI;
@@ -264,7 +267,7 @@ pub fn eckart_penetration(mass: f64, width: f64, height: f64, b: f64) -> Result<
     if !strictly_positive(gamma) || !strictly_greater(b, 1.0) {
         return Err(SiError::runtime("the Eckart parameter is not positive"));
     }
-    let correction = -0.5 * (b - 1.0).ln() + PI * PI / (4.0 * gamma);
+    let correction = -0.5 * rgsafemath_core::ln_certified(b - 1.0) + PI * PI / (4.0 * gamma);
     if !correction.is_finite() {
         return Err(SiError::runtime(
             "the Eckart penetration correction was not finite",
@@ -351,7 +354,7 @@ fn kink_coefficient(half: f64, points: usize) -> Result<f64, SiError> {
     let mut acceleration = vec![0.0; m];
     for i in 0..m {
         let t = -half + dt * (i as f64 + 1.0);
-        let shape = 1.0 / (1.0 + (-t).exp());
+        let shape = 1.0 / (1.0 + rgsafemath_core::exp_certified(-t));
         let (curve, cube, quad) = quartic_derivatives(shape);
         curvature[i] = curve;
         third[i] = cube;
@@ -616,7 +619,7 @@ pub fn eckart_quadrature_estimate_ln_kappa(
         return Err(SiError::runtime("the Eckart barrier transmission vanished"));
     }
     let half_tol = 0.5 * tol;
-    let log_tail_ratio = -half_tol.ln() - log_t_top;
+    let log_tail_ratio = -rgsafemath_core::ln_certified(half_tol) - log_t_top;
     let mut emax = if log_tail_ratio > 0.0 {
         height + log_tail_ratio / beta
     } else {
@@ -638,7 +641,11 @@ pub fn eckart_quadrature_estimate_ln_kappa(
                 }
                 let log_transmission = eckart_log_transmission(energy, mass, width, height)?;
                 Ok::<Option<f64>, SiError>(Some(
-                    log_spacing + log_weight + jacobian.ln() + log_transmission - beta * energy,
+                    log_spacing
+                        + log_weight
+                        + rgsafemath_core::ln_certified(jacobian)
+                        + log_transmission
+                        - beta * energy,
                 ))
             },
         )?
@@ -646,16 +653,16 @@ pub fn eckart_quadrature_estimate_ln_kappa(
         if !log_integral.is_finite() {
             return Err(SiError::runtime("the Eckart rate vanished"));
         }
-        let log_kappa = beta.ln() + beta * height + log_integral;
+        let log_kappa = rgsafemath_core::ln_certified(beta) + beta * height + log_integral;
         if let Some(coarse) = previous_log_integral {
-            let relative_step = (coarse - log_integral).exp_m1().abs();
+            let relative_step = rgsafemath_core::expm1_certified(coarse - log_integral).abs();
             let quad_err = relative_step / 3.0;
             if quad_err <= half_tol {
                 let log_tail_bound = -beta * (emax - height) - log_kappa;
-                if log_tail_bound <= half_tol.ln() {
+                if log_tail_bound <= rgsafemath_core::ln_certified(half_tol) {
                     return Ok(log_kappa);
                 }
-                emax = height + (-half_tol.ln() - log_kappa) / beta;
+                emax = height + (-rgsafemath_core::ln_certified(half_tol) - log_kappa) / beta;
                 previous_log_integral = None;
                 continue;
             }
@@ -687,21 +694,8 @@ fn eckart_log_transmission(
             "the Eckart barrier is below the reflectionless point",
         ));
     };
-    let log_ratio = 2.0 * barrier - 2.0 * log_sinh(argument);
-    let log_transmission = if log_ratio >= 0.0 {
-        -log_ratio - (-log_ratio).exp().ln_1p()
-    } else {
-        -log_ratio.exp().ln_1p()
-    };
-    Ok(log_transmission)
-}
-
-fn log_sinh(z: f64) -> f64 {
-    z - 2.0_f64.ln() + (-(-2.0 * z).exp()).ln_1p()
-}
-
-fn log_cosh(z: f64) -> f64 {
-    z - 2.0_f64.ln() + (-2.0 * z).exp().ln_1p()
+    let log_ratio = 2.0 * barrier - 2.0 * log_sinh_positive(argument);
+    Ok(-softplus(log_ratio))
 }
 
 /// Action and kinetic weight of the periodic Eckart instanton.
@@ -806,8 +800,8 @@ pub fn cumulant_resummed_first_order(
     Ok(CumulantCorrection {
         expansion_parameter,
         first_order_factor,
-        first_order_log: expansion_parameter.ln_1p(),
-        resummed_factor: expansion_parameter.exp(),
+        first_order_log: rgsafemath_core::ln1p_certified(expansion_parameter),
+        resummed_factor: rgsafemath_core::exp_certified(expansion_parameter),
         resummed_log: expansion_parameter,
     })
 }
@@ -850,6 +844,7 @@ fn refuse_certified_tail(
 /// The samples may be a plateau or an oscillation whose Richardson gaps
 /// shrink. Those observations are not a tail bound for a general `Pes`, so
 /// the request is refused.
+#[cfg(test)]
 pub(crate) fn certified_observed_tail(values: &[f64]) -> Result<f64, SiError> {
     if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
         return Err(SiError::gamma2(Gamma2Refusal::NumericalEnclosure {
@@ -1802,54 +1797,6 @@ fn certify_deterministic_tail_from<P: Pes>(
 struct BasisEnclosure {
     gram_error: f64,
     norm_upper: f64,
-}
-
-fn add_up(left: f64, right: f64) -> f64 {
-    if left == 0.0 && right == 0.0 {
-        0.0
-    } else {
-        (left + right).next_up()
-    }
-}
-
-fn mul_up(left: f64, right: f64) -> f64 {
-    if (left == 0.0 || right == 0.0) && left.is_finite() && right.is_finite() {
-        0.0
-    } else {
-        (left * right).next_up()
-    }
-}
-
-fn sqrt_up(value: f64) -> f64 {
-    if value == 0.0 {
-        0.0
-    } else {
-        value.sqrt().next_up()
-    }
-}
-
-fn sqrt_down(value: f64) -> f64 {
-    value.sqrt().next_down()
-}
-
-fn sub_down(left: f64, right: f64) -> f64 {
-    (left - right).next_down()
-}
-
-fn mul_down(left: f64, right: f64) -> f64 {
-    (left * right).next_down()
-}
-
-fn div_up(numerator: f64, denominator: f64) -> f64 {
-    if numerator == 0.0 && denominator.is_finite() && denominator != 0.0 {
-        0.0
-    } else {
-        (numerator / denominator).next_up()
-    }
-}
-
-fn div_down(numerator: f64, denominator: f64) -> f64 {
-    (numerator / denominator).next_down()
 }
 
 fn bounded_dot(left: &[f64], right: &[f64]) -> Result<(f64, f64), SiError> {
@@ -2811,7 +2758,7 @@ fn static_scalar_diagrams<P: Pes>(
         let mut sum = TwoFloat::from(0.0);
         for (mode, inverse) in inverse_eigenvalues.iter().enumerate() {
             let angle = 2.0 * PI * (mode * separation) as f64 / beads as f64;
-            sum += TwoFloat::from(angle.cos()) * *inverse;
+            sum += TwoFloat::from(rgsafemath_core::cos_certified(angle)) * *inverse;
         }
         green.push(sum / TwoFloat::from(beads as f64));
     }
@@ -3816,8 +3763,8 @@ fn fourier_modes(beads: usize, k_max: usize) -> Vec<Vec<f64>> {
         let mut vs = vec![0.0; beads];
         for bead in 0..beads {
             let angle = 2.0 * PI * (k * bead) as f64 / beads as f64;
-            vc[bead] = scale * angle.cos();
-            vs[bead] = scale * angle.sin();
+            vc[bead] = scale * rgsafemath_core::cos_certified(angle);
+            vs[bead] = scale * rgsafemath_core::sin_certified(angle);
         }
         modes.push(vc);
         modes.push(vs);
@@ -4103,7 +4050,7 @@ fn cluster_rigid_modes(
             for &atom in comp {
                 v[atom * 3 + axis] = 1.0;
             }
-            raw.push(v);
+            raw.push((length(&v), v));
         }
         if comp.len() >= 2 {
             let mut com = [0.0; 3];
@@ -4118,6 +4065,7 @@ fn cluster_rigid_modes(
             for coordinate in &mut com {
                 *coordinate /= mass;
             }
+            let mut turns = Vec::new();
             for axis in 0..3 {
                 let mut v = vec![0.0; d];
                 for &atom in comp {
@@ -4130,11 +4078,17 @@ fn cluster_rigid_modes(
                         v[atom * 3 + c] = turned[c];
                     }
                 }
-                raw.push(v);
+                turns.push((length(&v), v));
             }
+            // A straight fragment next to an axis hardly moves in the turn about it. That
+            // turn is one of the other two but for their rounding, so it comes last and
+            // is compared with them.
+            turns.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let longest = turns[0].0;
+            raw.extend(turns.into_iter().map(|(_, turn)| (longest, turn)));
         }
     }
-    orthonormalize(raw)
+    orthonormalize_against(raw)
 }
 
 struct MatsubaraPrecond {
@@ -4593,19 +4547,29 @@ fn cross(axis: usize, relative: [f64; 3]) -> [f64; 3] {
     }
 }
 
+/// A vector of which less than this share is new is rounding, such as the turn of a
+/// straight fragment about its own axis.
+const SMALLEST_NEW_SHARE: f64 = 1e-10;
+
 fn orthonormalize(vectors: Vec<Vec<f64>>) -> Result<Vec<Vec<f64>>, SiError> {
+    orthonormalize_against(vectors.into_iter().map(|v| (length(&v), v)).collect())
+}
+
+/// Each vector comes with the length that its new part is a share of.
+fn orthonormalize_against(vectors: Vec<(f64, Vec<f64>)>) -> Result<Vec<Vec<f64>>, SiError> {
     let mut basis: Vec<Vec<f64>> = Vec::new();
-    for mut vector in vectors {
-        for previous in &basis {
-            let dot = dot_vec(previous, &vector);
-            for (component, along) in vector.iter_mut().zip(previous) {
-                *component -= dot * along;
+    for (whole, mut vector) in vectors {
+        // Twice, for a vector that is almost dependent on those before it.
+        for _ in 0..2 {
+            for previous in &basis {
+                let dot = dot_vec(previous, &vector);
+                for (component, along) in vector.iter_mut().zip(previous) {
+                    *component -= dot * along;
+                }
             }
         }
-        let norm = dot_vec(&vector, &vector).sqrt();
-        let scale = vectors_scale(&basis, &vector);
-        let roundoff = (basis.len() + 1) as f64 * f64::EPSILON * scale;
-        if norm <= roundoff {
+        let norm = length(&vector);
+        if norm <= SMALLEST_NEW_SHARE * whole {
             continue;
         }
         for component in &mut vector {
@@ -4614,6 +4578,10 @@ fn orthonormalize(vectors: Vec<Vec<f64>>) -> Result<Vec<Vec<f64>>, SiError> {
         basis.push(vector);
     }
     Ok(basis)
+}
+
+fn length(vector: &[f64]) -> f64 {
+    dot_vec(vector, vector).sqrt()
 }
 
 fn vectors_scale(basis: &[Vec<f64>], vector: &[f64]) -> f64 {
@@ -4682,7 +4650,7 @@ pub fn eckart_semiclassical(mass: f64, width: f64, height: f64, b: f64) -> Resul
     if !strictly_positive(kinetic) {
         return Err(SiError::runtime("the Eckart orbit has no kinetic weight"));
     }
-    let phase = 0.5 * (2.0 * PI * kinetic).ln();
+    let phase = 0.5 * rgsafemath_core::ln_certified(2.0 * PI * kinetic);
     let rate = phase - action;
     if !rate.is_finite() {
         return Err(SiError::runtime(
@@ -4836,7 +4804,9 @@ mod tests {
         }
     }
 
-    /// Bisection of a sign-changing bracket `a < b` to double-double resolution.
+    /// Bisection of a sign-changing `TwoFloat` bracket to the last midpoint that
+    /// is strictly inside the bracket. It stays separate: the other searches
+    /// use `f64`, a fixed step count, a three-way class, or a predicate.
     fn bisect(
         mut a: TwoFloat,
         mut b: TwoFloat,
@@ -6031,6 +6001,39 @@ mod tests {
         let bar = rounding_gamma(64 * big * big).expect("Green comparison count") * scale;
         assert!(scale.is_finite() && scale > 0.0);
         assert!(gap <= bar, "deflated krylov green gap {gap} exceeds {bar}");
+    }
+
+    #[test]
+    fn a_straight_fragment_has_five_rigid_motions_in_every_direction() {
+        let count = |atoms: &[[f64; 3]]| {
+            let masses: Vec<f64> = [12.0, 1.0, 16.0].iter().flat_map(|m| [*m; 3]).collect();
+            let modes = cluster_rigid_modes(&atoms.concat(), &masses, &[vec![0, 1, 2]]);
+            modes.expect("modes").len()
+        };
+        let straight = |axis: [f64; 3]| {
+            let size = dot_vec(&axis, &axis).sqrt();
+            [-1.3, 0.2, 1.7].map(|along| axis.map(|part| along * part / size))
+        };
+        for turn in 0..200 {
+            let angle = 0.7 + 0.3 * f64::from(turn);
+            let height = (0.01 * f64::from(turn) - 1.0) * 0.99;
+            let around = (1.0 - height * height).sqrt();
+            let axis = [around * angle.cos(), around * angle.sin(), height];
+            assert_eq!(count(&straight(axis)), 5, "{axis:?}");
+            // Next to each axis, in every size that rounding can hide.
+            let tilt = 10.0_f64.powf(-0.1 * f64::from(turn));
+            for first in 0..3 {
+                let mut near = [tilt * angle.cos(), tilt * angle.sin(), 1.0];
+                near.rotate_left(first);
+                assert_eq!(count(&straight(near)), 5, "{near:?}");
+            }
+        }
+        for axis in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            let mut bent = straight(axis);
+            assert_eq!(count(&bent), 5, "{axis:?}");
+            bent[1] = bent[1].map(|value| value + 1.0e-6);
+            assert_eq!(count(&bent), 6, "{axis:?}");
+        }
     }
 
     #[test]

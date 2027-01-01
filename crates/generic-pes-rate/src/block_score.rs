@@ -4,7 +4,11 @@
 //! removed by a bead-wise basis change. A pivot that the factorization would
 //! replace by ±1 is refused: that replacement changes later Schur complements.
 
-use crate::logdet::{factor_cyclic, logdet_cyclic_strict};
+use ndarray::{Array2, ArrayView1, ArrayView2};
+use rgmin::vecops::{dot_slice, gemm, gemv, nrm2_slice, Dot2};
+
+use crate::logdet::{eliminate_cyclic, factor_cyclic, logdet_cyclic_strict};
+use crate::relative::complement;
 use crate::GenericPesError;
 
 pub struct BlockScore {
@@ -31,7 +35,7 @@ pub fn score_blocks(
     let p = diag.len();
     let (blocks, n_q, n_trans, basis) = reduce_translations(diag, n, spring, projectors)?;
     let phonon = spring_ring_kept_log(spring, p) * n_trans as f64;
-    let time_red = time.map(|t| reduce_time(t, n, &basis));
+    let time_red = time.map(|t| reduce_time(t, n, basis.as_ref()));
     let scored = score_transverse(&blocks, n_q, spring, time_red.as_deref())?;
     Ok(BlockScore {
         log_abs_kept: scored.log_abs_kept + phonon,
@@ -157,7 +161,7 @@ fn score_transverse(
             block[i * n + i] += tau;
         }
     }
-    let (log_shift, n_neg) = logdet_cyclic_strict(&shifted, n, spring)?;
+    let (log_shift, n_neg) = eliminate_cyclic(&shifted, n, spring)?;
     let mut n_kept_neg = n_neg;
     if lambda + tau < 0.0 {
         n_kept_neg = n_kept_neg.saturating_sub(1);
@@ -166,7 +170,7 @@ fn score_transverse(
         "time residual {residual} eigen_error {eigen_error} shift_bound {shift_error_bound} certified_gap {sigma} tau {tau}"
     );
     Ok(Transverse {
-        log_abs_kept: log_shift - (lambda + tau).abs().ln(),
+        log_abs_kept: log_shift - rgsafemath_core::ln_certified((lambda + tau).abs()),
         n_negative_kept: n_kept_neg,
         n_removed: 1,
         gap_ratio,
@@ -228,14 +232,12 @@ fn n_negative_shifted(
             block[i * n + i] += add;
         }
     }
-    let (_log, n_neg) = logdet_cyclic_strict(&shifted, n, spring)?;
+    let (_log, n_neg) = eliminate_cyclic(&shifted, n, spring)?;
     Ok(n_neg)
 }
 
 fn overlap(a: &[f64], b: &[f64]) -> f64 {
-    let na = a.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300);
-    let nb = b.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300);
-    a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>().abs() / (na * nb)
+    dot_slice(a, b).abs() / (nrm2_slice(a).max(1e-300) * nrm2_slice(b).max(1e-300))
 }
 
 fn inverse_iterate(
@@ -246,19 +248,19 @@ fn inverse_iterate(
 ) -> Result<(f64, Vec<f64>, f64), GenericPesError> {
     let factor = factor_cyclic(diag, n, spring, 1e-10)?;
     let mut v = normalize(v0);
-    let mut lambda = rayleigh_matvec(diag, n, spring, &v);
-    let mut residual = residual_norm(diag, n, spring, &v, lambda);
+    let mut lambda = rayleigh_matvec(diag, n, spring, &v)?;
+    let mut residual = residual_norm(diag, n, spring, &v, lambda)?;
     for _ in 0..30 {
         if residual < 1e-12 {
             break;
         }
         let y = factor.solve(&v)?;
-        if y.iter().map(|t| t * t).sum::<f64>() < 1e-30 {
+        if dot_slice(&y, &y) < 1e-30 {
             break;
         }
         v = normalize(&y);
-        lambda = rayleigh_matvec(diag, n, spring, &v);
-        residual = residual_norm(diag, n, spring, &v, lambda);
+        lambda = rayleigh_matvec(diag, n, spring, &v)?;
+        residual = residual_norm(diag, n, spring, &v, lambda)?;
     }
     Ok((lambda, v, residual))
 }
@@ -272,9 +274,10 @@ fn next_mode(
 ) -> Result<(f64, f64), GenericPesError> {
     // Move the known eigenpair to 1. The Rayleigh below is of the unshifted matrix.
     let alpha = 1.0 - lambda_mode;
-    let factor = factor_cyclic(diag, n, spring, 1e-6)?;
+    // The shift leads away from zero, so it cannot cancel the known eigenvalue.
+    let factor = factor_cyclic(diag, n, spring, 1e-6_f64.copysign(lambda_mode))?;
     let mt = factor.solve(mode)?;
-    let denom = 1.0 + alpha * dot(mode, &mt);
+    let denom = 1.0 + alpha * dot_slice(mode, &mt);
     if denom.abs() < 1e-14 {
         return Err(GenericPesError::SpectralExclusion(
             "rank-one shift for the time mode was singular".into(),
@@ -284,28 +287,31 @@ fn next_mode(
     for (i, slot) in v.iter_mut().enumerate() {
         let bead = i / n;
         let ang = 2.0 * std::f64::consts::PI * bead as f64 / diag.len() as f64;
-        *slot = (2.0 * ang).cos() + 0.3 * (3.0 * ang).sin() + 0.15 * ang.sin() + 0.25;
+        *slot = rgsafemath_core::cos_certified(2.0 * ang)
+            + 0.3 * rgsafemath_core::sin_certified(3.0 * ang)
+            + 0.15 * rgsafemath_core::sin_certified(ang)
+            + 0.25;
     }
     v = normalize(&project_out(&v, mode));
-    let mut value = rayleigh_matvec(diag, n, spring, &v);
-    let mut residual = residual_norm(diag, n, spring, &v, value);
+    let mut value = rayleigh_matvec(diag, n, spring, &v)?;
+    let mut residual = residual_norm(diag, n, spring, &v, value)?;
     for _ in 0..60 {
         if residual < 1e-10 {
             break;
         }
         let z = factor.solve(&v)?;
-        let scale = alpha * dot(mode, &z) / denom;
+        let scale = alpha * dot_slice(mode, &z) / denom;
         let mut y = z;
         for (yi, mti) in y.iter_mut().zip(&mt) {
             *yi -= scale * mti;
         }
         y = project_out(&y, mode);
-        if y.iter().map(|t| t * t).sum::<f64>() < 1e-30 {
+        if dot_slice(&y, &y) < 1e-30 {
             break;
         }
         v = normalize(&y);
-        value = rayleigh_matvec(diag, n, spring, &v);
-        residual = residual_norm(diag, n, spring, &v, value);
+        value = rayleigh_matvec(diag, n, spring, &v)?;
+        residual = residual_norm(diag, n, spring, &v, value)?;
     }
     // A loose Rayleigh value is not a gap. |ρ| − ‖r‖ only proposes a window;
     // the inertia count below is what excludes other eigenvalues.
@@ -317,59 +323,75 @@ fn next_mode(
     Ok((value, residual))
 }
 
-fn residual_norm(diag: &[Vec<f64>], n: usize, spring: f64, v: &[f64], lambda: f64) -> f64 {
-    let mv = matvec_cyclic(diag, n, spring, v);
-    let mut resid = 0.0;
-    for i in 0..v.len() {
-        let d = mv[i] - lambda * v[i];
-        resid += d * d;
+fn residual_norm(
+    diag: &[Vec<f64>],
+    n: usize,
+    spring: f64,
+    v: &[f64],
+    lambda: f64,
+) -> Result<f64, GenericPesError> {
+    let mut residual = matvec_cyclic(diag, n, spring, v)?;
+    for (r, v) in residual.iter_mut().zip(v) {
+        *r -= lambda * v;
     }
-    resid.sqrt()
+    Ok(nrm2_slice(&residual))
 }
 
 fn project_out(v: &[f64], q: &[f64]) -> Vec<f64> {
-    let d = dot(v, q) / dot(q, q).max(1e-300);
+    let d = dot_slice(v, q) / dot_slice(q, q).max(1e-300);
     v.iter().zip(q).map(|(a, b)| a - d * b).collect()
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
 fn normalize(v: &[f64]) -> Vec<f64> {
-    let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300);
+    let norm = nrm2_slice(v).max(1e-300);
     v.iter().map(|x| x / norm).collect()
 }
 
-fn rayleigh_matvec(diag: &[Vec<f64>], n: usize, spring: f64, v: &[f64]) -> f64 {
-    let mv = matvec_cyclic(diag, n, spring, v);
-    dot(&mv, v) / dot(v, v).max(1e-300)
+fn rayleigh_matvec(
+    diag: &[Vec<f64>],
+    n: usize,
+    spring: f64,
+    v: &[f64],
+) -> Result<f64, GenericPesError> {
+    let mv = matvec_cyclic(diag, n, spring, v)?;
+    Ok(dot_slice(&mv, v) / dot_slice(v, v).max(1e-300))
 }
 
-fn matvec_cyclic(diag: &[Vec<f64>], n: usize, spring: f64, v: &[f64]) -> Vec<f64> {
+fn block_view(block: &[f64], n: usize) -> Result<ArrayView2<'_, f64>, GenericPesError> {
+    ArrayView2::from_shape((n, n), block).map_err(|_| {
+        GenericPesError::InvalidInput(format!(
+            "a block of the ring has {} entries instead of {n} by {n}",
+            block.len()
+        ))
+    })
+}
+
+fn matvec_cyclic(
+    diag: &[Vec<f64>],
+    n: usize,
+    spring: f64,
+    v: &[f64],
+) -> Result<Vec<f64>, GenericPesError> {
     let p = diag.len();
-    let mut y = vec![0.0; p * n];
-    for bead in 0..p {
-        let prv = (bead + p - 1) % p;
-        let nxt = (bead + 1) % p;
-        for a in 0..n {
-            let mut s = 0.0;
-            for b in 0..n {
-                s += diag[bead][a * n + b] * v[bead * n + b];
-            }
-            s -= spring * v[prv * n + a];
-            s -= spring * v[nxt * n + a];
-            y[bead * n + a] = s;
-        }
+    let bead = |b: usize| &v[(b % p) * n..(b % p + 1) * n];
+    let mut y = Vec::with_capacity(p * n);
+    for (b, block) in diag.iter().enumerate() {
+        let own = gemv(block_view(block, n)?, ArrayView1::from(bead(b)));
+        let neighbors = bead(b + p - 1).iter().zip(bead(b + 1));
+        y.extend(
+            own.iter()
+                .zip(neighbors)
+                .map(|(own, (previous, next))| own - spring * previous - spring * next),
+        );
     }
-    y
+    Ok(y)
 }
 
 pub fn spring_ring_kept_log(spring: f64, beads: usize) -> f64 {
     let mut log = 0.0;
     for j in 1..beads {
-        let s = (std::f64::consts::PI * j as f64 / beads as f64).sin();
-        log += (4.0 * spring * s * s).ln();
+        let s = rgsafemath_core::sin_certified(std::f64::consts::PI * j as f64 / beads as f64);
+        log += rgsafemath_core::ln_certified(4.0 * spring * s * s);
     }
     log
 }
@@ -379,14 +401,14 @@ fn reduce_translations(
     n: usize,
     spring: f64,
     projectors: &[Vec<f64>],
-) -> Result<(Vec<Vec<f64>>, usize, usize, Vec<Vec<f64>>), GenericPesError> {
+) -> Result<(Vec<Vec<f64>>, usize, usize, Option<Array2<f64>>), GenericPesError> {
     if projectors.is_empty() {
-        return Ok((diag.to_vec(), n, 0, Vec::new()));
+        return Ok((diag.to_vec(), n, 0, None));
     }
     let locals = local_basis(projectors, n)?;
     for (bead, block) in diag.iter().enumerate() {
         for u in &locals {
-            let ray = local_rayleigh(block, u, spring);
+            let ray = local_rayleigh(block, u, spring)?;
             if ray.abs() > 1e-6 {
                 return Err(GenericPesError::InvalidInput(format!(
                     "bead {bead} does not annihilate a translation, rayleigh {ray}"
@@ -394,29 +416,24 @@ fn reduce_translations(
             }
         }
     }
-    let basis = transverse_basis(n, &locals);
-    let n_q = basis.len();
-    let mut blocks = Vec::with_capacity(diag.len());
-    for block in diag {
-        blocks.push(congruence(block, &basis));
+    let basis = complement(&locals, n)?;
+    if basis.ncols() + locals.len() != n {
+        return Err(GenericPesError::InvalidInput(
+            "the translation projectors are not orthogonal to each other".into(),
+        ));
     }
-    Ok((blocks, n_q, locals.len(), basis))
+    let blocks = diag
+        .iter()
+        .map(|block| congruence(block, &basis))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((blocks, basis.ncols(), locals.len(), Some(basis)))
 }
 
-fn local_rayleigh(block: &[f64], u: &[f64], spring: f64) -> f64 {
-    let n = u.len();
-    let mut mu = vec![0.0; n];
-    for a in 0..n {
-        let mut s = 0.0;
-        for b in 0..n {
-            s += block[a * n + b] * u[b];
-        }
-        mu[a] = s;
-    }
+fn local_rayleigh(block: &[f64], u: &[f64], spring: f64) -> Result<f64, GenericPesError> {
+    let image = gemv(block_view(block, u.len())?, ArrayView1::from(u));
     // The dynamical diagonal already contains 2 * spring from the two neighbors.
     // A pure translation has that spring contribution and nothing from V.
-    let quad = mu.iter().zip(u).map(|(a, b)| a * b).sum::<f64>();
-    quad - 2.0 * spring
+    Ok(image.dot2(&ArrayView1::from(u)) - 2.0 * spring)
 }
 
 fn local_basis(projectors: &[Vec<f64>], n: usize) -> Result<Vec<Vec<f64>>, GenericPesError> {
@@ -428,7 +445,7 @@ fn local_basis(projectors: &[Vec<f64>], n: usize) -> Result<Vec<Vec<f64>>, Gener
             ));
         }
         let mut u = q[..n].to_vec();
-        let norm = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let norm = nrm2_slice(&u);
         if norm < 1e-14 {
             return Err(GenericPesError::InvalidInput(
                 "a translation projector vanishes on the first bead".into(),
@@ -440,7 +457,7 @@ fn local_basis(projectors: &[Vec<f64>], n: usize) -> Result<Vec<Vec<f64>>, Gener
         let p = q.len() / n;
         for bead in 1..p {
             let mut w = q[bead * n..(bead + 1) * n].to_vec();
-            let wn = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let wn = nrm2_slice(&w);
             for x in &mut w {
                 *x /= wn.max(1e-300);
             }
@@ -462,65 +479,24 @@ fn local_basis(projectors: &[Vec<f64>], n: usize) -> Result<Vec<Vec<f64>>, Gener
     Ok(locals)
 }
 
-fn transverse_basis(n: usize, locals: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let mut cols = Vec::new();
-    for i in 0..n {
-        let mut v = vec![0.0; n];
-        v[i] = 1.0;
-        for q in locals.iter().chain(cols.iter()) {
-            let d = v.iter().zip(q).map(|(a, b)| a * b).sum::<f64>();
-            for (a, b) in v.iter_mut().zip(q) {
-                *a -= d * b;
-            }
-        }
-        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm > 1e-10 {
-            for x in &mut v {
-                *x /= norm;
-            }
-            cols.push(v);
-        }
-    }
-    cols
+/// `Bᵀ H B` for the columns of `B`, its rounding made symmetric.
+fn congruence(block: &[f64], basis: &Array2<f64>) -> Result<Vec<f64>, GenericPesError> {
+    let half = gemm(block_view(block, basis.nrows())?, basis.view());
+    let full = gemm(basis.t(), half.view());
+    let nq = basis.ncols();
+    Ok((0..nq * nq)
+        .map(|cell| {
+            let (a, b) = (cell / nq, cell % nq);
+            0.5 * (full[(a, b)] + full[(b, a)])
+        })
+        .collect())
 }
 
-fn congruence(block: &[f64], cols: &[Vec<f64>]) -> Vec<f64> {
-    let n = if cols.is_empty() { 0 } else { cols[0].len() };
-    let nq = cols.len();
-    let mut dc = vec![vec![0.0; n]; nq];
-    for (j, col) in cols.iter().enumerate() {
-        for a in 0..n {
-            let mut s = 0.0;
-            for b in 0..n {
-                s += block[a * n + b] * col[b];
-            }
-            dc[j][a] = s;
-        }
-    }
-    let mut out = vec![0.0; nq * nq];
-    for a in 0..nq {
-        for b in 0..nq {
-            out[a * nq + b] = cols[a].iter().zip(&dc[b]).map(|(x, y)| x * y).sum();
-        }
-    }
-    out
-}
-
-fn reduce_time(time: &[f64], n: usize, basis: &[Vec<f64>]) -> Vec<f64> {
-    if basis.is_empty() {
+fn reduce_time(time: &[f64], n: usize, basis: Option<&Array2<f64>>) -> Vec<f64> {
+    let Some(basis) = basis else {
         return time.to_vec();
-    }
-    let p = time.len() / n;
-    let nq = basis.len();
-    let mut out = vec![0.0; p * nq];
-    for bead in 0..p {
-        for (a, col) in basis.iter().enumerate() {
-            let mut s = 0.0;
-            for b in 0..n {
-                s += col[b] * time[bead * n + b];
-            }
-            out[bead * nq + a] = s;
-        }
-    }
-    out
+    };
+    time.chunks_exact(n)
+        .flat_map(|bead| gemv(basis.t(), ArrayView1::from(bead)))
+        .collect()
 }

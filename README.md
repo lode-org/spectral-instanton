@@ -15,7 +15,7 @@ the Snakemake workflow and the record checksums.
 | Path | What it is |
 |---|---|
 | [`crates/spectral-instanton`](crates/spectral-instanton) | The library, the `spectral-instanton` command, and optional Python bindings |
-| [`crates/generic-pes-rate`](crates/generic-pes-rate) | A finite-bead ring-polymer rate for a caller-supplied potential |
+| [`crates/generic-pes-rate`](crates/generic-pes-rate) | Rates on a potential of your own without LAPACK, as a library and as a command that asks any program for the surface: a cosine orbit with an error bar for up to 64 coordinates, and a ring of beads as an independent route |
 
 ## Prerequisites
 
@@ -23,7 +23,7 @@ A default build needs:
 
 - Linux on x86-64. Other platforms are not tested.
 - A Rust toolchain through [rustup](https://rustup.rs). The crate pins Rust
-  1.89.0 in `rust-toolchain.toml`, and rustup installs it on first use.
+  1.91.1 in `rust-toolchain.toml`, and rustup installs it on first use.
 - A system LAPACK and BLAS. On Debian or Ubuntu: `sudo apt-get install
   liblapack-dev libblas-dev` (or `libopenblas-dev`). On Fedora:
   `lapack-devel blas-devel`. On Arch: `lapack blas`.
@@ -68,8 +68,8 @@ prints:
 
 | `temperature_k` | `status` | `ln_kappa` | `stopping_bar.total` | `orbit.cosines` |
 |---|---|---|---|---|
-| 150.0 | `ok` | 8.161391858098668 | 7.97e-8 | 48 |
-| 100.0 | `ok` | 17.95865930404458 | 5.62e-8 | 96 |
+| 150.0 | `ok` | 8.16139185809867 | 9.89e-8 | 48 |
+| 100.0 | `ok` | 17.958659304044595 | 9.31e-8 | 96 |
 
 The last digits of `ln_kappa` can move with the BLAS library and the
 processor; the change stays inside the stopping bar. The whole run takes
@@ -89,19 +89,38 @@ cargo run --release --bin spectral-instanton -- rate examples/config/proton.toml
 ```
 
 This is a two-coordinate model at 150 K. Expected: one row with `status`
-`ok`, `ln_kappa` 1114.3970945222256, `stopping_bar.total` 6.6e-8,
+`ok`, `ln_kappa` 1114.397094522047, `stopping_bar.total` 8.5e-8,
 `orbit.cosines` 48 and `orbit.morse_index` 1.
 
 ### Reading the result
 
-- `status` is `ok` or `refused`. A refused row has no `ln_kappa`; its
+- `recommended` holds the rate to use, its estimated error and the reason.
+  Near, at and above the crossover temperature it is the uniform rate.
+  Far below it is `ln_kappa`, the plain rate of the single orbit.
+- `status` is `ok`, `noise-limited`, `bend-unfinished`, `uncertain`, `hill-undecided`
+  or `refused`. A `noise-limited` row has
+  a rate, but the forces are too noisy for the `certified` that was asked
+  for, or products from their differences are not exact enough: it has the
+  rate of `"production"`. A `bend-unfinished` row has a rate
+  whose bar lacks what a soft mode does. An `uncertain` row has a rate whose
+  error could not be measured, and a `hill-undecided` one has a rate over a
+  further hill without a bar. A refused row has no rate; its
   `refusal` field says why. The program does not print a partial rate as a
   success.
-- The exit status is 0 when at least one temperature gave a rate, 3 when
-  every temperature was refused (the report is still written), and 2 when
-  the configuration could not be read or run.
-- `ln_kappa` equals `log_determinant + phase + rotation + stable_modes −
-  action`, each listed under `components`.
+- The exit status is 0 when at least one temperature is `ok`, 3 when none
+  is (the report is still written), and 2 when the configuration could not
+  be read or run.
+- `formula` says what `ln_kappa` is. On a `gaussian` row it equals
+  `log_determinant + phase + rotation + stable_modes − action`, each listed
+  under `components`. On a `bend-integrated` row it is the rate
+  integrated over the soft bend, with the Gaussian value of one bent orbit
+  beside it under `bend`. The Corchado 2009 (CBE) surface of H + CH4 gives
+  such rows below 57.52 K. That is a property of the CBE surface and not of
+  the reaction. The value jumps where the formula changes.
+- `[internal_rotation]` in the configuration integrates the rate over a
+  hindered rotation of one part of the molecule and prints it under
+  `internal_rotation` beside the Gaussian rate. For OH + CH4 it lowers `κ`
+  by a factor of 4.3 at 300 K and 3.4 at 60 K.
 
 ## Documentation
 
@@ -114,7 +133,7 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
   repository root.
 - [Changelog](CHANGELOG.md).
 - [`crates/generic-pes-rate`](crates/generic-pes-rate/README.md): the
-  bead-space companion crate.
+  companion crate for a potential of your own.
 - [Reproduce the benchmark tables and figures](https://github.com/HaoZeke/spectral_instanton_repro).
 
 ## Tests
@@ -131,9 +150,10 @@ optimised.
 Tests that need the H + CH4 surface are marked ignored unless the crate is
 built with `--features cbe-surface`, which needs `python3` and `gfortran`.
 One test (`tests/golden_rule.rs`) runs a reference script and needs
-`python3` with `mpmath`, `numpy` and `scipy`. A few tests compare results
-bit for bit against values recorded with one OpenBLAS build and can fail
-with another; see [limitations](docs/orgmode/limitations.org).
+`python3` with `mpmath`, `numpy` and `scipy`. The tests of the
+`generic-pes-rate` command run a small `python3` program. What the tests
+assume about the BLAS and the C library is listed under
+[limitations](docs/orgmode/limitations.org).
 
 ## Citing
 

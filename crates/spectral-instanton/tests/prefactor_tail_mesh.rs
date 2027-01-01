@@ -477,20 +477,20 @@ enum CbeHillExpect {
 
 fn cbe_hill_expect(temperature: f64, label: &str) -> CbeHillExpect {
     let turning = if temperature == 300.0 {
-        -5.968_179_414_900_925e-6
+        -5.967_981_161_913_7e-6
     } else if temperature == 150.0 {
-        -9.662_254_816_291_214e-7
+        -9.662_277_742_562_1e-7
     } else if temperature == 100.0 {
-        -9.217_169_385_171_114e-7
+        -9.217_184_681_270_9e-7
     } else {
         panic!("no H+CH4 Hill expectation at {temperature} K");
     };
     let order = if temperature == 300.0 {
-        4.769_397_670_734_923
+        4.769_413_543_711_744
     } else if temperature == 150.0 {
-        3.571_918_956_303_135
+        3.571_918_304_001_548
     } else if temperature == 100.0 {
-        8.563_389_006_729_809
+        8.563_548_834_734_037
     } else {
         panic!("no H+CH4 Hill expectation at {temperature} K");
     };
@@ -514,18 +514,15 @@ fn cbe_hch4_300k_150k_100k_hill_and_clustered_gy_measurements() {
     let masses = cbe_masses();
     let d = masses.len();
     // Code-owned bead and CBE regression pins, not independent referees.
-    // 300 K is the repository bead 2.27340607912810677, stored as its nearest
-    // f64. The literal 2.273405554780679 sat 5.24e-7 below that bead; the mesh
-    // tracks the bead, so the pin is the bead and the pin bar is the 1e-7
-    // ln κ target rather than 8.4e-7.
-    // 150 K is 11.45022621209. Truncating it to 11.4502261 drops 1.12e-7,
-    // which is wider than this 1e-7 pin, so the pin stores the full code-owned
-    // value instead of widening the bar.
-    // 100 K is the unchirped cold value 28.543903951198.
+    // The pins were found on the surface with the rounded unit of its forces:
+    // the repository bead 2.27340607912810677 at 300 K, 11.45022621209 at
+    // 150 K and the unchirped cold value 28.543903951198 at 100 K. The exact
+    // unit moves them by -6.441e-7, 3.908e-6 and 8.774e-6. The pin bar is the
+    // 1e-7 ln κ target.
     let cases = [
-        (300.0_f64, 2.273_406_079_128_106_8_f64, 1.0e-7_f64),
-        (150.0_f64, 11.450_226_212_09_f64, 1.0e-7_f64),
-        (100.0_f64, 28.543_903_951_198_f64, 1.0e-7_f64),
+        (300.0_f64, 2.273_405_435_0_f64, 1.0e-7_f64),
+        (150.0_f64, 11.450_230_120_2_f64, 1.0e-7_f64),
+        (100.0_f64, 28.543_912_725_5_f64, 1.0e-7_f64),
     ];
     let gy_policy = PrefactorCertPolicy::gelfand_yaglom_fourth_order(LN_KAPPA_CERTIFICATION_BAR);
     let hill_policy = PrefactorCertPolicy::hill(LN_KAPPA_CERTIFICATION_BAR, Some(1));

@@ -3,6 +3,9 @@
 //! `cbe` calls the landed [`spectral_instanton::cbe_ln_kappa`] API.
 //! `coupled-cold` calls the landed [`spectral_instanton::cold_ln_kappa`] API.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 #[path = "common/proton_path.rs"]
 mod proton_path;
 

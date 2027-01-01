@@ -22,7 +22,10 @@ si-quantum-eckart --samples 6 --temperatures 150,100,50,20,10,5 \
 
 The exact column evaluates the analytic continuum transmission and its
 Boltzmann integral. Its reported bar combines the nested-grid change, the
-bounded omitted tail, and summation roundoff. Shooting uses the same atomic
+bounded omitted tail, and summation roundoff. The value now drops the first
+term of the midpoint error, which moves the numbers below by at most a third of
+their bar. From the crossover temperature on the command prints the exact
+columns alone. Shooting uses the same atomic
 units, mass, barrier, width, beta, and HVP-only surface. Times are medians and
 IQRs. Force and HVP counts are deterministic per sample.
 

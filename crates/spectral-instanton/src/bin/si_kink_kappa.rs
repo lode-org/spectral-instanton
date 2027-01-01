@@ -8,6 +8,9 @@
 //! One JSON object on stdout. The fluctuation products are directional.
 //! A node Hessian is not allocated.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 #[path = "common/proton_path.rs"]
 mod proton_path;
 

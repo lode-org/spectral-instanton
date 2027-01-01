@@ -2,7 +2,11 @@
 //! Reference BLAS is the serial paper path. Set a threaded BLAS to one thread
 //! before a timed run if the process is not linked to the reference library.
 
+use faer::linalg::matmul::triangular::{self, BlockStructure};
+use faer::{c64, Accum, MatMut, MatRef, Par};
+
 use crate::error::{SiError, SpdRefusal};
+use crate::outward::{div_up, neg_ln_one_minus_up};
 
 pub const EPS: f64 = f64::EPSILON;
 
@@ -58,6 +62,41 @@ pub fn project_out(q: &[f64], n: usize, rank: usize, r: &mut [f64]) {
     let qz = apply_q(q, n, rank, &z);
     for i in 0..n {
         r[i] -= qz[i];
+    }
+}
+
+/// Add `Σ_j weights[j] r_j r_jᵀ` to the lower half of `out`, with the row `r_j`
+/// of length `n` from the row-major `rows`. [`mirror_lower`] fills the other half.
+///
+/// The product runs on one thread, so its rounding does not depend on their
+/// number. It is not the rounding of a sum in the order of `j`.
+pub(crate) fn add_weighted_rows(out: &mut [f64], rows: &[f64], weights: &[f64], n: usize) {
+    if n == 0 || weights.is_empty() {
+        return;
+    }
+    let mut weighted = rows.to_vec();
+    for (row, weight) in weighted.chunks_exact_mut(n).zip(weights) {
+        row.iter_mut().for_each(|entry| *entry *= weight);
+    }
+    triangular::matmul(
+        MatMut::from_row_major_slice_mut(out, n, n),
+        BlockStructure::TriangularLower,
+        Accum::Add,
+        MatRef::from_column_major_slice(&weighted, n, weights.len()),
+        BlockStructure::Rectangular,
+        MatRef::from_row_major_slice(rows, weights.len(), n),
+        BlockStructure::Rectangular,
+        1.0,
+        Par::Seq,
+    );
+}
+
+/// Copy the lower half of the row-major `n` by `n` matrix `a` to its upper half.
+pub(crate) fn mirror_lower(a: &mut [f64], n: usize) {
+    for r in 1..n {
+        for c in 0..r {
+            a[c * n + r] = a[r * n + c];
+        }
     }
 }
 
@@ -190,18 +229,41 @@ pub fn eigh(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
     if a.len() != cells {
         return Err(SiError::value("symmetric eigenvalue length"));
     }
-    if a.iter().any(|v| !v.is_finite()) {
-        return Err(SiError::value("symmetric eigenvalue input is not finite"));
-    }
     let mat = ndarray::Array2::from_shape_vec((n, n), a.to_vec())
         .map_err(|_| SiError::value("symmetric eigenvalue length"))?;
+    eigh_of(mat)
+}
+
+/// The entries of `a` by rows, without a copy when it has them in this order.
+pub(crate) fn into_row_major(a: ndarray::Array2<f64>) -> Vec<f64> {
+    if a.is_standard_layout() {
+        let cells = a.len();
+        let (mut values, start) = a.into_raw_vec_and_offset();
+        values.truncate(start.unwrap_or(0) + cells);
+        values.drain(..start.unwrap_or(0));
+        values
+    } else {
+        a.iter().copied().collect()
+    }
+}
+
+/// [`eigh`] of a square matrix that the caller no longer needs.
+pub(crate) fn eigh_of(mat: ndarray::Array2<f64>) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let n = mat.nrows();
+    if n == 0 {
+        return Ok((vec![], vec![]));
+    }
+    if mat.iter().any(|v| !v.is_finite()) {
+        return Err(SiError::value("symmetric eigenvalue input is not finite"));
+    }
     let (w, vecs) = rgsaddle::eigensolve::faer_eigh(&mat)
         .map_err(|err| SiError::runtime(format!("faer_eigh: {err}")))?;
+    drop(mat);
     #[cfg(not(test))]
-    let v: Vec<f64> = vecs.iter().copied().collect();
+    let v = into_row_major(vecs);
     #[cfg(test)]
     let v = {
-        let mut v: Vec<f64> = vecs.iter().copied().collect();
+        let mut v = into_row_major(vecs);
         let orientation = TEST_EIGH_ORIENTATION.with(|cell| cell.get());
         if orientation != EigenvectorOrientation::Raw {
             for col in 0..n {
@@ -831,7 +893,7 @@ pub fn log_abs_det_qr(a: &[f64], n: usize) -> Result<f64, SiError> {
                 "QR log-det singular or near-zero diagonal {d:.3e} (tol {tol:.3e})"
             )));
         }
-        logs.push(d.ln());
+        logs.push(rgsafemath_core::ln_certified(d));
     }
     let log_det = rgsafemath_core::exact_sum_f64(&logs);
     if !log_det.is_finite() {
@@ -945,21 +1007,215 @@ pub fn solve_symmetric(factor: &SymFactor, rhs: &[f64]) -> Result<Vec<f64>, SiEr
     Ok(solved)
 }
 
+/// `A = Q T Q^T` of a symmetric matrix with the orthogonal `Q` as reflections and the
+/// tridiagonal `T`. It has the solutions with every shift of `A` for less than its eigenvectors.
+pub(crate) struct Tridiagonal {
+    n: usize,
+    reflections: Vec<f64>,
+    scales: Vec<f64>,
+    diagonal: Vec<f64>,
+    beside: Vec<f64>,
+}
+
+impl Tridiagonal {
+    pub(crate) fn new(a: ndarray::Array2<f64>) -> Result<Self, SiError> {
+        let n = a.nrows();
+        let order = i32::try_from(n)
+            .map_err(|_| SiError::value("symmetric tridiagonal dimension overflows"))?;
+        if n == 0 || a.ncols() != n {
+            return Err(SiError::value("symmetric tridiagonal length"));
+        }
+        if a.iter().any(|v| !v.is_finite()) {
+            return Err(SiError::value("symmetric tridiagonal input is not finite"));
+        }
+        // The matrix is symmetric, so its rows are its columns.
+        let mut reflections = into_row_major(a);
+        let (mut diagonal, mut beside) = (vec![0.0; n], vec![0.0; n - 1]);
+        let mut scales = vec![0.0; n - 1];
+        let mut info = 0i32;
+        let mut reduce = |work: &mut [f64], length: i32| unsafe {
+            lapack::dsytrd(
+                b'L',
+                order,
+                &mut reflections,
+                order,
+                &mut diagonal,
+                &mut beside,
+                &mut scales,
+                work,
+                length,
+                &mut info,
+            );
+        };
+        let mut best = [0.0];
+        reduce(&mut best, -1);
+        let length = best[0].max(1.0) as i32;
+        reduce(&mut vec![0.0; length as usize], length);
+        if info != 0 {
+            return Err(SiError::runtime(format!("dsytrd info {info}")));
+        }
+        Ok(Self {
+            n,
+            reflections,
+            scales,
+            diagonal,
+            beside,
+        })
+    }
+
+    fn turned(&self, transposed: u8, vector: &[f64]) -> Result<Vec<f64>, SiError> {
+        if vector.len() != self.n {
+            return Err(SiError::value("symmetric tridiagonal vector length"));
+        }
+        let (order, mut turned, mut info) = (self.n as i32, vector.to_vec(), 0i32);
+        let mut work = [0.0];
+        unsafe {
+            lapack::dormtr(
+                b'L',
+                b'L',
+                transposed,
+                order,
+                1,
+                &self.reflections,
+                order,
+                &self.scales,
+                &mut turned,
+                order,
+                &mut work,
+                1,
+                &mut info,
+            );
+        }
+        if info != 0 {
+            return Err(SiError::runtime(format!("dormtr info {info}")));
+        }
+        Ok(turned)
+    }
+
+    /// `Q^T x`.
+    pub(crate) fn inward(&self, x: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.turned(b'T', x)
+    }
+
+    /// `Q x`.
+    pub(crate) fn outward(&self, x: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.turned(b'N', x)
+    }
+
+    /// The smallest and the largest absolute eigenvalue.
+    pub(crate) fn extremes(&self) -> Result<[f64; 2], SiError> {
+        let (mut values, mut beside) = (self.diagonal.clone(), self.beside.clone());
+        let mut info = 0i32;
+        unsafe {
+            lapack::dsterf(self.n as i32, &mut values, &mut beside, &mut info);
+        }
+        if info != 0 {
+            return Err(SiError::runtime(format!("dsterf info {info}")));
+        }
+        let sizes = values.iter().map(|value| value.abs());
+        Ok(sizes.fold([f64::INFINITY, 0.0], |[low, high], size| {
+            [low.min(size), high.max(size)]
+        }))
+    }
+
+    /// `T x`.
+    pub(crate) fn times(&self, x: &[f64]) -> Vec<f64> {
+        let mut product: Vec<f64> = self.diagonal.iter().zip(x).map(|(d, x)| d * x).collect();
+        for (k, value) in self.beside.iter().enumerate() {
+            product[k] += value * x[k + 1];
+            product[k + 1] += value * x[k];
+        }
+        product
+    }
+
+    /// `(T - i shift)^-1 x`, by elimination with row interchanges.
+    pub(crate) fn resolvent(&self, shift: f64, x: &[f64]) -> Vec<c64> {
+        let n = self.n;
+        let zero = c64::new(0.0, 0.0);
+        let mut solved: Vec<c64> = x.iter().map(|&value| c64::new(value, 0.0)).collect();
+        // Rows of the upper triangle: the diagonal and the two entries to its right.
+        let mut upper = vec![[zero; 3]; n];
+        let entry = |k: usize| {
+            self.beside
+                .get(k)
+                .map_or(zero, |&value| c64::new(value, 0.0))
+        };
+        let mut row = [c64::new(self.diagonal[0], -shift), entry(0), zero];
+        for k in 0..n - 1 {
+            let mut below = [
+                entry(k),
+                c64::new(self.diagonal[k + 1], -shift),
+                entry(k + 1),
+            ];
+            if below[0].norm_sqr() > row[0].norm_sqr() {
+                std::mem::swap(&mut row, &mut below);
+                solved.swap(k, k + 1);
+            }
+            let share = below[0] / row[0];
+            upper[k] = row;
+            row = [below[1] - share * row[1], below[2] - share * row[2], zero];
+            let above = solved[k];
+            solved[k + 1] -= share * above;
+        }
+        upper[n - 1] = row;
+        for k in (0..n).rev() {
+            let mut rest = solved[k];
+            for (value, right) in upper[k][1..].iter().zip(k + 1..n) {
+                rest -= *value * solved[right];
+            }
+            solved[k] = rest / upper[k][0];
+        }
+        solved
+    }
+}
+
 /// Cholesky factor `A = L Lᵀ` of a symmetric positive definite matrix.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct SpdFactor {
     n: usize,
     factor: Vec<f64>,
 }
 
 impl SpdFactor {
-    /// `ln det A` from the diagonal of the Cholesky factor. It is zero for an
-    /// empty matrix.
+    /// The factor whose row-major lower triangle is `lower`.
+    pub(crate) fn from_lower(lower: &[f64], n: usize) -> Self {
+        Self {
+            n,
+            factor: to_col(lower, n, n),
+        }
+    }
+
+    /// Order of `A`.
+    pub fn order(&self) -> usize {
+        self.n
+    }
+
+    /// `ln det A`, twice the sum of the logarithms of the diagonal of `L`. It is
+    /// zero for an empty matrix.
     pub fn log_det(&self) -> f64 {
         let logs: Vec<f64> = (0..self.n)
-            .map(|i| self.factor[i * (self.n + 1)].ln())
+            .map(|i| rgsafemath_core::ln_certified(self.factor[i * (self.n + 1)]))
             .collect();
         2.0 * rgsafemath_core::exact_sum_f64(&logs)
+    }
+
+    /// `‖L‖₁ ‖L‖_∞`, a bound of `‖ |L| |Lᵀ| ‖₂`. The factor, and a solution
+    /// computed with it, are exact for a matrix within `γ_{3n+1} |L| |Lᵀ|` of
+    /// `A` (Higham, Accuracy and Stability of Numerical Algorithms (2002),
+    /// theorem 10.4, doi:10.1137/1.9780898718027).
+    pub fn growth(&self) -> f64 {
+        let mut rows = vec![0.0; self.n];
+        let mut widest = 0.0_f64;
+        for column in 0..self.n {
+            let mut sum = 0.0;
+            for row in column..self.n {
+                let entry = self.factor[column * self.n + row].abs();
+                sum += entry;
+                rows[row] += entry;
+            }
+            widest = widest.max(sum);
+        }
+        widest * rows.into_iter().fold(0.0, f64::max)
     }
 }
 
@@ -1078,6 +1334,92 @@ pub fn solve_spd_into(
         return Err(SpdRefusal::NonFiniteSolution);
     }
     Ok(())
+}
+
+/// `A⁻¹ B` with a factor returned by [`factor_spd`]. `b` and the result are
+/// row-major `n × nrhs`.
+pub fn solve_spd_columns(
+    factor: &SpdFactor,
+    b: &[f64],
+    nrhs: usize,
+) -> Result<Vec<f64>, SpdRefusal> {
+    spd_columns(factor, b, nrhs, |n, columns, x| {
+        let mut info = 0;
+        unsafe {
+            lapack::dpotrs(b'L', n, columns, &factor.factor, n, x, n, &mut info);
+        }
+        info
+    })
+}
+
+/// `L⁻¹ B` for the factor `A = L Lᵀ` returned by [`factor_spd`], so that
+/// `Bᵀ A⁻¹ B` is the Gram matrix of the result. `b` and the result are
+/// row-major `n × nrhs`.
+pub fn half_solve_spd_columns(
+    factor: &SpdFactor,
+    b: &[f64],
+    nrhs: usize,
+) -> Result<Vec<f64>, SpdRefusal> {
+    spd_columns(factor, b, nrhs, |n, columns, x| {
+        let mut info = 0;
+        unsafe {
+            lapack::dtrtrs(
+                b'L',
+                b'N',
+                b'N',
+                n,
+                columns,
+                &factor.factor,
+                n,
+                x,
+                n,
+                &mut info,
+            );
+        }
+        info
+    })
+}
+
+/// Checks and storage orders shared by the block solves. `lapack_solve` takes
+/// the order, the column count and the column-major right-hand sides, and
+/// returns LAPACK's `info`, which is zero on a NaN right-hand side.
+fn spd_columns(
+    factor: &SpdFactor,
+    b: &[f64],
+    nrhs: usize,
+    lapack_solve: impl FnOnce(i32, i32, &mut [f64]) -> i32,
+) -> Result<Vec<f64>, SpdRefusal> {
+    let n = factor.n;
+    let Some(cells) = n.checked_mul(nrhs) else {
+        return Err(SpdRefusal::DimensionOverflow);
+    };
+    if b.len() != cells {
+        return Err(SpdRefusal::RightHandSideDimension {
+            expected: cells,
+            found: b.len(),
+        });
+    }
+    let Ok(columns) = i32::try_from(nrhs) else {
+        return Err(SpdRefusal::LapackDimension { dimension: nrhs });
+    };
+    if b.iter().any(|value| !value.is_finite()) {
+        return Err(SpdRefusal::NonFiniteRightHandSide);
+    }
+    if cells == 0 {
+        return Ok(Vec::new());
+    }
+    let mut x = to_col(b, n, nrhs);
+    let info = lapack_solve(n as i32, columns, &mut x);
+    if info != 0 {
+        return Err(SpdRefusal::InvalidSolveArgument {
+            argument: info.abs(),
+        });
+    }
+    if x.iter().any(|value| !value.is_finite()) {
+        return Err(SpdRefusal::NonFiniteSolution);
+    }
+    // Column-major `n × nrhs` is row-major `nrhs × n`.
+    Ok(to_col(&x, nrhs, n))
 }
 
 /// Cholesky-factor a symmetric row-major matrix. LAPACK `dpotrf` stops at the
@@ -1228,7 +1570,7 @@ fn ldl_logabs_from_lower(acol: &mut [f64], n: usize, zero: f64) -> Result<(f64, 
             let a11 = diag[i + 1];
             let a01 = sub[i + 1];
             let det = a00 * a11 - a01 * a01;
-            acc += det.abs().ln();
+            acc += rgsafemath_core::ln_certified(det.abs());
             let tr = a00 + a11;
             let disc = (tr * tr - 4.0 * det).max(0.0).sqrt();
             let e1 = 0.5 * (tr - disc);
@@ -1242,7 +1584,7 @@ fn ldl_logabs_from_lower(acol: &mut [f64], n: usize, zero: f64) -> Result<(f64, 
             i += 2;
         } else {
             let val = diag[i];
-            acc += val.abs().ln();
+            acc += rgsafemath_core::ln_certified(val.abs());
             if val < -zero {
                 n_neg += 1;
             }
@@ -1267,6 +1609,31 @@ pub fn primed_logabs(
     n: usize,
     n_remove: usize,
 ) -> Result<(f64, usize, Vec<f64>), SiError> {
+    let primed = primed_determinant(a, n, n_remove, 0.0)?;
+    Ok((primed.log_abs, primed.negative, primed.removed))
+}
+
+/// `ln|det|` of a symmetric matrix without the eigenvalues nearest zero.
+pub struct PrimedDeterminant {
+    pub log_abs: f64,
+    pub negative: usize,
+    /// The eigenvalues that were left out.
+    pub removed: Vec<f64>,
+    /// Bound on the error of `log_abs`.
+    pub rounding: f64,
+}
+
+/// [`primed_logabs`] with a bound on its error, for a matrix whose entries are
+/// already off by an error matrix of spectral norm `input`.
+///
+/// No eigenvalue moves by more than the sum of that norm and of the backward
+/// error of the solver (Weyl), and `|ln(1 + x)| <= -ln(1 - |x|)`.
+pub fn primed_determinant(
+    a: &[f64],
+    n: usize,
+    n_remove: usize,
+    input: f64,
+) -> Result<PrimedDeterminant, SiError> {
     let evals = eigvalsh(a, n)?;
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&i, &j| evals[i].abs().total_cmp(&evals[j].abs()));
@@ -1281,8 +1648,9 @@ pub fn primed_logabs(
     for value in a {
         scale = scale.max(value.abs());
     }
-    let margin = rgsaddle::eigensolve::relative_zero_tolerance(scale, n);
-    let mut logabs = 0.0;
+    let margin = rgsaddle::eigensolve::relative_zero_tolerance(scale, n) + input;
+    let mut logabs = 0.0_f64;
+    let mut rounding = 0.0;
     let mut n_neg = 0usize;
     let mut unresolved = 0usize;
     let mut smallest_abs = f64::INFINITY;
@@ -1300,7 +1668,11 @@ pub fn primed_logabs(
             smallest_abs = smallest_abs.min(magnitude);
             continue;
         }
-        logabs += magnitude.ln();
+        let term = rgsafemath_core::ln_certified(magnitude);
+        logabs += term;
+        // One unit for the logarithm and half a unit for the sum.
+        rounding += 0.5 * EPS * (2.0 * term.abs() + logabs.abs())
+            + neg_ln_one_minus_up(div_up(margin, magnitude));
         if value < 0.0 {
             n_neg += 1;
         }
@@ -1313,7 +1685,12 @@ pub fn primed_logabs(
             smallest_abs,
         ));
     }
-    Ok((logabs, n_neg, dropped))
+    Ok(PrimedDeterminant {
+        log_abs: logabs,
+        negative: n_neg,
+        removed: dropped,
+        rounding,
+    })
 }
 
 /// log|det| from a dense LU via `rgsaddle::eigensolve::dense_logabsdet`.
@@ -1408,14 +1785,14 @@ pub fn cancelled_shift_logdet(
         if shifted == 0.0 {
             return Err(SiError::value("shift landed on an eigenvalue"));
         }
-        acc += shifted.abs().ln();
+        acc += rgsafemath_core::ln_certified(shifted.abs());
     }
     for lambda in removed {
         let shifted = lambda + alpha;
         if shifted == 0.0 {
             return Err(SiError::value("shift landed on a removed eigenvalue"));
         }
-        acc -= shifted.abs().ln();
+        acc -= rgsafemath_core::ln_certified(shifted.abs());
     }
     Ok(acc)
 }
@@ -1423,6 +1800,61 @@ pub fn cancelled_shift_logdet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tridiagonal_form_has_the_solutions_with_every_shift() {
+        // One, two and nine rows. The last matrix has the eigenvalue zero.
+        for n in [1, 2, 9] {
+            let factor = |i: usize, k: usize| (1.7 * i as f64 + 0.9 * (k * k) as f64).sin();
+            let a = ndarray::Array2::from_shape_fn((n, n), |(i, j)| {
+                let sign = |k: usize| if k % 2 == 0 { 1.0 } else { -0.5 };
+                (0..n.min(8))
+                    .map(|k| sign(k) * factor(i, k) * factor(j, k))
+                    .sum::<f64>()
+            });
+            let form = Tridiagonal::new(a.clone()).unwrap();
+            let x: Vec<f64> = (0..n).map(|i| (0.4 + i as f64).cos()).collect();
+            let inward = form.inward(&x).unwrap();
+            let close = |a: &[f64], b: &[f64]| {
+                assert!(
+                    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-11),
+                    "{a:?} {b:?}"
+                );
+            };
+            close(&form.outward(&inward).unwrap(), &x);
+            let product = form.outward(&form.times(&inward)).unwrap();
+            close(&product, &a.dot(&ndarray::arr1(&x)).to_vec());
+            let values = eigvalsh(&into_row_major(a.clone()), n).unwrap();
+            let sizes = values.iter().map(|value| value.abs());
+            let [low, high] = form.extremes().unwrap();
+            assert!((low - sizes.clone().fold(f64::MAX, f64::min)).abs() < 1e-13);
+            assert!((high - sizes.fold(0.0, f64::max)).abs() < 1e-13);
+            for shift in [0.3, 1e-3] {
+                // `(A - i s) (u + i v) = x`.
+                let solved = form.resolvent(shift, &inward);
+                let part = |of: fn(&c64) -> f64| {
+                    let along: Vec<f64> = solved.iter().map(of).collect();
+                    ndarray::Array1::from(form.outward(&along).unwrap())
+                };
+                let (u, v) = (part(|value| value.re), part(|value| value.im));
+                close(&(a.dot(&u) + &v * shift).to_vec(), &x);
+                close(&(a.dot(&v) - &u * shift).to_vec(), &vec![0.0; n]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_determinant_bar_is_not_below_the_logarithm_it_bounds() {
+        // A unit eigenvalue has no logarithm, so only the bound itself is left.
+        let shift = 1.017e-6;
+        let bar = primed_determinant(&[1.0], 1, 0, shift - EPS)
+            .unwrap()
+            .rounding;
+        // The smallest binary64 at or above `-ln(1 - shift)`, from mpmath.
+        let exact = 1.017_000_517_144_850_7e-6;
+        assert!(bar >= exact, "{bar:e} is below {exact:e}");
+        assert!(bar <= exact * (1.0 + 2e-15), "{bar:e}");
+    }
 
     #[test]
     fn positive_definite_factor_solves_and_refuses_the_indefinite() {
@@ -1520,6 +1952,52 @@ mod tests {
         let mut into = [f64::NAN; 3];
         solve_spd_into(&factor, &rhs, &mut into).expect("in-place solve");
         assert_eq!(into.as_slice(), owned.as_slice());
+    }
+
+    #[test]
+    fn a_cholesky_factor_gives_the_determinant_and_the_block_solves() {
+        let a = [4.0, 1.0, 0.5, 1.0, 3.0, 0.2, 0.5, 0.2, 2.0];
+        let factor = factor_spd(&a, 3).expect("finite factor");
+        // 4 (6 − 0.04) − 1 (2 − 0.1) + 0.5 (0.2 − 1.5) = 21.29.
+        assert!((factor.log_det() - 21.29_f64.ln()).abs() < 1e-15);
+        let b = [1.0, 0.0, -2.0, 3.0, 0.5, 1.0];
+        let x = solve_spd_columns(&factor, &b, 2).expect("block solve");
+        for column in 0..2 {
+            let rhs: Vec<f64> = (0..3).map(|row| b[row * 2 + column]).collect();
+            let single = solve_spd(&factor, &rhs).expect("single solve");
+            for row in 0..3 {
+                assert!((x[row * 2 + column] - single[row]).abs() < 1e-15);
+            }
+        }
+        let half = half_solve_spd_columns(&factor, &b, 2).expect("half solve");
+        for i in 0..2 {
+            for j in 0..2 {
+                let gram: f64 = (0..3).map(|k| half[k * 2 + i] * half[k * 2 + j]).sum();
+                let form: f64 = (0..3).map(|k| b[k * 2 + i] * x[k * 2 + j]).sum();
+                assert!((gram - form).abs() < 1e-14, "{gram} {form}");
+            }
+        }
+        // ‖|L||Lᵀ|‖₂ lies between ‖A‖₂ and its bound.
+        let largest = eigvalsh(&a, 3).expect("eigenvalues")[2];
+        assert!(factor.growth() >= largest && factor.growth() < 2.0 * largest);
+        assert!(matches!(
+            solve_spd_columns(&factor, &b, 3),
+            Err(SpdRefusal::RightHandSideDimension {
+                expected: 9,
+                found: 6
+            })
+        ));
+        assert!(matches!(
+            half_solve_spd_columns(&factor, &[f64::NAN; 3], 1),
+            Err(SpdRefusal::NonFiniteRightHandSide)
+        ));
+        assert!(matches!(
+            solve_spd_columns(&factor, &[], usize::MAX),
+            Err(SpdRefusal::DimensionOverflow)
+        ));
+        assert_eq!(solve_spd_columns(&factor, &[], 0), Ok(Vec::new()));
+        let empty = factor_spd(&[], 0).expect("empty factor");
+        assert_eq!((empty.log_det(), empty.growth()), (0.0, 0.0));
     }
 
     #[test]

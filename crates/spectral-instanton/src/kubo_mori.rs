@@ -30,7 +30,9 @@
 //!   doi:10.1039/D2FD00063F.
 
 use crate::error::SiError;
+use crate::golden::gauss_legendre;
 use crate::linalg;
+use crate::quad::gauss_legendre_rule;
 
 /// Logarithmic mean `Λ(p, q) = (p − q) / (ln p − ln q)` for `p, q > 0`,
 /// using the exact smooth Taylor limit near `p = q`.
@@ -45,7 +47,7 @@ pub fn log_mean(p: f64, q: f64) -> f64 {
         // = q * (1 + eps/2 - eps^2/12 + eps^3/24 - 19 eps^4/720).
         q * (1.0 + eps * (0.5 + eps * (-1.0 / 12.0 + eps * (1.0 / 24.0 - 19.0 * eps / 720.0))))
     } else {
-        (p - q) / ratio.ln()
+        (p - q) / rgsafemath_core::ln_certified(ratio)
     }
 }
 
@@ -121,7 +123,7 @@ pub fn eval_kubo_mori_real(
         let wq = quad_weights[q];
         let p: Vec<f64> = evals
             .iter()
-            .map(|&ev| (-beta * energies[q] + ev - max_exp).exp())
+            .map(|&ev| rgsafemath_core::exp_certified(-beta * energies[q] + ev - max_exp))
             .collect();
         for &pa in &p {
             z_shift += wq * pa;
@@ -176,7 +178,7 @@ pub fn eval_kubo_mori_real(
         return Err(SiError::runtime("non-positive Kubo-Mori partition sum"));
     }
     let inv_z = 1.0 / z_shift;
-    let log_z = z_shift.ln() + max_exp;
+    let log_z = rgsafemath_core::ln_certified(z_shift) + max_exp;
     let grad: Vec<f64> = first.iter().map(|&v| v * inv_z).collect();
     let mut cov = vec![0.0; m * m];
     for i in 0..m {
@@ -220,12 +222,12 @@ fn pauli_eval_at(e_grid: &[f64], s: f64, t: f64) -> (f64, f64, f64, f64) {
         } else {
             2.0
         } * (h / 3.0);
-        let a0 = 0.4 * (-0.5 * e).exp();
+        let a0 = 0.4 * rgsafemath_core::exp_certified(-0.5 * e);
         let b0 = -0.5 / (1.0 + e);
         let a = [0.8 / (1.0 + e), 0.35, 0.0];
         let b = [-0.65 / (1.0 + e), 0.0, 0.4];
         let v = [
-            0.25 * (e - 1.0).tanh() + s * a[0] + t * b[0],
+            0.25 * rgsafemath_core::tanh_certified(e - 1.0) + s * a[0] + t * b[0],
             s * a[1] + t * b[1],
             0.35 + s * a[2] + t * b[2],
         ];
@@ -234,9 +236,12 @@ fn pauli_eval_at(e_grid: &[f64], s: f64, t: f64) -> (f64, f64, f64, f64) {
         let rb = (v[0] * b[0] + v[1] * b[1] + v[2] * b[2]) / r;
         let ab = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let rab = (ab - ra * rb) / r;
-        let ex = 2.0 * (-1.4 * e - 2.2 + 0.9 * (e - 1.0).tanh() + s * a0 + t * b0).exp();
-        let ch = r.cosh();
-        let sh = r.sinh();
+        let ex = 2.0
+            * rgsafemath_core::exp_certified(
+                -1.4 * e - 2.2 + 0.9 * rgsafemath_core::tanh_certified(e - 1.0) + s * a0 + t * b0,
+            );
+        let ch = rgsafemath_core::cosh_certified(r);
+        let sh = rgsafemath_core::sinh_certified(r);
         zf += w * ex * ch;
         za += w * ex * (a0 * ch + ra * sh);
         zb += w * ex * (b0 * ch + rb * sh);
@@ -245,51 +250,13 @@ fn pauli_eval_at(e_grid: &[f64], s: f64, t: f64) -> (f64, f64, f64, f64) {
     let ga = za / zf;
     let gb = zb / zf;
     let cov_ab = zab / zf - ga * gb;
-    (zf.ln(), ga, gb, cov_ab)
-}
-
-fn gauss_legendre_01(n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut nodes = vec![0.0; n];
-    let mut weights = vec![0.0; n];
-    let m = n.div_ceil(2);
-    for i in 0..m {
-        let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        for _ in 0..30 {
-            let mut p1 = 1.0;
-            let mut p2 = 0.0;
-            for j in 1..=n {
-                let p3 = p2;
-                p2 = p1;
-                p1 = ((2 * j - 1) as f64 * z * p2 - (j - 1) as f64 * p3) / j as f64;
-            }
-            let pp = n as f64 * (z * p1 - p2) / (z * z - 1.0);
-            let dz = p1 / pp;
-            z -= dz;
-            if dz.abs() < 1e-15 {
-                break;
-            }
-        }
-        let mut p1 = 1.0;
-        let mut p2 = 0.0;
-        for j in 1..=n {
-            let p3 = p2;
-            p2 = p1;
-            p1 = ((2 * j - 1) as f64 * z * p2 - (j - 1) as f64 * p3) / j as f64;
-        }
-        let pp = n as f64 * (z * p1 - p2) / (z * z - 1.0);
-        let w = 2.0 / ((1.0 - z * z) * pp * pp);
-        nodes[i] = 0.5 * (1.0 - z);
-        nodes[n - 1 - i] = 0.5 * (1.0 + z);
-        weights[i] = 0.5 * w;
-        weights[n - 1 - i] = 0.5 * w;
-    }
-    (nodes, weights)
+    (rgsafemath_core::ln_certified(zf), ga, gb, cov_ab)
 }
 
 /// Run the two-channel noncommuting Pauli composition benchmark, verifying the
 /// exact unit-square Kubo–Mori covariance interaction identity and path
 /// attribution.
-pub fn pauli_composition_benchmark() -> PauliCompositionResult {
+pub fn pauli_composition_benchmark() -> Result<PauliCompositionResult, SiError> {
     let n_e = 2401usize;
     let e_grid: Vec<f64> = (0..n_e)
         .map(|i| 12.0 * i as f64 / (n_e - 1) as f64)
@@ -299,33 +266,33 @@ pub fn pauli_composition_benchmark() -> PauliCompositionResult {
     let lb = pauli_eval_at(&e_grid, 0.0, 1.0).0 - l0;
     let ljoint = pauli_eval_at(&e_grid, 1.0, 1.0).0 - l0;
 
-    let (nodes, weights) = gauss_legendre_01(16);
+    let rule = gauss_legendre(16)?;
     let mut cov_int = 0.0;
     let mut attr = [0.0, 0.0];
-    for (&s, &ws) in nodes.iter().zip(&weights) {
+    for (&s, &ws) in rule.phi.iter().zip(&rule.weight) {
         let (_, ga, gb, _) = pauli_eval_at(&e_grid, s, s);
         attr[0] += ws * ga;
         attr[1] += ws * gb;
-        for (&t, &wt) in nodes.iter().zip(&weights) {
+        for (&t, &wt) in rule.phi.iter().zip(&rule.weight) {
             let (_, _, _, cab) = pauli_eval_at(&e_grid, s, t);
             cov_int += ws * wt * cab;
         }
     }
     let exact_inter = ljoint - la - lb;
-    let naive_prod = (la + lb).exp();
-    let joint_val = ljoint.exp();
-    PauliCompositionResult {
+    let naive_prod = rgsafemath_core::exp_certified(la + lb);
+    let joint_val = rgsafemath_core::exp_certified(ljoint);
+    Ok(PauliCompositionResult {
         log_factor_a: la,
         log_factor_b: lb,
         log_factor_joint: ljoint,
         naive_product_factor: naive_prod,
         joint_factor: joint_val,
-        naive_relative_error: (la + lb - ljoint).exp_m1(),
+        naive_relative_error: rgsafemath_core::expm1_certified(la + lb - ljoint),
         exact_log_interaction: exact_inter,
         cov_integral_interaction: cov_int,
         interaction_abs_diff: (exact_inter - cov_int).abs(),
         path_attribution: attr,
-    }
+    })
 }
 
 /// Fourth-order positive panel moment compression for a nonnegative measure on
@@ -416,14 +383,21 @@ impl PositivePanelMoments {
     /// `∫_a^b exp(−β E) dμ(E)` using the precomputed moments (zero oracle calls).
     pub fn thermal_enclosure(&self, beta: f64) -> (f64, f64) {
         let lower = self.gauss_weights[0]
-            * (-beta * (self.mid + self.rad * self.gauss_nodes[0])).exp()
-            + self.gauss_weights[1] * (-beta * (self.mid + self.rad * self.gauss_nodes[1])).exp();
+            * rgsafemath_core::exp_certified(-beta * (self.mid + self.rad * self.gauss_nodes[0]))
+            + self.gauss_weights[1]
+                * rgsafemath_core::exp_certified(
+                    -beta * (self.mid + self.rad * self.gauss_nodes[1]),
+                );
         let upper = self.lobatto_weights[0]
-            * (-beta * (self.mid + self.rad * self.lobatto_nodes[0])).exp()
+            * rgsafemath_core::exp_certified(-beta * (self.mid + self.rad * self.lobatto_nodes[0]))
             + self.lobatto_weights[1]
-                * (-beta * (self.mid + self.rad * self.lobatto_nodes[1])).exp()
+                * rgsafemath_core::exp_certified(
+                    -beta * (self.mid + self.rad * self.lobatto_nodes[1]),
+                )
             + self.lobatto_weights[2]
-                * (-beta * (self.mid + self.rad * self.lobatto_nodes[2])).exp();
+                * rgsafemath_core::exp_certified(
+                    -beta * (self.mid + self.rad * self.lobatto_nodes[2]),
+                );
         (lower, upper)
     }
 }
@@ -440,7 +414,7 @@ pub fn compress_positive_spectrum<F: Fn(f64) -> f64>(
     if !(lo.is_finite() && hi.is_finite() && hi > lo && n_panels >= 1) {
         return Err(SiError::value("invalid spectrum compression range"));
     }
-    let (nodes01, weights01) = gauss_legendre_01(32);
+    let rule = gauss_legendre_rule(32)?;
     let mut panels = Vec::with_capacity(n_panels);
     let step = (hi - lo) / n_panels as f64;
     for k in 0..n_panels {
@@ -449,9 +423,8 @@ pub fn compress_positive_spectrum<F: Fn(f64) -> f64>(
         let mid = 0.5 * (a + b);
         let rad = 0.5 * (b - a);
         let mut m = [0.0; 4];
-        for (&u01, &w01) in nodes01.iter().zip(&weights01) {
-            let x = 2.0 * u01 - 1.0;
-            let dm = (2.0 * rad * w01) * spec(mid + rad * x);
+        for (&x, &w) in rule.nodes.iter().zip(&rule.weights) {
+            let dm = rad * w * spec(mid + rad * x);
             m[0] += dm;
             m[1] += dm * x;
             m[2] += dm * x * x;
@@ -468,7 +441,7 @@ mod tests {
 
     #[test]
     fn pauli_noncommutative_composition_matches_kubo_mori_interaction_and_attribution() {
-        let res = pauli_composition_benchmark();
+        let res = pauli_composition_benchmark().unwrap();
         assert!((res.naive_product_factor - 1.4775624354).abs() < 1e-6);
         assert!((res.joint_factor - 1.2451782036).abs() < 1e-6);
         assert!((res.naive_relative_error - 0.186627).abs() < 1e-4);
@@ -601,7 +574,7 @@ mod tests {
         let mut prev_w = f64::INFINITY;
         for n in [16usize, 32, 64, 128, 256] {
             let panels = compress_positive_spectrum(spec, 0.0, 12.0, n).unwrap();
-            let (nodes01, weights01) = gauss_legendre_01(32);
+            let rule = gauss_legendre(32).unwrap();
             let step = 12.0 / n as f64;
             let mut max_rel = 0.0_f64;
             for &beta in &betas {
@@ -611,7 +584,7 @@ mod tests {
                     lo_s += l;
                     hi_s += u;
                     let a = k as f64 * step;
-                    for (&u01, &w01) in nodes01.iter().zip(&weights01) {
+                    for (&u01, &w01) in rule.phi.iter().zip(&rule.weight) {
                         let e = a + step * u01;
                         ref_s += step * w01 * spec(e) * (-beta * e).exp();
                     }

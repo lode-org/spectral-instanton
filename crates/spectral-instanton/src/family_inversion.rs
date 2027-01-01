@@ -34,9 +34,9 @@
 use crate::acc1x::{converged_1d_scattering, ScatteringRate};
 use crate::error::SiError;
 use crate::goswami_factor::DunhamFamily;
+use crate::quad::gauss_legendre_rule;
 use crate::spectral::PI;
 use rgmin::aaa::{aaa, AaaParams, Barycentric};
-use rgmin::quadrature::gauss_legendre;
 
 /// Points of the height grid, uniform in `t = √(V‡ − V)`.
 const HEIGHT_NODES: usize = 480;
@@ -156,14 +156,14 @@ impl OrbitFunction {
 
 /// A cubic spline with not-a-knot ends.
 #[derive(Debug, Clone)]
-struct Spline {
+pub(crate) struct Spline {
     x: Vec<f64>,
     y: Vec<f64>,
     m: Vec<f64>,
 }
 
 impl Spline {
-    fn new(x: Vec<f64>, y: Vec<f64>) -> Result<Self, SiError> {
+    pub(crate) fn new(x: Vec<f64>, y: Vec<f64>) -> Result<Self, SiError> {
         let n = x.len();
         if n < 4 || y.len() != n {
             return Err(SiError::value("a spline needs four or more nodes"));
@@ -240,7 +240,7 @@ impl Spline {
     }
 
     /// Value, first and second derivative; the end cubic extends past the ends.
-    fn eval(&self, x: f64) -> (f64, f64, f64) {
+    pub(crate) fn eval(&self, x: f64) -> (f64, f64, f64) {
         let i = self.interval(x);
         let h = self.x[i + 1] - self.x[i];
         let a = self.x[i + 1] - x;
@@ -382,7 +382,7 @@ impl Side {
                 self.v_inf
             }
         } else {
-            let p = (-self.k * (x - self.x_end)).exp();
+            let p = rgsafemath_core::exp_certified(-self.k * (x - self.x_end));
             self.v_inf + self.a * p + self.b * p * p
         }
     }
@@ -458,8 +458,7 @@ impl InvertedBarrier {
         let curvature = OrbitFunction::fit(&energy, &curvature_values)?;
         let period = |e: f64| beta_c / ratio.eval(e).max(1.0e-12).sqrt();
 
-        let quad = gauss_legendre(ABEL_ORDER)
-            .map_err(|err| SiError::runtime(format!("rgmin::quadrature: {err}")))?;
+        let quad = gauss_legendre_rule(ABEL_ORDER)?;
         let depth = -energy[0];
         let t_max = depth.sqrt();
         let scale = 1.0 / (std::f64::consts::SQRT_2 * PI);
@@ -618,8 +617,7 @@ impl InvertedBarrier {
         let mean = OrbitFunction::fit(&energy, &mean_values)?;
         let period = |e: f64| beta_c / ratio.eval(e).max(1.0e-12).sqrt();
 
-        let quad = gauss_legendre(ABEL_ORDER)
-            .map_err(|err| SiError::runtime(format!("rgmin::quadrature: {err}")))?;
+        let quad = gauss_legendre_rule(ABEL_ORDER)?;
         let depth = -energy[0];
         let t_max = depth.sqrt();
         let scale = 1.0 / (std::f64::consts::SQRT_2 * PI);
@@ -793,7 +791,7 @@ mod tests {
         xm: &dyn Fn(f64) -> (f64, f64, f64),
         big_t: f64,
     ) -> (f64, f64, f64) {
-        let q = gauss_legendre(64).unwrap();
+        let q = gauss_legendre_rule(64).unwrap();
         let (mut tau, mut j1, mut h) = (0.0, 0.0, 0.0);
         for (phi, w) in q.nodes.iter().zip(&q.weights) {
             // t = T sin φ, φ ∈ [0, π/2], removes the endpoint singularity.

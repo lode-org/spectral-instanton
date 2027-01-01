@@ -3,12 +3,11 @@
 //! double well, each from close to its crossover to well below it.
 //!
 //! Both runs must return the same rate within the action tolerance, and the
-//! two-grid run must not use more surface gradients. The test is one function
-//! because the switch is process-wide.
+//! two-grid run must not use more surface gradients.
 
 use spectral_instanton::{
-    action_tolerance, coupled_masses, set_uniform_two_grid, uniform_ln_kappa_refined, ColdSystem,
-    CoupledWell, Eckart, Pes, SiError, KB_DEFAULT,
+    action_tolerance, coupled_masses, uniform_ln_kappa_refined_with, ColdSystem, CoupledWell,
+    Eckart, HillOptions, OrbitOptions, Pes, SiError, KB_DEFAULT,
 };
 
 fn crossover<P: Pes>(pes: &mut P, x_ts: &[f64], masses: &[f64]) -> f64 {
@@ -56,28 +55,28 @@ fn compare<P: Pes>(
     let mut compared = 0;
     for fraction in [0.95, 0.9, 0.8, 0.7, 0.6, 0.5, 0.35] {
         let temperature = fraction * t_c;
-        set_uniform_two_grid(false);
+        let solve = |hill: HillOptions| {
+            uniform_ln_kappa_refined_with(
+                &mut make(),
+                &system,
+                temperature,
+                0,
+                None,
+                &OrbitOptions::default(),
+                &hill,
+                |_, _| Ok(()),
+            )
+        };
         // A start from the saddle that the reference route itself refuses
         // says nothing about the acceptance test.
-        let doubled = match uniform_ln_kappa_refined(
-            &mut make(),
-            &system,
-            temperature,
-            0,
-            None,
-            |_, _| Ok(()),
-        ) {
+        let doubled = match solve(HillOptions::default().with_two_grid(false)) {
             Ok(rate) => rate,
             Err(error) => {
                 eprintln!("{label} T/Tc {fraction}: the doubling reference refused ({error}); not compared");
                 continue;
             }
         };
-        set_uniform_two_grid(true);
-        let estimated =
-            uniform_ln_kappa_refined(&mut make(), &system, temperature, 0, None, |_, _| Ok(()));
-        set_uniform_two_grid(false);
-        let estimated = estimated?;
+        let estimated = solve(HillOptions::default())?;
         let gap = (estimated.log_kappa - doubled.log_kappa).abs();
         eprintln!(
             "{label} T/Tc {fraction}: ln kappa {:.10} vs {:.10} (gap {gap:.2e}); cosines {} vs {}; orbit gradients {} vs {}; orbit products {} vs {}",

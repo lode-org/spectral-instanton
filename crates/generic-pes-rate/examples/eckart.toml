@@ -1,0 +1,13 @@
+# A hydrogen atom and the barrier 0.0156 sech²(x/0.9) in hartree and bohr. The
+# crossover temperature is 230 K.
+schema_version = 1
+temperatures = [300.0, 200.0, 100.0, 50.0]
+
+[system]
+name = "hydrogen atom at an Eckart barrier"
+masses_amu = [1.00782503207]
+
+[pes]
+kind = "eckart"
+barrier = 0.0156
+width = 0.9

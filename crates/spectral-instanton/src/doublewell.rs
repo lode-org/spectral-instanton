@@ -36,16 +36,17 @@ pub fn well(v0: f64) -> Well {
 }
 
 pub fn splitting(phi: f64, action: f64) -> f64 {
-    let theta = (1.0 / phi) * (action / (2.0 * PI)).sqrt() * (-action).exp();
+    let theta =
+        (1.0 / phi) * (action / (2.0 * PI)).sqrt() * rgsafemath_core::exp_certified(-action);
     2.0 * theta
 }
 
 fn half_length_omega() -> f64 {
-    (6.0 / LN_KAPPA_TARGET).ln()
+    rgsafemath_core::ln_certified(6.0 / LN_KAPPA_TARGET)
 }
 
 fn u_of(tau: f64, info: &Well) -> f64 {
-    let x = info.x0 * (0.5 * info.omega * tau).tanh();
+    let x = info.x0 * rgsafemath_core::tanh_certified(0.5 * info.omega * tau);
     (4.0 * info.v0 / info.x0.powi(4)) * (3.0 * x * x - info.x0 * info.x0)
 }
 
@@ -89,7 +90,7 @@ pub fn spectral_splitting(v0: f64) -> Result<Split, SiError> {
     let hw = hill::hill_log_ratio_with_index::<0>(&constant, nq, 1, beta, 0, Some(modes), true)?;
     let logdet_k = hk.logdet_inst + hk.tail;
     let logdet_w = hw.logdet_inst + hw.tail;
-    let phi2 = (logdet_k - logdet_w).exp();
+    let phi2 = rgsafemath_core::exp_certified(logdet_k - logdet_w);
     let phi = phi2.sqrt();
     Ok(Split {
         phi2,
@@ -321,17 +322,6 @@ impl CoupledWell {
     }
 }
 
-fn majorant_next_up(value: f64) -> f64 {
-    if value.is_nan() || value == f64::INFINITY {
-        value
-    } else if value == -0.0 {
-        f64::from_bits(1)
-    } else {
-        let bits = value.to_bits();
-        f64::from_bits(if value >= 0.0 { bits + 1 } else { bits - 1 })
-    }
-}
-
 impl Pes for CoupledWell {
     fn set_phase(&mut self, phase: crate::Phase) {
         self.phase = phase;
@@ -491,12 +481,10 @@ impl Pes for CoupledWell {
                 CertifiedQuantity::CoupledRealOrbit,
             )));
         }
-        let next_up = majorant_next_up;
-        let next_down = |value: f64| -next_up(-value);
-        let add_up = |a: f64, b: f64| next_up(a + b);
-        let mul_up = |a: f64, b: f64| next_up(a * b);
-        let mul_down = |a: f64, b: f64| next_down(a * b);
-        let div_up = |a: f64, b: f64| next_up(a / b);
+        let add_up = crate::outward::add_up;
+        let mul_up = crate::outward::mul_up;
+        let mul_down = crate::outward::mul_down;
+        let div_up = crate::outward::div_up;
         let mut coordinate = [0.0_f64; 2];
         for k in 0..orbit.k_count {
             for (axis, bound) in coordinate.iter_mut().enumerate() {
@@ -505,7 +493,7 @@ impl Pes for CoupledWell {
         }
         let x = coordinate[0];
         let y = coordinate[1];
-        let sqrt_v0 = next_down(self.v0.sqrt());
+        let sqrt_v0 = crate::outward::sqrt_down(self.v0);
         if sqrt_v0.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Err(SiError::uncertified(Uncertified::Invalid(
                 CertifiedQuantity::CoupledEnergyScale,
@@ -545,15 +533,14 @@ impl Pes for CoupledWell {
                 CertifiedQuantity::CoupledBernsteinOrbit,
             )));
         }
-        let next_up = majorant_next_up;
-        let next_down = |value: f64| -next_up(-value);
-        let add_up = |a: f64, b: f64| next_up(a + b);
-        let sub_up = |a: f64, b: f64| next_up(a - b);
-        let mul_up = |a: f64, b: f64| next_up(a * b);
-        let mul_down = |a: f64, b: f64| next_down(a * b);
-        let div_up = |a: f64, b: f64| next_up(a / b);
-        let div_down = |a: f64, b: f64| next_down(a / b);
-        let sqrt_up = |value: f64| next_up(value.sqrt());
+        let next_up = f64::next_up;
+        let add_up = crate::outward::add_up;
+        let sub_up = |a: f64, b: f64| add_up(a, -b);
+        let mul_up = crate::outward::mul_up;
+        let mul_down = crate::outward::mul_down;
+        let div_up = crate::outward::div_up;
+        let div_down = crate::outward::div_down;
+        let sqrt_up = crate::outward::sqrt_up;
         // On E_rho, |Im theta| <= pi (rho - rho^-1) / 4. Continue the real
         // asinh argument along the vertical segment. Its distance from either
         // branch point is at least 1 - q, where q = (exp(|Im theta|) - 1) / sigma.
@@ -578,7 +565,7 @@ impl Pes for CoupledWell {
                 CertifiedQuantity::ChirpSpan,
             )));
         }
-        let denominator = mul_down(next_down(1.0 - q), span);
+        let denominator = mul_down(crate::outward::sub_down(1.0, q), span);
         let displacement = div_up(mul_up(2.0, q), denominator);
         let major_axis = add_up(1.0, displacement);
         let root = sqrt_up(sub_up(mul_up(major_axis, major_axis), 1.0));
@@ -598,7 +585,7 @@ impl Pes for CoupledWell {
         }
         let x = coordinate[0];
         let y_coord = coordinate[1];
-        let sqrt_v0 = next_down(self.v0.sqrt());
+        let sqrt_v0 = crate::outward::sqrt_down(self.v0);
         if sqrt_v0.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Err(SiError::uncertified(Uncertified::Invalid(
                 CertifiedQuantity::CoupledEnergyScale,
@@ -906,6 +893,8 @@ fn coupled_gy_index(
 
 struct CoupledGyIndexResult {
     negative_modes: usize,
+    /// Rung widths and parities. The Morse-gate test reads them.
+    #[cfg(test)]
     parities: Vec<(usize, usize)>,
     hvps: u64,
 }
@@ -966,6 +955,7 @@ fn evaluate_coupled_gy_index(
     let negative_modes = resolve_gy_morse_index(unresolved, &parities)?;
     Ok(CoupledGyIndexResult {
         negative_modes,
+        #[cfg(test)]
         parities,
         hvps: gate_hvps,
     })
@@ -1091,6 +1081,7 @@ fn require_rate_bar(rate: CoupledLnKappa) -> Result<CoupledLnKappa, SiError> {
     Ok(rate)
 }
 
+#[cfg(test)]
 pub(crate) fn coupled_rate_candidate(beta: f64) -> Result<CoupledLnKappa, SiError> {
     coupled_candidate_with_surface(beta, &mut CoupledWell::new(1.0))
 }
@@ -1410,7 +1401,7 @@ fn coarse_jacobian(
             if hv.len() != d {
                 return Err(SiError::value("coarse Jacobian product length"));
             }
-            counter.add(1, 2);
+            counter.add_products(1);
             for a in 0..d {
                 columns[(t * d + a) * d + b] = hv[a];
             }
@@ -1423,8 +1414,9 @@ fn coarse_jacobian(
                 for b in 0..d {
                     let mut sum = 0.0;
                     for t in 0..nodes {
-                        let weight =
-                            weights[t] * (theta[t] * k as f64).cos() * (theta[t] * l as f64).cos();
+                        let weight = weights[t]
+                            * rgsafemath_core::cos_certified(theta[t] * k as f64)
+                            * rgsafemath_core::cos_certified(theta[t] * l as f64);
                         sum += weight * columns[(t * d + a) * d + b];
                     }
                     block[(k * d + a) * n_c + (l * d + b)] = sum;
@@ -1707,11 +1699,11 @@ fn sample_coupled(well: &CoupledWell, gamma: f64, panels: usize) -> Vec<f64> {
     let alpha = well.alpha();
     for j in 0..panels {
         let theta = 2.0 * PI * j as f64 / panels as f64;
-        let x = x0 * (gamma * theta.cos()).tanh();
+        let x = x0 * rgsafemath_core::tanh_certified(gamma * rgsafemath_core::cos_certified(theta));
         let y = alpha * x * x;
         let point = [x, y];
         for k in 0..modes {
-            let weight = (k as f64 * theta).cos();
+            let weight = rgsafemath_core::cos_certified(k as f64 * theta);
             for a in 0..2 {
                 coeff[k * 2 + a] += point[a] * weight;
             }
@@ -1746,11 +1738,11 @@ fn transverse_response(
         let theta = 2.0 * PI * j as f64 / panels as f64;
         let mut x = 0.0;
         for k in 0..modes {
-            x += coeff[k * 2] * (k as f64 * theta).cos();
+            x += coeff[k * 2] * rgsafemath_core::cos_certified(k as f64 * theta);
         }
         let value = x * x;
         for k in 0..modes {
-            square[k] += value * (k as f64 * theta).cos();
+            square[k] += value * rgsafemath_core::cos_certified(k as f64 * theta);
         }
     }
     let inv = 1.0 / panels as f64;
@@ -2122,10 +2114,10 @@ mod tests {
                 1_114.397_094_521_986,
                 8_181_u64,
                 13_813_u64,
-                9_090_u64,
+                909_u64,
             ),
-            (100.0, 2_150.621_843_544_566, 15_087, 20_719, 16_356),
-            (50.0, 5_274.948_415_490_536, 71_135, 82_399, 74_258),
+            (100.0, 2_150.621_843_544_566, 15_087, 20_719, 1_269),
+            (50.0, 5_274.948_415_490_536, 71_135, 82_399, 3_123),
         ];
         for (temperature, referee, expected_orbit_hvps, expected_total_hvps, expected_forces) in
             cases
@@ -2241,15 +2233,16 @@ mod tests {
             .first()
             .expect("saddle energy");
         let temp_pre_codata = crate::spectral::pre_codata_kelvin(300.0);
-        // Pre-CODATA referee 2.27340607912810677 (nearest f64: 2.2734060791281068).
-        let referee_ln_kappa = 2.273_406_079_128_106_8_f64;
+        // Pre-CODATA referee 2.27340607912810677, found on the surface with
+        // the rounded unit of its forces. The exact unit moves it by -6.441e-7.
+        let referee_ln_kappa = 2.273_405_435_0_f64;
         let got = crate::cbe::spectral_kappa(&mut pes, &x_ts, e_ts, temp_pre_codata)
             .expect("CBE 300 K spectral_kappa");
         let full = crate::cbe::cbe_ln_kappa(&mut pes, &x_ts, e_ts, temp_pre_codata)
             .expect("CBE 300 K cbe_ln_kappa");
         // The same rate without the Hessians of the orbit's Jacobian: every
         // node of the Hill grid is measured, as `spectral_kappa` does.
-        let measured = crate::cbe::uniform_ln_kappa_with_orbit(
+        let measured = crate::cbe::uniform_ln_kappa_dropping_hessians(
             &mut pes,
             &crate::ColdSystem {
                 masses: &crate::cbe::masses(),
@@ -2259,10 +2252,6 @@ mod tests {
                 periodic: false,
             },
             temp_pre_codata,
-            |_, _| {
-                crate::galerkin::clear_orbit_hessians();
-                Ok(())
-            },
         )
         .expect("CBE 300 K with every Hill Hessian measured");
         let ln_kappa = got.log_kappa;
@@ -2309,15 +2298,15 @@ mod tests {
         assert_eq!(got.nq, 128);
         // The determinant step uses the residual of the lifted 16-cosine orbit.
         assert_eq!(got.instanton.index, 1);
-        assert_eq!(got.calls.gradient, 2_262);
-        assert_eq!(got.calls.hessian, 1_746);
-        assert_eq!(full.forces, 2_262);
-        assert_eq!(full.orbit_hvps, 1_746);
+        assert_eq!(got.calls.gradient, 552);
+        assert_eq!(got.calls.hessian, 1_909);
+        assert_eq!(full.forces, 718);
+        assert_eq!(full.orbit_hvps, 1_909);
         // The orbit residual is charged from one Hessian at each of 9 nodes of
         // the half period, every eighth of the 128-node Hill grid.
         assert_eq!(full.orbit_response.products, 9 * 18);
-        assert_eq!(full.hvps, 2_335 + 9 * 18);
-        assert_eq!(full.forces + 2 * full.hvps, 6_932 + 2 * 9 * 18);
+        assert_eq!(full.hvps, 2_498 + 9 * 18);
+        assert_eq!(full.forces + 2 * full.hvps, 5_714 + 2 * 9 * 18);
         assert_eq!(active, 270);
     }
 

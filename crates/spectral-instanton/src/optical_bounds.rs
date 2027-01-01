@@ -192,7 +192,14 @@ pub fn combes_thomas_fd4_slope(
         // Numerically stable positive root: 2 rhs / (b + sqrt(b^2 + 4 a rhs))
         (2.0 * rhs) / (b + (b * b + 4.0 * a * rhs).sqrt())
     };
-    Ok((1.0 + u).acosh())
+    // cosh α = 1 + u, without the sum that drops a small u.
+    Ok(2.0 * rgsafemath_core::asinh_certified((0.5 * u).sqrt()))
+}
+
+/// `cosh x - 1`, without the cancellation of the two terms for small `x`.
+fn cosh_minus_one(x: f64) -> f64 {
+    let half = rgsafemath_core::sinh_certified(0.5 * x);
+    2.0 * half * half
 }
 
 /// Certified Combes–Thomas gap margins along a 1D chain of FD4 blocks
@@ -227,16 +234,16 @@ pub fn combes_thomas_fd4_gamma(
         }
         let mut penalty = 0.0;
         if i >= 1 {
-            penalty += abs_t1 * ((phi[i] - phi[i - 1]).cosh() - 1.0);
+            penalty += abs_t1 * cosh_minus_one(phi[i] - phi[i - 1]);
         }
         if i + 1 < n {
-            penalty += abs_t1 * ((phi[i] - phi[i + 1]).cosh() - 1.0);
+            penalty += abs_t1 * cosh_minus_one(phi[i] - phi[i + 1]);
         }
         if i >= 2 {
-            penalty += abs_t2 * ((phi[i] - phi[i - 2]).cosh() - 1.0);
+            penalty += abs_t2 * cosh_minus_one(phi[i] - phi[i - 2]);
         }
         if i + 2 < n {
-            penalty += abs_t2 * ((phi[i] - phi[i + 2]).cosh() - 1.0);
+            penalty += abs_t2 * cosh_minus_one(phi[i] - phi[i + 2]);
         }
         let g = gaps[i] - penalty;
         if g <= 0.0 {
@@ -292,19 +299,25 @@ impl ChebMinimaxInverse {
         }
         let d = 0.5 * (b + a);
         let c = 0.5 * (b - a);
-        let s = d / c;
-        let eta = (kappa - 1.0) / (kappa + 1.0);
-        let acosh_s = s.acosh();
-        let degree = ((1.0 / eta).acosh() / acosh_s).ceil().max(1.0) as usize;
-        let residual_bound = 1.0 / ((degree as f64) * acosh_s).cosh();
+        // `d/c = 1 + 2a/(b − a)`, and the inverse target is `1 + 2/(κ − 1)`. The
+        // half angle keeps a small excess over one.
+        let excess = a / c;
+        let acosh_s = 2.0 * rgsafemath_core::asinh_certified((0.5 * excess).sqrt());
+        let degree = (2.0 * rgsafemath_core::asinh_certified((1.0 / (kappa - 1.0)).sqrt())
+            / acosh_s)
+            .ceil()
+            .max(1.0) as usize;
+        let residual_bound = 1.0 / rgsafemath_core::cosh_certified((degree as f64) * acosh_s);
         let mut ab = Vec::with_capacity(degree.saturating_sub(1));
-        let mut t0 = 1.0;
-        let mut t1 = s;
+        // `T_k(d/c) − 1` and its steps, all positive. The recurrence of `T_k`
+        // itself has lost the interval once `d/c` rounds to one.
+        let mut step = excess;
+        let (mut u0, mut u1) = (0.0, excess);
         for _ in 1..degree {
-            let t2 = 2.0 * s * t1 - t0;
-            ab.push((2.0 * t1 / (c * t2), t0 / t2));
-            t0 = t1;
-            t1 = t2;
+            step += 2.0 * excess * (1.0 + u1);
+            let u2 = u1 + step;
+            ab.push((2.0 * (1.0 + u1) / (c * (1.0 + u2)), (1.0 + u0) / (1.0 + u2)));
+            (u0, u1) = (u1, u2);
         }
         Ok(Self {
             a,
@@ -587,8 +600,8 @@ pub fn nearest_pole_cells(poles: &[c64], a: f64, b: f64) -> Result<Vec<PoleCell>
                     "nearest_pole_cells: real-axis pole requires log-distance branch",
                 ));
             }
-            let u_lo = ((lo - xi) / yi).asinh();
-            let u_hi = ((hi - xi) / yi).asinh();
+            let u_lo = rgsafemath_core::asinh_certified((lo - xi) / yi);
+            let u_hi = rgsafemath_core::asinh_certified((hi - xi) / yi);
             cells.push(PoleCell {
                 lo,
                 hi,
@@ -639,7 +652,7 @@ pub fn pole_metric_mesh(
             cell_idx += 1;
         }
         let c = &cells[cell_idx];
-        let e = c.re + c.abs_im * (c.u_lo + (u - cum[cell_idx])).sinh();
+        let e = c.re + c.abs_im * rgsafemath_core::sinh_certified(c.u_lo + (u - cum[cell_idx]));
         edges.push(e);
     }
     edges.push(b);
@@ -944,9 +957,12 @@ pub fn validated_window_contour(
             stack.push((x, c));
             continue;
         }
-        let m_bound = (g_norm / (1.0 - r_disk * g_norm)) * (-beta * (c.re - a - r_disk)).exp();
+        let m_bound = (g_norm / (1.0 - r_disk * g_norm))
+            * rgsafemath_core::exp_certified(-beta * (c.re - a - r_disk));
         let ratio = (4.0 * m_bound * length / tol).max(1.0);
-        let order = (0.5 * ratio.log2()).ceil().max(1.0) as usize;
+        let order = (0.5 * rgsafemath_core::log2_certified(ratio))
+            .ceil()
+            .max(1.0) as usize;
         let (phi_nodes, w01) = if let Some(pair) = quad_cache.get(&order) {
             pair.clone()
         } else {
@@ -963,7 +979,12 @@ pub fn validated_window_contour(
             let z = x + diff * t01;
             let gz = invert_shifted(a_mat, z)?;
             let exp_arg = -(z - za) * beta;
-            let weight_z = diff * w * exp_arg.exp();
+            let exp_r = rgsafemath_core::exp_certified(exp_arg.re);
+            let exp_val = c64::new(
+                exp_r * rgsafemath_core::cos_certified(exp_arg.im),
+                exp_r * rgsafemath_core::sin_certified(exp_arg.im),
+            );
+            let weight_z = diff * w * exp_val;
             for i in 0..n {
                 for j in 0..n {
                     result[(i, j)] += gz[(i, j)] * weight_z;
@@ -1174,6 +1195,46 @@ mod tests {
         for &g in &gammas {
             assert!(g >= eta * gap - 1e-13, "g={g}");
         }
+    }
+
+    #[test]
+    fn combes_thomas_margins_keep_a_small_slope() {
+        // `1 - 1e6 (cosh 1e-8 - 1)`, which `cosh` minus one gives as 1.
+        let gamma = combes_thomas_fd4_gamma(&[1.0; 2], 1.0e6, 0.0, &[0.0, 1.0e-8]).unwrap();
+        for g in gamma {
+            assert!((g - 0.999_999_999_95).abs() < 1e-15, "g={g}");
+        }
+        // `acosh(1 + 5e-13)`.
+        let alpha = combes_thomas_fd4_slope(1.0e-12, 1.0, 0.0, 0.0).unwrap();
+        assert!(
+            (alpha / 9.999_999_999_999_582e-7 - 1.0).abs() < 1e-15,
+            "{alpha:e}"
+        );
+    }
+
+    #[test]
+    fn cheb_minimax_inverse_resolves_a_wide_interval() {
+        // `1 / cosh(8 acosh((1 + a) / (1 - a)))`.
+        let cheb = ChebMinimaxInverse::new(1.0e-12, 1.0, 2.0e10).unwrap();
+        assert_eq!(cheb.degree, 8);
+        assert!(
+            (cheb.residual_bound - 0.999999999872).abs() < 1e-15,
+            "{}",
+            cheb.residual_bound
+        );
+    }
+
+    #[test]
+    fn cheb_minimax_coefficients_keep_an_endpoint_below_the_rounding_of_one() {
+        // `1 - cosh((n - 2) θ) / cosh(n θ)` with `cosh θ = (1 + a) / (1 - a)`.
+        let cheb = ChebMinimaxInverse::new(1.0e-17, 1.0, 1.0e11).unwrap();
+        assert_eq!(cheb.degree, 1001);
+        let (_, beta) = cheb.ab[cheb.degree - 2];
+        assert!(
+            (1.0 - beta - 7.999999999893014e-14).abs() < 3e-16,
+            "{:e}",
+            1.0 - beta
+        );
     }
 
     #[test]

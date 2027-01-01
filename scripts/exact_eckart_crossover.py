@@ -5,7 +5,8 @@ transmission. It does not call the Rust rate and it does not evaluate the
 uniform connection. The comparison driver is `si-uniform-crossover`.
 
 Normalization: `V‡ = 1`, `hbar = 1`, opacity `gamma = 12`. A row is one
-`T/Tc` in `[0.7, 1.3]`. `b = Tc/T = beta/beta_c`.
+`T/Tc` in `[0.7, 1.3]`. `b = Tc/T = beta/beta_c`. `--opacity` and `--ratios`
+choose others.
 """
 
 from __future__ import annotations
@@ -126,10 +127,14 @@ def compare(reference: Path, rust_log: Path):
 
 
 def main():
+    global GAMMA, RATIOS
     parser = argparse.ArgumentParser()
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--rust-log", type=Path)
+    parser.add_argument("--opacity", type=mp.mpf, default=GAMMA)
+    parser.add_argument("--ratios", type=mp.mpf, nargs="+", default=RATIOS)
     args = parser.parse_args()
+    GAMMA, RATIOS = args.opacity, args.ratios
     if args.rust_log is None:
         emit_reference(args.reference)
     else:

@@ -20,6 +20,7 @@ use crate::cold::ColdRate;
 use crate::error::{RpiPcRefusal, SiError};
 use crate::linalg;
 use crate::pes::{Pes, Phase};
+use rgsafemath_core::SpdFactorError;
 
 const PI: f64 = std::f64::consts::PI;
 const MAX_NEWTON: usize = 64;
@@ -566,41 +567,24 @@ fn reduce_dense(ring: &Ring, offsets: &[usize], m: usize, blocks: &[Block]) -> V
 
 /// Inverse and `ln det` of a symmetric positive-definite matrix.
 fn cholesky_inverse(a: &[f64], m: usize, stage: &'static str) -> Result<(Vec<f64>, f64), SiError> {
+    let non_finite = || {
+        refuse(RpiPcRefusal::NonFinite {
+            stage: stage.into(),
+        })
+    };
     if a.iter().any(|v| !v.is_finite()) {
-        return Err(refuse(RpiPcRefusal::NonFinite {
+        return Err(non_finite());
+    }
+    let factor = crate::spd_chol::symmetric_part(a, m).map_err(|refusal| match refusal {
+        SpdFactorError::Pivot { column, .. } => refuse(RpiPcRefusal::NotMinimum {
             stage: stage.into(),
-        }));
-    }
-    let mut factor = a.to_vec();
-    let mut info = 0i32;
-    let order =
-        i32::try_from(m).map_err(|_| SiError::value("RPI+PC Hessian exceeds LAPACK range"))?;
-    unsafe {
-        lapack::dpotrf(b'L', order, &mut factor, order, &mut info);
-    }
-    if info != 0 {
-        return Err(refuse(RpiPcRefusal::NotMinimum {
-            stage: stage.into(),
-            info,
-        }));
-    }
-    let logdet = 2.0 * (0..m).map(|k| factor[k * m + k].ln()).sum::<f64>();
-    unsafe {
-        lapack::dpotri(b'L', order, &mut factor, order, &mut info);
-    }
-    if info != 0 {
-        return Err(refuse(RpiPcRefusal::NotMinimum {
-            stage: stage.into(),
-            info,
-        }));
-    }
-    // Column-major lower storage is the row-major upper triangle.
-    for row in 0..m {
-        for col in 0..row {
-            factor[row * m + col] = factor[col * m + row];
-        }
-    }
-    Ok((factor, finite(logdet, stage)?))
+            info: i32::try_from(column + 1).unwrap_or(i32::MAX),
+        }),
+        SpdFactorError::NonFinite { .. } => non_finite(),
+        SpdFactorError::Shape => SiError::value("the RPI+PC Hessian does not fit its ring"),
+    })?;
+    let inverse = factor.inverse().map_err(|_| non_finite())?;
+    Ok((inverse, finite(factor.log_det(), stage)?))
 }
 
 /// `P G Pᵀ`, the Green function on full bead coordinates.
@@ -822,7 +806,10 @@ fn symmetric_inverse(
             }
         }
     }
-    let logdet = values.iter().map(|v| v.abs().ln()).sum::<f64>();
+    let logdet = values
+        .iter()
+        .map(|v| rgsafemath_core::ln_certified(v.abs()))
+        .sum::<f64>();
     let negative = values.iter().filter(|v| **v < 0.0).count();
     Ok((
         inverse,
@@ -1214,13 +1201,19 @@ fn ln_leading_flux(
     let (nf, na, nb, f, m) = (counts[0], counts[1], counts[2], counts[3], counts[4]);
     let (da, db) = (steps[0], steps[1]);
     let two_pi_hbar = 2.0 * PI * hbar;
-    let ln_norm = -(4.0_f64).ln()
-        - 0.5 * nf as f64 * two_pi_hbar.ln()
-        - 0.5 * (na * f) as f64 * da.ln()
-        - 0.5 * (nb * f) as f64 * db.ln();
-    let ln_a = ln_norm + hbar.ln() + 0.5 * m as f64 * two_pi_hbar.ln() - 0.5 * logdet + (-phi).ln();
+    let ln_norm = -rgsafemath_core::ln_certified(4.0_f64)
+        - 0.5 * nf as f64 * rgsafemath_core::ln_certified(two_pi_hbar)
+        - 0.5 * (na * f) as f64 * rgsafemath_core::ln_certified(da)
+        - 0.5 * (nb * f) as f64 * rgsafemath_core::ln_certified(db);
+    let ln_a = ln_norm
+        + rgsafemath_core::ln_certified(hbar)
+        + 0.5 * m as f64 * rgsafemath_core::ln_certified(two_pi_hbar)
+        - 0.5 * logdet
+        + rgsafemath_core::ln_certified(-phi);
     finite(
-        ln_a - hbar.ln() + 0.5 * (two_pi_hbar / s2.abs()).ln() - action / hbar,
+        ln_a - rgsafemath_core::ln_certified(hbar)
+            + 0.5 * rgsafemath_core::ln_certified(two_pi_hbar / s2.abs())
+            - action / hbar,
         "leading flux",
     )
 }
@@ -1530,7 +1523,9 @@ fn reactant_terms<P: Pes>(
     let spatial = spatial_ab(pes, frame, calls, &ring, &path, &g, &t)?;
     let action = total * beads.energy[0];
     let delta = ring.da();
-    let ln_zr = -0.5 * (n * f) as f64 * delta.ln() - 0.5 * logdet - action / system.hbar;
+    let ln_zr = -0.5 * (n * f) as f64 * rgsafemath_core::ln_certified(delta)
+        - 0.5 * logdet
+        - action / system.hbar;
     Ok((
         [
             -spatial.quartic / 8.0,
@@ -2179,9 +2174,10 @@ pub fn ln_tst_flux<P: Pes>(
     let mut ln_z = 0.0;
     for value in values.iter().filter(|v| **v > 0.0) {
         let half = 0.5 * beta * hbar * value.sqrt();
-        ln_z -= half + (-(-2.0 * half).exp()).ln_1p();
+        ln_z -=
+            half + rgsafemath_core::ln1p_certified(-rgsafemath_core::exp_certified(-2.0 * half));
     }
-    let ln_flux = ln_z - beta * energy - (2.0 * PI * beta * hbar).ln();
+    let ln_flux = ln_z - beta * energy - rgsafemath_core::ln_certified(2.0 * PI * beta * hbar);
     finite(ln_flux, "transition-state flux")
 }
 

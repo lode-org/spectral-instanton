@@ -1,7 +1,8 @@
 // Hessians at caller-chosen times agree with the uniform fluctuation grid.
 use spectral_instanton::{
-    cosine_path, cosine_velocity, fluctuation_samples, fluctuation_samples_at, solve_orbit,
-    CallCounter, DoubleWell, ExternalMotion, OrbitFrame, OrbitSeed, Pes, PesDeriv, SiError,
+    cosine_path, cosine_velocity, fluctuation_samples, fluctuation_samples_at, solve_orbit_with,
+    CallCounter, DoubleWell, ExternalMotion, OrbitFrame, OrbitOptions, OrbitSeed, Pes, PesDeriv,
+    SiError,
 };
 
 fn saddle_rayleigh(h_ts: &[f64], mode: &[f64]) -> f64 {
@@ -38,7 +39,6 @@ fn quartic_curvature(v0: f64, x: f64) -> (f64, f64) {
 fn node_samples_match_the_uniform_grid() {
     // A double well with two anchored transverse springs, below crossover. The
     // springs anchor the particle, so its translations are not symmetries.
-    spectral_instanton::set_rigid_generators(false);
     let beta = 40.0;
     let v0 = 1.0;
     let k_t = 0.09;
@@ -57,7 +57,11 @@ fn node_samples_match_the_uniform_grid() {
         mode: &mode,
     };
     let mut counter = CallCounter::default();
-    let inst = solve_orbit(
+    let options = OrbitOptions {
+        rigid_generators: false,
+        ..OrbitOptions::default()
+    };
+    let inst = solve_orbit_with(
         &seed,
         &OrbitFrame {
             masses: &masses,
@@ -68,6 +72,7 @@ fn node_samples_match_the_uniform_grid() {
         &mut cell,
         &mut counter,
         1e-10,
+        &options,
     )
     .expect("orbit");
     let (k, d, nq) = (inst.k_count, masses.len(), 32);
@@ -224,7 +229,6 @@ fn mass_weighted_product<P: Pes>(pes: &mut P, geometry: &[f64], masses: &[f64]) 
 
 #[test]
 fn cosine_velocity_is_the_path_derivative() {
-    spectral_instanton::set_rigid_generators(false);
     let beta = 40.0;
     let h_ts = [-0.16];
     let mode = [1.0];
@@ -237,7 +241,11 @@ fn cosine_velocity_is_the_path_derivative() {
     };
     let mut well = DoubleWell::new(1.0);
     let mut counter = CallCounter::default();
-    let inst = solve_orbit(
+    let options = OrbitOptions {
+        rigid_generators: false,
+        ..OrbitOptions::default()
+    };
+    let inst = solve_orbit_with(
         &seed,
         &OrbitFrame {
             masses: &[1.0],
@@ -248,6 +256,7 @@ fn cosine_velocity_is_the_path_derivative() {
         &mut well,
         &mut counter,
         1e-10,
+        &options,
     )
     .expect("orbit");
     let (k, step) = (inst.k_count, 1e-5);

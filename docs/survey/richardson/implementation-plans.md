@@ -6,6 +6,11 @@ independent quantum referee. It does not rank marketing value.
 
 ## Priority summary
 
+The ranking is the one of the survey of 19 November 2026. Parts of all five plans
+now exist: rank 1 on model surfaces, rank 2 for the Eckart barrier, rank 3 except
+for the branch points of the inverted regime, rank 4 for one coordinate and rank 5
+for one coordinate and two states. `gap-matrix.md` says what each still misses.
+
 | Rank | Missing regime | Impact | Feasibility | Gate for a publishable claim |
 |---:|---|---|---|---|
 | 1 | Complete thermal RPI+PC | High: directly tests whether the present leading-order rates are accurate, not merely converged | High: directional third/fourth derivatives and Green actions already exist | Nonstatic collective term and reactant subtraction reproduce exact model-rate asymptotics and JCP 164, 024104 |

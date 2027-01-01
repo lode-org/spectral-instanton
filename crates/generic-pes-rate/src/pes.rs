@@ -3,7 +3,7 @@
 //! `gradient` is the derivative of the energy, dV/dx, not minus the force.
 //! `hessian` is the Cartesian second derivative, energy per length squared.
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PesOut {
     pub energy: Vec<f64>,
     pub gradient: Vec<f64>,

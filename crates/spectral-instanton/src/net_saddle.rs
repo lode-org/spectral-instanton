@@ -31,8 +31,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
-use ndarray::Array1;
-use rgsaddle::{index_at, IndexCheck};
+use ndarray::ArrayView1;
+use rgsaddle::IndexCheck;
+use rgsafemath_core::{log_add_exp_certified, log_sinh_positive};
 use rustfft::num_complex::Complex;
 
 use crate::certified_math;
@@ -43,7 +44,10 @@ use crate::cold::ColdSystem;
 use crate::error::SiError;
 use crate::forcegate::RgpotGate;
 use crate::galerkin::{cc_grid, dealias_m};
+use crate::index::settled_index;
 use crate::pes::Pes;
+use crate::log_domain::log_cosh;
+pub use crate::quantum_rate::eckart_exact_transmission;
 use crate::quantum_rate::{exact_eckart_rate, Eckart};
 use crate::spectral::KB_DEFAULT;
 use crate::surface::PesPoint;
@@ -247,49 +251,9 @@ fn ge(left: f64, right: f64) -> bool {
 
 fn kahan(sum: &mut f64, corr: &mut f64, term: f64) {
     let adjusted = term - *corr;
-    let next = *sum + adjusted;
-    *corr = (next - *sum) - adjusted;
+    let (next, err) = rgsafemath_core::two_sum(*sum, adjusted);
+    *corr = -err;
     *sum = next;
-}
-
-fn log_cosh(value: f64) -> f64 {
-    let magnitude = value.abs();
-    magnitude + libm::log1p(libm::exp(-2.0 * magnitude)) - std::f64::consts::LN_2
-}
-
-fn log_add_exp(left: f64, right: f64) -> f64 {
-    let largest = left.max(right);
-    largest + libm::log(libm::exp(left - largest) + libm::exp(right - largest))
-}
-
-fn log_sinh_positive(value: f64) -> Result<f64, SiError> {
-    if !gt(value, 0.0) {
-        return Err(SiError::value("positive sinh argument"));
-    }
-    if gt(value, 1.0) {
-        Ok(value + libm::log1p(-libm::exp(-2.0 * value)) - std::f64::consts::LN_2)
-    } else {
-        Ok(libm::log(libm::sinh(value)))
-    }
-}
-
-/// Analytic Eckart transmission, the reference for the uniform connection.
-pub fn eckart_exact_transmission(barrier: &Eckart, energy: f64) -> Result<f64, SiError> {
-    if !gt(energy, 0.0) {
-        return Err(SiError::value("positive scattering energy"));
-    }
-    let alpha = barrier.opacity();
-    let wave = 2.0 * alpha * (energy / barrier.barrier).sqrt();
-    let shape = (4.0 * alpha * alpha - PI.powi(2)).sqrt();
-    let log_numerator = std::f64::consts::LN_2 + 2.0 * log_sinh_positive(0.5 * wave)?;
-    let log_denominator = log_add_exp(log_cosh(wave), log_cosh(shape));
-    let probability = libm::exp(log_numerator - log_denominator);
-    if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
-        return Err(SiError::runtime(
-            "Eckart transmission left the probability interval",
-        ));
-    }
-    Ok(probability)
 }
 
 fn roundoff_of(terms: usize, scale: f64) -> Result<f64, SiError> {
@@ -323,10 +287,10 @@ fn interval_upper(value: Interval, what: &str) -> Result<f64, SiError> {
 }
 
 fn pinned_complex_exp(value: Complex<f64>) -> Complex<f64> {
-    let magnitude = libm::exp(value.re);
+    let magnitude = rgsafemath_core::exp_certified(value.re);
     Complex::new(
-        magnitude * libm::cos(value.im),
-        magnitude * libm::sin(value.im),
+        magnitude * rgsafemath_core::cos_certified(value.im),
+        magnitude * rgsafemath_core::sin_certified(value.im),
     )
 }
 
@@ -334,20 +298,20 @@ fn pinned_complex_sqrt(value: Complex<f64>) -> Complex<f64> {
     if value.re == 0.0 && value.im == 0.0 {
         return Complex::new(0.0, value.im);
     }
-    let magnitude = libm::hypot(value.re, value.im);
+    let magnitude = rgsafemath_core::hypot_certified(value.re, value.im);
     if value.re >= 0.0 {
         let real = ((magnitude + value.re) * 0.5).sqrt();
         Complex::new(real, value.im / (2.0 * real))
     } else {
-        let imaginary = libm::copysign(((magnitude - value.re) * 0.5).sqrt(), value.im);
+        let imaginary = ((magnitude - value.re) * 0.5).sqrt().copysign(value.im);
         Complex::new(value.im / (2.0 * imaginary), imaginary)
     }
 }
 
 fn pinned_complex_log(value: Complex<f64>) -> Complex<f64> {
     Complex::new(
-        libm::log(libm::hypot(value.re, value.im)),
-        libm::atan2(value.im, value.re),
+        rgsafemath_core::ln_certified(rgsafemath_core::hypot_certified(value.re, value.im)),
+        rgsafemath_core::atan2_certified(value.im, value.re),
     )
 }
 
@@ -360,19 +324,25 @@ fn pinned_complex_acosh(value: Complex<f64>) -> Complex<f64> {
 }
 
 fn pinned_complex_sinh_cosh(value: Complex<f64>) -> (Complex<f64>, Complex<f64>) {
-    let sine = libm::sin(value.im);
-    let cosine = libm::cos(value.im);
+    let sine = rgsafemath_core::sin_certified(value.im);
+    let cosine = rgsafemath_core::cos_certified(value.im);
     (
-        Complex::new(libm::sinh(value.re) * cosine, libm::cosh(value.re) * sine),
-        Complex::new(libm::cosh(value.re) * cosine, libm::sinh(value.re) * sine),
+        Complex::new(
+            rgsafemath_core::sinh_certified(value.re) * cosine,
+            rgsafemath_core::cosh_certified(value.re) * sine,
+        ),
+        Complex::new(
+            rgsafemath_core::cosh_certified(value.re) * cosine,
+            rgsafemath_core::sinh_certified(value.re) * sine,
+        ),
     )
 }
 
 fn pinned_complex_sin_cos(value: Complex<f64>) -> (Complex<f64>, Complex<f64>) {
-    let sine = libm::sin(value.re);
-    let cosine = libm::cos(value.re);
-    let sinh = libm::sinh(value.im);
-    let cosh = libm::cosh(value.im);
+    let sine = rgsafemath_core::sin_certified(value.re);
+    let cosine = rgsafemath_core::cos_certified(value.re);
+    let sinh = rgsafemath_core::sinh_certified(value.im);
+    let cosh = rgsafemath_core::cosh_certified(value.im);
     (
         Complex::new(sine * cosh, cosine * sinh),
         Complex::new(cosine * cosh, -sine * sinh),
@@ -401,10 +371,10 @@ fn coth_positive(gamma: f64) -> Result<f64, SiError> {
         return Err(SiError::value("the comparison wave is not positive"));
     }
     let twice = 2.0 * gamma;
-    if twice >= libm::log(f64::MAX) {
+    if twice >= rgsafemath_core::ln_certified(f64::MAX) {
         return Ok(1.0_f64.next_up());
     }
-    let value = 1.0 + 2.0 / (libm::exp(twice) - 1.0);
+    let value = 1.0 + 2.0 / (rgsafemath_core::exp_certified(twice) - 1.0);
     require_finite(value, "coth of the comparison wave")
 }
 
@@ -593,7 +563,7 @@ fn ellipse_strip_half_width(ellipse: &Ellipse, limits: &[Complex<f64>]) -> Resul
         ] {
             let modulus = root.norm();
             if gt(modulus, 0.0) && modulus.is_finite() {
-                let distance = libm::log(modulus).abs();
+                let distance = rgsafemath_core::ln_certified(modulus).abs();
                 if gt(distance, 0.0) && lt(distance, nearest) {
                     nearest = distance;
                 }
@@ -923,8 +893,8 @@ fn clearance_ellipse(focus: Complex<f64>, limits: &[Complex<f64>]) -> Result<Ell
     })?;
     let mu = 0.5 * nearest_mu;
     let semi = focus.norm();
-    let long = semi * libm::cosh(mu);
-    let short = semi * libm::sinh(mu);
+    let long = semi * rgsafemath_core::cosh_certified(mu);
+    let short = semi * rgsafemath_core::sinh_certified(mu);
     if !long.is_finite() || !short.is_finite() || !gt(long, semi) || !gt(short, 0.0) {
         return Err(SiError::runtime("the contour semi-axes are not finite"));
     }
@@ -969,10 +939,10 @@ fn eckart_ellipse(barrier: &Eckart, energy: f64) -> Result<(Ellipse, bool, f64),
     let below = !gt(energy, barrier.barrier);
     let turning = if below {
         let ratio = (barrier.barrier / energy).sqrt();
-        barrier.width * libm::acosh(ratio)
+        barrier.width * rgsafemath_core::acosh_certified(ratio)
     } else {
         let ratio = (barrier.barrier / energy).sqrt();
-        barrier.width * libm::acos(ratio)
+        barrier.width * rgsafemath_core::acos_certified(ratio)
     };
     if !(turning.is_finite() && ge(turning, 0.0)) {
         return Err(SiError::runtime("the Eckart turning point is not finite"));
@@ -1296,11 +1266,11 @@ fn connection(w_floor: f64, w0: f64, w2: f64) -> Result<(f64, f64, f64, f64), Si
             "the uniform connection wave is not positive",
         ));
     }
-    let log_sinh = log_sinh_positive(gamma)?;
+    let log_sinh = log_sinh_positive(gamma);
     let log_cosh_phi = log_cosh(phi);
     let log_num = 2.0 * log_sinh;
-    let log_den = log_add_exp(log_num, 2.0 * log_cosh_phi);
-    let probability = libm::exp(log_num - log_den);
+    let log_den = log_add_exp_certified(log_num, 2.0 * log_cosh_phi);
+    let probability = rgsafemath_core::exp_certified(log_num - log_den);
     if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
         return Err(SiError::runtime(
             "uniform transmission left the probability interval",
@@ -1318,10 +1288,10 @@ fn kemble_probability(w0: f64) -> Result<f64, SiError> {
         return Err(SiError::runtime("Kemble action is not finite"));
     }
     let probability = if !lt(w0, 0.0) {
-        let decay = libm::exp(-w0);
+        let decay = rgsafemath_core::exp_certified(-w0);
         decay / (1.0 + decay)
     } else {
-        1.0 / (1.0 + libm::exp(w0))
+        1.0 / (1.0 + rgsafemath_core::exp_certified(w0))
     };
     if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
         return Err(SiError::runtime(
@@ -1336,9 +1306,9 @@ fn ln_kemble(w0: f64) -> Result<f64, SiError> {
         return Err(SiError::runtime("Kemble action is not finite"));
     }
     let value = if !lt(w0, 0.0) {
-        -w0 - libm::log1p(libm::exp(-w0))
+        -w0 - rgsafemath_core::ln1p_certified(rgsafemath_core::exp_certified(-w0))
     } else {
-        -libm::log1p(libm::exp(w0))
+        -rgsafemath_core::ln1p_certified(rgsafemath_core::exp_certified(w0))
     };
     require_finite(value, "Kemble log transmission")
 }
@@ -1359,8 +1329,8 @@ fn ln_quadratic(w_floor: f64, w0: f64, w2: f64) -> Result<f64, SiError> {
             "the quadratic connection wave is not positive",
         ));
     }
-    let log_num = 2.0 * log_sinh_positive(gamma)?;
-    let log_den = log_add_exp(log_num, 2.0 * log_cosh(phi));
+    let log_num = 2.0 * log_sinh_positive(gamma);
+    let log_den = log_add_exp_certified(log_num, 2.0 * log_cosh(phi));
     require_finite(log_num - log_den, "quadratic log transmission")
 }
 
@@ -1377,8 +1347,8 @@ fn ln_uniform(w_floor: f64, w0: f64, w2: f64) -> Result<f64, SiError> {
             "the uniform connection wave is not positive",
         ));
     }
-    let log_num = 2.0 * log_sinh_positive(gamma)?;
-    let log_den = log_add_exp(log_num, 2.0 * log_cosh(phi));
+    let log_num = 2.0 * log_sinh_positive(gamma);
+    let log_den = log_add_exp_certified(log_num, 2.0 * log_cosh(phi));
     require_finite(log_num - log_den, "uniform log transmission")
 }
 
@@ -1419,12 +1389,19 @@ fn log_weighted_with_roundoff(terms: &[(f64, f64)]) -> Result<(f64, f64), SiErro
     let mut sum = 0.0;
     let mut corr = 0.0;
     for (value, weight) in terms {
-        kahan(&mut sum, &mut corr, weight * libm::exp(value - peak));
+        kahan(
+            &mut sum,
+            &mut corr,
+            weight * rgsafemath_core::exp_certified(value - peak),
+        );
     }
     if !gt(sum, 0.0) {
         return Err(SiError::runtime("the Boltzmann sum vanished"));
     }
-    let value = require_finite(peak + libm::log(sum), "the Boltzmann log-sum")?;
+    let value = require_finite(
+        peak + rgsafemath_core::ln_certified(sum),
+        "the Boltzmann log-sum",
+    )?;
     // Each term forms one difference, exponential, and product; Kahan
     // accumulation uses four operations. The final logarithm and addition
     // add two. The logarithm has additive error even at zero, hence the
@@ -1534,7 +1511,7 @@ fn weighted_action_bar(terms: &[(f64, f64)], bars: &[f64]) -> Result<f64, SiErro
         if !(bar.is_finite() && ge(*bar, 0.0)) {
             return Err(SiError::runtime("a node action bar is not a magnitude"));
         }
-        let weight = weight * libm::exp(*value - peak);
+        let weight = weight * rgsafemath_core::exp_certified(*value - peak);
         kahan(&mut mass, &mut mass_corr, weight);
         kahan(&mut acc, &mut acc_corr, weight * bar);
     }
@@ -1608,8 +1585,8 @@ fn eckart_log_integral(
     let mut quadratic_bounds = Vec::new();
     let mut action_bars = Vec::new();
     for (angle, weight) in theta.iter().zip(&weights) {
-        let node = 0.5 * upper * (1.0 - libm::cos(*angle));
-        let measure = 0.5 * upper * libm::sin(*angle) * weight;
+        let node = 0.5 * upper * (1.0 - rgsafemath_core::cos_certified(*angle));
+        let measure = 0.5 * upper * rgsafemath_core::sin_certified(*angle) * weight;
         if !gt(node, 0.0) || !gt(measure, 0.0) {
             continue;
         }
@@ -1685,7 +1662,7 @@ fn eckart_reference_probability(
         ThermalMap::Quadratic => ln_quadratic(floor, w0, w2)?,
         ThermalMap::Kemble => ln_kemble(w0)?,
     };
-    let probability = libm::exp(logarithm);
+    let probability = rgsafemath_core::exp_certified(logarithm);
     if !(probability.is_finite() && (0.0..=1.0).contains(&probability)) {
         return Err(SiError::runtime(
             "an Eckart reference probability left its unit interval",
@@ -1744,8 +1721,14 @@ fn monotone_log_quadrature_bar(
     }
     let lower = require_finite(lower - arithmetic, "the lower thermal enclosure")?;
     let upper_sum = require_finite(upper_sum + arithmetic, "the upper thermal enclosure")?;
-    let log_lower = require_finite(libm::log(lower), "the lower log enclosure")?;
-    let log_upper = require_finite(libm::log(upper_sum), "the upper log enclosure")?;
+    let log_lower = require_finite(
+        rgsafemath_core::ln_certified(lower),
+        "the lower log enclosure",
+    )?;
+    let log_upper = require_finite(
+        rgsafemath_core::ln_certified(upper_sum),
+        "the upper log enclosure",
+    )?;
     let lower_distance =
         require_finite((got - log_lower).abs(), "the lower log-enclosure distance")?;
     let upper_distance =
@@ -1887,7 +1870,7 @@ fn closed_midpoint_panel_budget(
         return Err(SiError::value("positive Eckart refinement budget inputs"));
     }
     let panels = if uniform {
-        libm::ceil(upper / target.sqrt())
+        (upper / target.sqrt()).ceil()
     } else {
         let cusp = opacity / beta_barrier.sqrt();
         if !cusp.is_finite() || !gt(cusp, 0.0) {
@@ -1896,7 +1879,9 @@ fn closed_midpoint_panel_budget(
             ));
         }
         let exponent = 2.0 / 3.0;
-        libm::ceil(upper * libm::pow(cusp, exponent) / (2.0 * libm::pow(target, exponent)))
+        (upper * rgsafemath_core::pow_certified(cusp, exponent)
+            / (2.0 * rgsafemath_core::pow_certified(target, exponent)))
+        .ceil()
     };
     if !panels.is_finite() || gt(panels, usize::MAX as f64) {
         return Err(SiError::runtime(
@@ -1963,23 +1948,26 @@ fn refined_closed_log(
             (fine - coarse).abs(),
             "the Eckart midpoint discretization change",
         )?;
-        let tail = require_finite(libm::exp(-upper), "the Eckart upper-tail bound")?;
+        let tail = require_finite(
+            rgsafemath_core::exp_certified(-upper),
+            "the Eckart upper-tail bound",
+        )?;
         let roundoff = roundoff_of(fine_panels, fine)?;
         let relative = require_finite(
             (discretization + tail + roundoff) / fine,
             "the Eckart relative quadrature change",
         )?;
         let log_kappa = require_finite(
-            beta_barrier + libm::log(fine),
+            beta_barrier + rgsafemath_core::ln_certified(fine),
             "the Eckart thermal log-rate",
         )?;
         let formation = roundoff_of(8, 1.0 + log_kappa.abs())?;
         let stop = require_finite(
-            (libm::log1p(relative) + formation).next_up(),
+            (rgsafemath_core::ln1p_certified(relative) + formation).next_up(),
             "the Eckart refinement stop criterion",
         )?;
         let successive = require_finite(
-            (libm::log(fine) - libm::log(coarse)).abs(),
+            (rgsafemath_core::ln_certified(fine) - rgsafemath_core::ln_certified(coarse)).abs(),
             "the midpoint successive difference",
         )?;
         last_stop = stop;
@@ -2026,7 +2014,7 @@ fn closed_midpoint(
         let scaled = (index as f64 + 0.5) * width;
         let log_probability =
             closed_eckart_log_probability(opacity, beta_barrier, scaled, uniform)?;
-        sum += libm::exp(log_probability - scaled);
+        sum += rgsafemath_core::exp_certified(log_probability - scaled);
     }
     let integral = require_finite(sum * width, "the closed Eckart thermal integral")?;
     if !gt(integral, 0.0) {
@@ -2316,8 +2304,9 @@ fn relax_reactant<P: Pes + Send + 'static>(
 /// One-dimensional continuum threshold along a cold orbit.
 ///
 /// [`Entrance::Bimolecular`] is refused before [`climb::relax_minimum`].
-/// A unimolecular entrance is that relaxation. The channel is not read
-/// from [`crate::cold::ColdSystem::molecule`]. The zero-point is the sum
+/// A unimolecular entrance is that relaxation. The motions that `motion`
+/// names are left out when the index of the saddle is counted. The channel is
+/// not read from [`crate::cold::ColdSystem::molecule`]. The zero-point is the sum
 /// over every bound mode. Below it the continuum threshold does not apply.
 /// Above it, the next-order contour is still refused: a molecular surface
 /// has no certified complex continuation. Each of those outcomes is
@@ -2338,10 +2327,12 @@ pub fn continuum_threshold<P: Pes + Send + 'static>(
         return Err(SiError::value("the saddle width does not match the masses").into());
     }
     let point = PesPoint::new(pes);
-    let mut check = IndexCheck::first_order();
-    check.lowest = saddle.len().min(check.lowest);
-    let index = index_at(&point, Array1::from_vec(saddle.to_vec()).view(), check)
-        .map_err(|err| SiError::runtime(format!("rgsaddle index: {err}")))?;
+    let index = settled_index(
+        &point,
+        ArrayView1::from(saddle),
+        IndexCheck::first_order(),
+        motion.into(),
+    )?;
     if index.negative != 1 {
         return Err(
             SiError::runtime(format!("the saddle index is {}, not 1", index.negative)).into(),
@@ -2393,9 +2384,8 @@ fn comparison_log(w0: f64, w2: f64) -> Result<f64, ComparisonRefusal> {
     if !gt(phi, 0.0) {
         return Err(ComparisonRefusal::Parabolic { alpha });
     }
-    let log_num = 2.0
-        * log_sinh_positive(gamma).map_err(|_| ComparisonRefusal::NotFinite { what: "sinh" })?;
-    let log_den = log_add_exp(log_num, 2.0 * log_cosh(phi));
+    let log_num = 2.0 * log_sinh_positive(gamma);
+    let log_den = log_add_exp_certified(log_num, 2.0 * log_cosh(phi));
     let log_probability = log_num - log_den;
     if !log_probability.is_finite() {
         return Err(ComparisonRefusal::NotFinite {
@@ -2406,7 +2396,7 @@ fn comparison_log(w0: f64, w2: f64) -> Result<f64, ComparisonRefusal> {
 }
 
 fn probability_from_log(log_probability: f64) -> Result<f64, ComparisonRefusal> {
-    let probability = libm::exp(log_probability);
+    let probability = rgsafemath_core::exp_certified(log_probability);
     if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
         return Err(ComparisonRefusal::NotFinite {
             what: "transmission",
@@ -2560,9 +2550,9 @@ fn gaussian_ellipse(height: f64, energy: f64) -> Result<(Ellipse, bool, f64), Si
     }
     let below = lt(energy, height);
     let turning = if below {
-        libm::log(height / energy).sqrt()
+        rgsafemath_core::ln_certified(height / energy).sqrt()
     } else if gt(energy, height) {
-        libm::log(energy / height).sqrt()
+        rgsafemath_core::ln_certified(energy / height).sqrt()
     } else {
         return Err(SiError::runtime(
             "the contour energy sits on the Gaussian barrier top",
@@ -4048,6 +4038,66 @@ mod tests {
             matches!(refusal, ContinuumRefusal::BelowZeroPoint { .. }),
             "{refusal}"
         );
+    }
+
+    /// Atoms on a line in three dimensions that a noisy spring pushes apart.
+    struct NoisyPair;
+
+    impl Pes for NoisyPair {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            _: u8,
+        ) -> crate::pes::PesDeriv {
+            let mut energy = Vec::with_capacity(n_geom);
+            let mut gradient = Vec::with_capacity(n_geom * n_dof);
+            for x in xs.chunks(n_dof) {
+                let u = [x[3] - x[0], x[4] - x[1], x[5] - x[2]];
+                let r = u.iter().map(|u| u * u).sum::<f64>().sqrt();
+                energy.push(-0.5 * (r - 1.0).powi(2));
+                let mut word = x.iter().fold(3u64, |word, x| {
+                    (word.rotate_left(7) ^ x.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                });
+                for dof in 0..6 {
+                    word = (word ^ (word >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    let noise = 1e-6 * ((word >> 11) as f64 / (1u64 << 52) as f64 - 1.0);
+                    let slope = -(r - 1.0) * u[dof % 3] / r;
+                    gradient.push(if dof < 3 { -slope } else { slope } + noise);
+                }
+            }
+            crate::pes::PesDeriv {
+                energy,
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+    }
+
+    #[test]
+    fn a_noisy_free_molecule_passes_the_index_check_of_the_threshold() {
+        use crate::spectral::ExternalMotion;
+        // An orbit of two coordinates: the check of the orbit, which comes after
+        // that of the index, refuses it.
+        let run = proton_system(150.0).expect("proton 150");
+        let refusal = |motion| {
+            continuum_threshold(
+                NoisyPair,
+                &run.rate,
+                run.beta,
+                &[1.0; 6],
+                &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                Entrance::Unimolecular,
+                motion,
+            )
+            .expect_err("no orbit of this molecule")
+            .to_string()
+        };
+        let free = refusal(ExternalMotion::Molecule { linear: true });
+        assert!(free.contains("do not match the masses"), "{free}");
+        let held = refusal(ExternalMotion::None);
+        assert!(held.contains("unresolved_morse"), "{held}");
     }
 
     #[test]

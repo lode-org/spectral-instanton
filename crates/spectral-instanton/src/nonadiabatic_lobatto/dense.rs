@@ -9,7 +9,18 @@ pub(super) fn symmetrize(a: &Array2<f64>) -> Array2<f64> {
     (a + &a.t()) * 0.5
 }
 
-pub(super) fn row_major(a: &Array2<f64>) -> Vec<f64> {
+/// [`symmetrize`] without a second matrix.
+pub(super) fn symmetrize_in_place(a: &mut Array2<f64>) {
+    for i in 0..a.nrows() {
+        a[[i, i]] = (a[[i, i]] + a[[i, i]]) * 0.5;
+        for j in 0..i {
+            let mean = (a[[i, j]] + a[[j, i]]) * 0.5;
+            (a[[i, j]], a[[j, i]]) = (mean, mean);
+        }
+    }
+}
+
+pub(crate) fn row_major(a: &Array2<f64>) -> Vec<f64> {
     a.iter().copied().collect()
 }
 
@@ -37,16 +48,6 @@ pub(super) fn from_row_major(
         .map_err(|_| SiError::runtime("dense block has the wrong size"))
 }
 
-/// Solution of `a x = b` for all columns of `b`.
-pub(super) fn solve_mat(a: &Array2<f64>, b: &Array2<f64>) -> Result<Array2<f64>, SiError> {
-    let (n, columns) = (a.nrows(), b.ncols());
-    from_row_major(
-        n,
-        columns,
-        linalg::solve_columns(&row_major(a), n, &row_major(b), columns)?,
-    )
-}
-
 /// `ln|det a|` and the number of negative eigenvalues of a symmetric block.
 /// An eigenvalue whose sign is inside the rounding of the solver is refused.
 pub(super) fn log_abs_inertia(a: &Array2<f64>) -> Result<(f64, usize), SiError> {
@@ -55,7 +56,7 @@ pub(super) fn log_abs_inertia(a: &Array2<f64>) -> Result<(f64, usize), SiError> 
 }
 
 /// Mass-weighted block `h_ij / sqrt(m_i m_j)` of a row-major Cartesian Hessian.
-pub(super) fn mass_weighted(hessian: &[f64], masses: &[f64]) -> Result<Array2<f64>, SiError> {
+pub(crate) fn mass_weighted(hessian: &[f64], masses: &[f64]) -> Result<Array2<f64>, SiError> {
     let d = masses.len();
     let mut weighted = from_row_major(d, d, hessian.to_vec())?;
     for ((row, column), value) in weighted.indexed_iter_mut() {

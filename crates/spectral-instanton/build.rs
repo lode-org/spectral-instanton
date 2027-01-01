@@ -29,6 +29,10 @@ fn git_path(name: &str) -> Option<PathBuf> {
 /// Record the commit for run provenance. Without `git` or outside a
 /// checkout the value is `unknown`; the build does not fail.
 fn emit_git_sha() {
+    // `.cargo/config.toml` of the repository sets it to the path of the
+    // checkout. The files below belong to the checkout that was built last, and
+    // Cargo does not look at those of another one with the same target directory.
+    println!("cargo:rerun-if-env-changed=SPECTRAL_INSTANTON_CHECKOUT");
     let git_sha = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()
@@ -48,8 +52,15 @@ fn emit_git_sha() {
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .and_then(|reference| git_path(reference.trim()))
-        .filter(|path| path.exists())
+        .and_then(|path| {
+            path.ancestors()
+                .find(|path| path.exists())
+                .map(PathBuf::from)
+        })
     {
+        // A packed branch has no file of its own. The next commit creates
+        // it, which changes the nearest directory above it. A missing path
+        // must not be listed: Cargo would then build the crate every time.
         println!("cargo:rerun-if-changed={}", reference.display());
     }
 }

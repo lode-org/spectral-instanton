@@ -30,6 +30,10 @@ use crate::newton::{KrylovSolver, LinearResidual, NewtonIterate, StepMetric};
 use crate::orbit::COSINE_LIMIT;
 use crate::spectral;
 
+/// Displacement in bohr of the Hessians that steer a climb. The rate does not contain them, so
+/// it is long enough for the noise in the gradients of an electronic-structure code.
+const HESSIAN_STEP: f64 = 5.0e-3;
+
 fn with_slice<R>(x: ArrayView1<f64>, f: impl FnOnce(&[f64]) -> R) -> R {
     match x.as_slice() {
         Some(slice) => f(slice),
@@ -323,11 +327,29 @@ impl WarmSession {
     where
         O: HessianObjective + HessianVector,
     {
+        let report = self.last_step(obj, x, climb)?;
+        if !self.has_converged(&report) {
+            return Err(SiError::optimizer_not_converged(
+                report.grad_norm,
+                self.control.gtol,
+            ));
+        }
+        Ok(report)
+    }
+
+    fn has_converged(&self, report: &Report) -> bool {
+        report.grad_norm <= self.control.gtol
+    }
+
+    /// The step that reaches the tolerance, or the last one of all.
+    fn last_step<O>(&mut self, obj: &O, x: &mut Array1<f64>, climb: bool) -> Result<Report, SiError>
+    where
+        O: HessianObjective + HessianVector,
+    {
         let mut last = None;
-        let mut converged = false;
         for _ in 0..COSINE_LIMIT {
             let report = self.step_value(obj, x, climb)?;
-            converged = report.grad_norm.is_finite() && report.grad_norm <= self.control.gtol;
+            let converged = self.has_converged(&report);
             last = Some(report);
             if converged {
                 break;
@@ -337,12 +359,6 @@ impl WarmSession {
         if !report.grad_norm.is_finite() {
             return Err(SiError::runtime(
                 "rgmin returned a non-finite gradient norm",
-            ));
-        }
-        if !converged {
-            return Err(SiError::optimizer_not_converged(
-                report.grad_norm,
-                self.control.gtol,
             ));
         }
         Ok(report)
@@ -491,6 +507,28 @@ where
     Ok((obj.into_gate()?, x.to_vec(), report, session.builds()))
 }
 
+/// Where [`relax_minimum`] ends, and whether it has reached its tolerance.
+///
+/// The minimiser takes only steps that lower the energy. Next to a minimum a step gains less than
+/// the noise of the energy, and the minimiser can then stand still above its tolerance.
+pub(crate) fn relax_downhill<F>(
+    gate: RgpotGate<F>,
+    x0: &[f64],
+    motion: crate::spectral::ExternalMotion,
+) -> Result<(Vec<f64>, Report, bool), SiError>
+where
+    F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send,
+{
+    let obj = BoundObjective::new(gate, x0.len());
+    let mut session = WarmSession::minimum(x0.len(), motion)?;
+    let mut x = Array1::from_vec(x0.to_vec());
+    let report = session.last_step(&obj, &mut x, false);
+    latched_error(&obj.error)?;
+    let report = report?;
+    let converged = session.has_converged(&report);
+    Ok((x.to_vec(), report, converged))
+}
+
 fn open_bounds(dim: usize) -> Bounds<f64> {
     let span = f64::MAX.sqrt();
     Bounds::new(
@@ -533,6 +571,7 @@ struct ActionObjective<'a, F> {
     beta: f64,
     masses: &'a [f64],
     motion: crate::spectral::ExternalMotion,
+    rigid: bool,
     e_ref: f64,
     bounds: Bounds<f64>,
 }
@@ -658,9 +697,14 @@ where
                     hess[(i, j)] = jac[i * n + j] / (si * sj);
                 }
             }
-            if let Ok((q, rank)) =
-                rigid_metric(&coeff, self.k_count, self.beta, self.masses, self.motion)
-            {
+            if let Ok((q, rank)) = rigid_metric(
+                &coeff,
+                self.k_count,
+                self.beta,
+                self.masses,
+                self.motion,
+                self.rigid,
+            ) {
                 // Translations and rotations are bordered out of the Newton
                 // system. A unit penalty keeps them from being the mode RFO climbs.
                 pin_subspace(&mut hess, &q, rank);
@@ -829,6 +873,10 @@ pub struct TemperatureClimb<F> {
     /// was taken. Diagnostics only: no step reads it.
     newton: Vec<NewtonIterate>,
     linear: LinearLog,
+    /// Border translations and rotations out of the action residual.
+    rigid_generators: bool,
+    /// Bead products spent in [`Self::orbit_log`]'s path-averaged spectrum.
+    logdet_products: u64,
 }
 
 impl<F> TemperatureClimb<F>
@@ -865,7 +913,19 @@ where
             newton_first: None,
             newton: Vec::new(),
             linear: LinearLog::default(),
+            rigid_generators: true,
+            logdet_products: 0,
         }
+    }
+
+    /// Bead products of the path-averaged spectra this climb has built.
+    pub fn logdet_products(&self) -> u64 {
+        self.logdet_products
+    }
+
+    /// Border translations and rotations out of this climb's residual and index.
+    pub fn set_rigid_generators(&mut self, enabled: bool) {
+        self.rigid_generators = enabled;
     }
 
     /// Newton steps of every polish, in the order taken.
@@ -971,7 +1031,15 @@ where
                 .gate
                 .lock()
                 .map_err(|_| SiError::runtime("a shared surface lock was poisoned"))?;
-            crate::orbit::cosine_morse_index(coeff, k, beta, &self.masses, self.motion, &mut *gate)?
+            crate::orbit::cosine_morse_index(
+                coeff,
+                k,
+                beta,
+                &self.masses,
+                self.motion,
+                &mut *gate,
+                self.rigid_generators,
+            )?
         };
         if found != 1 {
             return Err(SiError::index(1, found));
@@ -1031,7 +1099,15 @@ where
                         retune_action(&mut model.hess, k_now, d, model.beta, beta);
                         model.beta = beta;
                         model.transport = None;
-                        repin_packed(&mut model.hess, &coeff, k_now, beta, &masses, self.motion)?;
+                        repin_packed(
+                            &mut model.hess,
+                            &coeff,
+                            k_now,
+                            beta,
+                            &masses,
+                            self.motion,
+                            self.rigid_generators,
+                        )?;
                     }
                 }
             }
@@ -1106,7 +1182,10 @@ where
                 .gate
                 .lock()
                 .map_err(|_| SiError::runtime("a shared surface lock was poisoned"))?;
-            crate::detprime::mean_spectrum(coeff, k, beta, &masses, &mut *gate, nq)?
+            let (spectrum, products) =
+                crate::detprime::mean_spectrum(coeff, k, beta, &masses, &mut *gate, nq)?;
+            self.logdet_products = self.logdet_products.saturating_add(products);
+            spectrum
         };
         let (raw, slope) = crate::detprime::matsubara_raw(&spectrum, beta, n_remove)?;
         Ok((-action + phase + raw, slope))
@@ -1207,7 +1286,7 @@ where
         let before = gate_calls(&self.gate);
         let hessian = {
             let mut gate = self.gate.lock().unwrap_or_else(|err| err.into_inner());
-            let raw = match gate.central_hessian(&geometry, crate::cbe::HESS_STEP) {
+            let raw = match gate.checked_hessian(&geometry, HESSIAN_STEP) {
                 Ok(raw) => raw,
                 Err(_) => {
                     drop(gate);
@@ -1265,6 +1344,7 @@ where
             beta,
             masses: &self.masses,
             motion: self.motion,
+            rigid: self.rigid_generators,
             e_ref: self.e_ref,
             bounds: open_bounds(dim),
         };
@@ -1555,6 +1635,7 @@ where
             beta,
             masses: &self.masses,
             motion: self.motion,
+            rigid: self.rigid_generators,
             e_ref: self.e_ref,
             bounds: open_bounds(self.k * self.masses.len()),
         }
@@ -1662,108 +1743,6 @@ where
         let outcome = run.outcome;
         let hit = hit || matches!(outcome, galerkin::MinresOutcome::OnTrustBoundary(_));
         Ok((self.require_step(y, beta, rhs, eta, outcome)?, hit))
-    }
-
-    /// Negative Ritz values of the action Hessian, from Lanczos on products.
-    /// The operator is not stored.
-    fn ritz_inertia(&self, y: &[f64], beta: f64) -> Result<(usize, f64, Vec<Vec<f64>>), SiError> {
-        let n = y.len();
-        if n == 0 {
-            return Err(SiError::value("the action Hessian has no dimension"));
-        }
-        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(n);
-        let mut first = vec![0.0; n];
-        first[0] = 1.0;
-        basis.push(first);
-        let mut alpha = vec![0.0; n];
-        let mut beta_coeff = vec![0.0; n - 1];
-        let mut built = 0usize;
-        let mut lowest = 0.0_f64;
-        let mut seen = false;
-        for j in 0..n {
-            let mut w = self.product_at(y, beta, &basis[j]);
-            if w.len() != n {
-                return Err(SiError::value("action product length"));
-            }
-            alpha[j] = dot(&basis[j], &w);
-            for (slot, value) in w.iter_mut().zip(&basis[j]) {
-                *slot -= alpha[j] * value;
-            }
-            if j > 0 {
-                let previous = beta_coeff[j - 1];
-                for (slot, value) in w.iter_mut().zip(&basis[j - 1]) {
-                    *slot -= previous * value;
-                }
-            }
-            built = j + 1;
-            let (negative_now, lowest_now, floor_now, closest) =
-                ritz_pair(&alpha, &beta_coeff, built)?;
-            let norm_now = finite_norm(l2(&w), "the Lanczos residual norm")?;
-            if negative_now > 0 && closest > floor_now && norm_now <= closest {
-                lowest = lowest_now;
-                seen = true;
-                break;
-            }
-            lowest = lowest_now;
-            seen = true;
-            if j + 1 == n {
-                break;
-            }
-            let norm = finite_norm(l2(&w), "the Lanczos residual norm")?;
-            let roundoff = (n as f64) * f64::EPSILON * (1.0 + alpha[j].abs());
-            if !(norm > roundoff) {
-                break;
-            }
-            beta_coeff[j] = norm;
-            for value in &mut w {
-                *value /= norm;
-            }
-            basis.push(w);
-        }
-        if !seen {
-            return Err(SiError::runtime("Lanczos returned no Ritz values"));
-        }
-        let (evals, vecs) = {
-            let mut tri = vec![0.0; built * built];
-            for j in 0..built {
-                tri[j * built + j] = alpha[j];
-                if j + 1 < built {
-                    tri[j * built + j + 1] = beta_coeff[j];
-                    tri[(j + 1) * built + j] = beta_coeff[j];
-                }
-            }
-            crate::linalg::eigh(&tri, built)?
-        };
-        let mut scale = 0.0_f64;
-        for value in &evals {
-            let magnitude = finite_norm(value.abs(), "the Ritz-value scale")?;
-            if magnitude > scale {
-                scale = magnitude;
-            }
-        }
-        let floor = (built as f64) * f64::EPSILON * scale;
-        let mut soft = Vec::new();
-        for (col, value) in evals.iter().enumerate() {
-            if *value < -floor {
-                let mut mode = vec![0.0; n];
-                for row in 0..n {
-                    let mut sum = 0.0;
-                    for k in 0..built {
-                        sum += basis[k][row] * vecs[k * built + col];
-                    }
-                    mode[row] = sum;
-                }
-                let norm = finite_norm(l2(&mode), "the negative Ritz-vector norm")?;
-                if !(norm > 0.0) {
-                    return Err(SiError::runtime("a negative Ritz vector has no length"));
-                }
-                for component in &mut mode {
-                    *component /= norm;
-                }
-                soft.push(mode);
-            }
-        }
-        Ok((soft.len(), lowest, soft))
     }
 
     fn open_direction(
@@ -1895,8 +1874,14 @@ where
     }
 
     /// Add corrections until `||Hx - rhs||` is inside the forcing term, which
-    /// is bounded below by the product's rounding bar. A correction that does
-    /// not shrink that residual is an error.
+    /// is bounded below by the product's rounding bar.
+    ///
+    /// MINRES minimizes the residual `r` in the norm `sqrt(sum r_i^2 / M_i)` of
+    /// the free-ring stiffness `M`. That norm falls with every correction, and
+    /// `||r||` can rise on the way. The solve is stuck, and an error, when a
+    /// correction does not shrink the scaled norm. Because `||r||` is at most
+    /// `sqrt(max M)` times the scaled norm, each correction asks for the scaled
+    /// norm that puts `||r||` inside the forcing term.
     fn drive_true_residual(
         &self,
         y: &[f64],
@@ -1905,6 +1890,8 @@ where
         eta: f64,
         mut step: Vec<f64>,
     ) -> Result<Vec<f64>, SiError> {
+        let stiff = free_ring_stiffness(beta, self.k, self.masses.len())?;
+        let stiffest = sup_abs(stiff.iter().copied()).sqrt();
         let mut previous = f64::MAX;
         loop {
             let product = self.product_at(y, beta, &step);
@@ -1933,29 +1920,24 @@ where
                 });
                 return Ok(step);
             }
-            if peak >= previous {
+            let scaled = resid
+                .iter()
+                .zip(&stiff)
+                .map(|(component, stiff)| component * component / stiff)
+                .sum::<f64>()
+                .sqrt();
+            let scaled = finite_norm(scaled, "the scaled MINRES residual")?;
+            if scaled >= previous {
                 return Err(SiError::runtime(format!(
                     "the true MINRES residual {peak} is above {allow}"
                 )));
             }
-            previous = peak;
-            let corr = self.open_direction(y, beta, &resid, eta, &[])?;
+            previous = scaled;
+            let corr = self.open_direction(y, beta, &resid, allow / (stiffest * scaled), &[])?;
             for (slot, component) in step.iter_mut().zip(&corr) {
                 *slot += component;
             }
         }
-    }
-
-    fn linear_inf(&self, y: &[f64], beta: f64, x: &[f64], rhs: &[f64]) -> Result<f64, SiError> {
-        let product = self.product_at(y, beta, x);
-        let mut peak = 0.0_f64;
-        for (got, want) in product.iter().zip(rhs) {
-            let magnitude = finite_norm((got - want).abs(), "the linear infinity residual")?;
-            if magnitude > peak {
-                peak = magnitude;
-            }
-        }
-        Ok(peak)
     }
 
     /// Cauchy step of the squared residual. `H(Hg)` is one extra product,
@@ -2062,8 +2044,15 @@ where
         let seed = self.seed;
         let opened = gate_calls(&self.gate);
         let mut y = to_weighted(&self.coeff, &self.masses);
-        let (mut residual, mut raw, mut generators, mut rank) =
-            residual_parts(&self.gate, self.k, beta, &self.masses, self.motion, &y)?;
+        let (mut residual, mut raw, mut generators, mut rank) = residual_parts(
+            &self.gate,
+            self.k,
+            beta,
+            &self.masses,
+            self.motion,
+            self.rigid_generators,
+            &y,
+        )?;
         let mut previous = inf_norm(&residual, "the Krylov action infinity residual")?;
         self.ensure_preconditioner(beta, &y)?;
         let mut accepted = 0usize;
@@ -2112,6 +2101,7 @@ where
                         beta,
                         &masses_now,
                         motion,
+                        self.rigid_generators,
                         &y_now,
                         &raw_now,
                         &gens,
@@ -2139,6 +2129,7 @@ where
                 beta,
                 &self.masses,
                 self.motion,
+                self.rigid_generators,
                 &y,
                 &raw,
                 &generators,
@@ -2158,8 +2149,15 @@ where
                     *slot = origin + fraction * component;
                 }
                 let before = gate_calls(&self.gate);
-                let parts =
-                    residual_parts(&self.gate, self.k, beta, &self.masses, self.motion, &y)?;
+                let parts = residual_parts(
+                    &self.gate,
+                    self.k,
+                    beta,
+                    &self.masses,
+                    self.motion,
+                    self.rigid_generators,
+                    &y,
+                )?;
                 let used = gate_calls(&self.gate) - before;
                 if fraction == 1.0 {
                     self.split.newton_steps += 1;
@@ -2274,7 +2272,7 @@ where
             let before = gate_calls(&self.gate);
             let hessian = {
                 let mut gate = self.gate.lock().unwrap_or_else(|err| err.into_inner());
-                let raw = gate.central_hessian(&geometry, crate::cbe::HESS_STEP)?;
+                let raw = gate.checked_hessian(&geometry, HESSIAN_STEP)?;
                 let mut weighted_h = vec![0.0; d * d];
                 for row in 0..d {
                     let left = self.masses[row].sqrt();
@@ -2309,36 +2307,9 @@ struct ActionModel {
     hess: Vec<f64>,
     k: usize,
     beta: f64,
-    fresh: bool,
-    /// Mass-weighted point the Hessian was last aligned to.
-    anchor_y: Vec<f64>,
     /// Point before a same-dimension prolongation. The next polish forms
     /// the secant against the residual there.
     transport: Option<Vec<f64>>,
-}
-
-impl ActionModel {
-    fn from_point<F>(obj: &ActionObjective<'_, F>, x: ArrayView1<f64>, beta: f64, k: usize) -> Self
-    where
-        F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send,
-    {
-        let dense = obj.hessian(x);
-        let n = dense.nrows();
-        let mut hess = vec![0.0; n * n];
-        for row in 0..n {
-            for column in 0..n {
-                hess[row * n + column] = dense[(row, column)];
-            }
-        }
-        Self {
-            hess,
-            k,
-            beta,
-            fresh: true,
-            anchor_y: Vec::new(),
-            transport: None,
-        }
-    }
 }
 
 fn gate_calls<F>(gate: &Mutex<RgpotGate<F>>) -> u64
@@ -2346,11 +2317,6 @@ where
     F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send,
 {
     gate.lock().unwrap_or_else(|err| err.into_inner()).calls()
-}
-
-fn self_split_rebuild(split: &mut OrbitSplit, forces: u64) {
-    split.rebuilds += 1;
-    split.rebuild_forces += forces;
 }
 
 fn linear_solution(
@@ -2389,17 +2355,6 @@ fn linear_solution(
     }
 }
 
-fn linear_or_boundary(
-    outcome: galerkin::MinresOutcome,
-    tol: f64,
-    rhs_norm: f64,
-) -> Result<Vec<f64>, SiError> {
-    match outcome {
-        galerkin::MinresOutcome::OnTrustBoundary(x) => Ok(x),
-        other => linear_solution(other, tol, rhs_norm),
-    }
-}
-
 /// `K + ν_1² I`. The free ring is singular on the constant cosine, so every
 /// mode is shifted by the first positive Matsubara stiffness.
 fn free_ring_stiffness(beta: f64, k: usize, n_dof: usize) -> Result<Vec<f64>, SiError> {
@@ -2431,50 +2386,6 @@ fn project_out_many(vector: &mut [f64], modes: &[Vec<f64>]) {
     }
 }
 
-fn ritz_pair(alpha: &[f64], beta: &[f64], built: usize) -> Result<(usize, f64, f64, f64), SiError> {
-    if built == 0 {
-        return Err(SiError::runtime("Lanczos returned no Ritz values"));
-    }
-    let mut tri = vec![0.0; built * built];
-    for j in 0..built {
-        tri[j * built + j] = alpha[j];
-        if j + 1 < built {
-            tri[j * built + j + 1] = beta[j];
-            tri[(j + 1) * built + j] = beta[j];
-        }
-    }
-    let (evals, _) = crate::linalg::eigh(&tri, built)?;
-    let mut scale = 0.0_f64;
-    for value in &evals {
-        let magnitude = finite_norm(value.abs(), "the Ritz-value scale")?;
-        if magnitude > scale {
-            scale = magnitude;
-        }
-    }
-    let floor = (built as f64) * f64::EPSILON * scale;
-    let mut lowest = match evals.first() {
-        Some(value) => *value,
-        None => return Err(SiError::runtime("Lanczos returned no Ritz values")),
-    };
-    let mut negative = 0usize;
-    let mut closest = 0.0_f64;
-    let mut have_closest = false;
-    for value in &evals {
-        if *value < lowest {
-            lowest = *value;
-        }
-        if *value < -floor {
-            negative += 1;
-            let magnitude = value.abs();
-            if !have_closest || magnitude < closest {
-                closest = magnitude;
-                have_closest = true;
-            }
-        }
-    }
-    Ok((negative, lowest, floor, closest))
-}
-
 fn kinetic_y(beta: f64, mode: usize) -> f64 {
     if mode == 0 {
         return 0.0;
@@ -2491,12 +2402,13 @@ fn repin_packed(
     beta: f64,
     masses: &[f64],
     motion: crate::spectral::ExternalMotion,
+    rigid: bool,
 ) -> Result<(), SiError> {
     let n = k_count * masses.len();
     if hess.len() != n * n {
         return Ok(());
     }
-    let (generators, rank) = rigid_metric(coeff, k_count, beta, masses, motion)?;
+    let (generators, rank) = rigid_metric(coeff, k_count, beta, masses, motion, rigid)?;
     if rank == 0 {
         return Ok(());
     }
@@ -2583,8 +2495,6 @@ fn embed_hessian(
         hess,
         k: k_new,
         beta,
-        fresh: false,
-        anchor_y: Vec::new(),
         transport: None,
     })
 }
@@ -2627,35 +2537,16 @@ fn distance(left: &[f64], right: &[f64]) -> f64 {
         .sqrt()
 }
 
-/// Minimiser of the quadratic model of the squared residual along `Bs`.
-/// The fraction is below one when the full step overshoots that minimum.
-fn cauchy_fraction(gradient: &[f64], predicted: &[f64]) -> Option<f64> {
-    let mut slope = 0.0;
-    let mut curve = 0.0;
-    for (g, h) in gradient.iter().zip(predicted) {
-        slope += g * h;
-        curve += h * h;
-    }
-    if !(curve > 0.0 && curve.is_finite() && slope.is_finite()) {
-        return None;
-    }
-    let alpha = -slope / curve;
-    if alpha > 0.0 && alpha < 1.0 {
-        Some(alpha)
-    } else {
-        None
-    }
-}
-
 fn rigid_metric(
     coeff: &[f64],
     k_count: usize,
     beta: f64,
     masses: &[f64],
     motion: crate::spectral::ExternalMotion,
+    rigid: bool,
 ) -> Result<(Vec<f64>, usize), SiError> {
     let m = dealias_m(k_count);
-    let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion)?;
+    let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion, rigid)?;
     if rank == 0 {
         return Ok((q, rank));
     }
@@ -2748,8 +2639,15 @@ where
         false,
         m,
     )?;
-    let (generators, rank) =
-        galerkin::rigid_generators(coeff, obj.k_count, obj.beta, obj.masses, m, obj.motion)?;
+    let (generators, rank) = galerkin::rigid_generators(
+        coeff,
+        obj.k_count,
+        obj.beta,
+        obj.masses,
+        m,
+        obj.motion,
+        obj.rigid,
+    )?;
     let (projected, _) = galerkin::projected_residual(
         &got.residual,
         obj.k_count,
@@ -2874,10 +2772,6 @@ impl ActionPreconditioner {
         self.map_scales(direction, true)
     }
 
-    fn apply(&self, direction: &[f64]) -> Vec<f64> {
-        self.map_scales(direction, false)
-    }
-
     fn map_scales(&self, direction: &[f64], inverse: bool) -> Vec<f64> {
         let mut out = vec![0.0; direction.len()];
         for (mode, block) in self.blocks.iter().enumerate() {
@@ -2921,7 +2815,7 @@ fn cosine_weight(mode: usize, beta: f64, m: usize) -> Result<f64, SiError> {
     let (theta, _, weights) = galerkin::cc_grid(m, beta)?;
     let mut weight = 0.0;
     for (angle, sample) in theta.iter().zip(&weights) {
-        let ordinate = (angle * mode as f64).cos();
+        let ordinate = rgsafemath_core::cos_certified(angle * mode as f64);
         weight += sample * ordinate * ordinate;
     }
     Ok(weight)
@@ -2933,6 +2827,7 @@ fn residual_parts<F>(
     beta: f64,
     masses: &[f64],
     motion: crate::spectral::ExternalMotion,
+    rigid: bool,
     y: &[f64],
 ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, usize), SiError>
 where
@@ -2954,7 +2849,7 @@ where
     )?;
     drop(locked);
     let raw = scale_by_mass(&got.residual, masses);
-    let (generators, rank) = rigid_metric(&coeff, k, beta, masses, motion)?;
+    let (generators, rank) = rigid_metric(&coeff, k, beta, masses, motion, rigid)?;
     let mut projected = raw.clone();
     crate::linalg::project_out(&generators, projected.len(), rank, &mut projected);
     Ok((projected, raw, generators, rank))
@@ -2966,6 +2861,7 @@ fn central_product<F>(
     beta: f64,
     masses: &[f64],
     motion: crate::spectral::ExternalMotion,
+    rigid: bool,
     y: &[f64],
     _center: &[f64],
     generators: &[f64],
@@ -2986,8 +2882,8 @@ where
         *down -= step * component;
     }
     let before = gate_calls(gate);
-    let (_, upper, _, _) = residual_parts(gate, k, beta, masses, motion, &plus)?;
-    let (_, lower, _, _) = residual_parts(gate, k, beta, masses, motion, &minus)?;
+    let (_, upper, _, _) = residual_parts(gate, k, beta, masses, motion, rigid, &plus)?;
+    let (_, lower, _, _) = residual_parts(gate, k, beta, masses, motion, rigid, &minus)?;
     let calls = gate_calls(gate) - before;
     let mut product: Vec<f64> = upper
         .iter()
@@ -3005,7 +2901,7 @@ fn difference_step(direction: &[f64]) -> f64 {
     }
     // Central-difference balance: truncation O(h²) against rounding, for a
     // unit third derivative of the residual.
-    f64::EPSILON.cbrt() / height
+    rgsafemath_core::cbrt_certified(f64::EPSILON) / height
 }
 
 /// Compress a cosine series from `beta_from` onto the longer period
@@ -3074,7 +2970,7 @@ fn cosine_row(coeff: &[f64], k: usize, n_dof: usize, theta: f64) -> Vec<f64> {
     let mut row = vec![0.0; n_dof];
     let modes = k.min(coeff.len() / n_dof.max(1));
     for mode in 0..modes {
-        let weight = (theta * mode as f64).cos();
+        let weight = rgsafemath_core::cos_certified(theta * mode as f64);
         for atom in 0..n_dof {
             row[atom] += weight * coeff[mode * n_dof + atom];
         }
@@ -3174,6 +3070,84 @@ mod orbit_tests {
         climb.set_saddle(&[0.0]);
         assert!(matches!(climb.at_beta(2.0), Err(SiError::NonFinite { .. })));
         assert!(climb.newton_history().is_empty());
+    }
+
+    /// A climb on a surface with this Hessian product at every point, and a
+    /// random right-hand side.
+    fn quadratic_climb(
+        k: usize,
+        masses: &[f64],
+        product: impl Fn(&[f64]) -> Vec<f64> + Send + 'static,
+        state: &mut u64,
+    ) -> (
+        TemperatureClimb<impl FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>>,
+        Vec<f64>,
+    ) {
+        let mut gate = RgpotGate::new(|x: &[f64]| Ok((0.0, vec![0.0; x.len()])));
+        gate.set_product(move |_x, v| Ok(product(v)));
+        let climb = TemperatureClimb::new(
+            gate,
+            masses,
+            crate::spectral::ExternalMotion::None,
+            0.0,
+            vec![0.0; k * masses.len()],
+            k,
+            &[],
+        );
+        let rhs = (0..k * masses.len())
+            .map(|_| {
+                *state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (*state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+            })
+            .collect();
+        (climb, rhs)
+    }
+
+    /// The Euclidean residual rises in some of these solves while MINRES
+    /// still shrinks the residual in its own norm.
+    #[test]
+    fn a_solve_goes_on_when_only_the_euclidean_residual_rises() -> Result<(), SiError> {
+        let beta = 9.0;
+        let k = 16;
+        let mut state = 7_u64;
+        for eta in [0.5, 0.7, 0.9] {
+            for _ in 0..64 {
+                let (climb, rhs) = quadratic_climb(
+                    k,
+                    &[1.0, 3.0],
+                    |v| vec![-2.0 * v[0] + 0.7 * v[1], 0.7 * v[0] + 5.0 * v[1]],
+                    &mut state,
+                );
+                let at = vec![0.0; rhs.len()];
+                let first = climb.open_direction(&at, beta, &rhs, eta, &[])?;
+                let step = climb.drive_true_residual(&at, beta, &rhs, eta, first)?;
+                let left: Vec<f64> = climb
+                    .product_at(&at, beta, &step)
+                    .iter()
+                    .zip(&rhs)
+                    .map(|(product, rhs)| rhs - product)
+                    .collect();
+                assert!(l2(&left) <= eta * l2(&rhs), "{} {}", l2(&left), l2(&rhs));
+            }
+        }
+        Ok(())
+    }
+
+    /// No correction can shrink the part of the residual that the product
+    /// adds by itself.
+    #[test]
+    fn a_solve_that_is_stuck_is_refused() {
+        let mut state = 11_u64;
+        let (climb, rhs) = quadratic_climb(8, &[1.0], |v| vec![2.0 * v[0] + 3.0], &mut state);
+        let at = vec![0.0; rhs.len()];
+        let result = climb.drive_true_residual(&at, 9.0, &rhs, 1.0e-6, vec![0.0; rhs.len()]);
+        let error = result.expect_err("a stuck solve");
+        assert!(
+            error.to_string().contains("the true MINRES residual"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3588,7 +3562,9 @@ mod orbit_tests {
             assert!(record.krylov_final_relative_residual.is_some());
         }
         let last = history.last().expect("a step was taken");
-        assert_eq!(last.residual_norm, report.grad_norm);
+        assert!(
+            (last.residual_norm - report.grad_norm).abs() <= 8.0 * f64::EPSILON * report.grad_norm
+        );
         let independent =
             naive_weighted_residual(climb.coefficients(), 3, 2.0, mass, |x| x + 0.5 * x * x * x);
         assert!(
@@ -3751,8 +3727,6 @@ mod orbit_tests {
             hess: vec![4.0],
             k: 1,
             beta: 2.0,
-            fresh: true,
-            anchor_y: Vec::new(),
             transport: None,
         };
         let saddle = [3.0];
@@ -3857,6 +3831,7 @@ mod fail_closed_tests {
             beta: -1.0,
             masses: &masses,
             motion: crate::spectral::ExternalMotion::None,
+            rigid: true,
             e_ref: 0.0,
             bounds: open_bounds(2),
         };

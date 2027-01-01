@@ -19,7 +19,7 @@ use super::branch::{Bounds, Branch};
 use super::closed_ring::{NewtonStep, Reduction, Ring};
 use super::half_ring::Mesh;
 use super::model::Reduced;
-use super::Refusal;
+use super::{Refusal, PI};
 
 /// Longest step of `sigma`.
 const LONGEST_STEP: f64 = 0.1;
@@ -45,10 +45,21 @@ const LONGEST_MOVE: f64 = 0.1;
 /// Below this decrease of the action the rounding error decides a comparison.
 const RESOLVED_DECREASE: f64 = 1e-9;
 
+/// Smallest part of an electronic amplitude that is taken from a difference of actions. The
+/// rounding error of the difference is about `1e-14`.
+const RESOLVED_PART: f64 = 1e-6;
+
 /// Newton decrement at which a path at rest with an indefinite Hessian is taken
 /// for a ridge between two valleys. A path that starts on the ridge by symmetry
 /// would leave it only through rounding errors, to either side.
 const RIDGE: f64 = 1e-6;
+
+/// Largest negative curvature of a path at rest, in units of the node weights, that is taken
+/// for the rounding error of a free direction and not for a ridge.
+///
+/// At low temperature the moment of a hop hardly changes the action, and the curvature falls
+/// exponentially with `beta`. That of a free path between fixed ends is `pi^2`.
+const FREE_CURVATURE: f64 = 1e-6;
 
 /// First shift of a Hessian that is not positive definite, in units of the node
 /// weights. The lowest eigenvalue of a free path between fixed ends is `pi^2`.
@@ -58,6 +69,7 @@ const FIRST_SHIFT: f64 = 10.0;
 const LARGEST_SHIFT: f64 = 1e9;
 
 /// Discretised two-state problem in reduced units.
+#[derive(Clone)]
 pub(super) struct Problem<'a> {
     pub(super) system: Reduced<'a>,
     pub(super) mesh: Mesh,
@@ -84,6 +96,9 @@ pub(super) struct Stationary {
     pub(super) curvature: f64,
     /// Distance from the stationary point in standard deviations of the fluctuations.
     pub(super) residual: f64,
+    /// Whether the action does not change in some direction. The fluctuations then have the
+    /// width of the distance between the wells there, which only gives the size of `c(0)`.
+    pub(super) free: bool,
 }
 
 impl Stationary {
@@ -109,19 +124,69 @@ impl Problem<'_> {
         Ring::new(&self.system, &self.mesh, branch, sigma, path)
     }
 
-    /// Part of the electronic amplitude that visits the other diabatic state, for a path
-    /// with the same state at all vertices.
+    /// Part of the electronic amplitude of `branch` on the path of `point` that visits the
+    /// other diabatic state, for a branch with the same state at all vertices.
     ///
     /// Every term of the amplitude in powers of the coupling is positive, and the first
-    /// one stays on this state.
-    pub(super) fn excursions(&self, point: &Stationary) -> Result<f64, Refusal> {
-        let mut uncoupled = self.system;
-        uncoupled.coupling = 0.0;
-        let ring = &point.ring;
+    /// one stays on this state. The difference to it is lost in the rounding error at a
+    /// small coupling. A larger coupling gives the part there, which is proportional to
+    /// the square of the coupling with a relative error of the part itself.
+    pub(super) fn excursions(&self, branch: &Branch, point: &Stationary) -> Result<f64, Refusal> {
+        let action = |coupling: f64| {
+            let mut system = self.system;
+            system.coupling = coupling;
+            self.ring_evaluations.set(self.ring_evaluations.get() + 1);
+            let path = point.ring.path.clone();
+            Ring::new(&system, &self.mesh, branch, point.ring.sigma, path).map(|ring| ring.action)
+        };
+        let alone = action(0.0)?;
+        let mut larger = 1.0_f64;
+        while larger.is_finite() {
+            let part =
+                -rgsafemath_core::expm1_certified(action(larger * self.system.coupling)? - alone);
+            if part >= RESOLVED_PART {
+                return Ok(part / larger / larger);
+            }
+            larger *= 10.0;
+        }
+        Err(Refusal::NoAmplitude)
+    }
+
+    /// Whether the path of `point` is mostly on different diabatic states in its reactant
+    /// and in its product half.
+    ///
+    /// A fluctuation inside one well can also have a maximum of the action in the imaginary
+    /// time, and at low temperature its action can lie far below that of the reaction, so
+    /// neither tells the two apart.
+    pub(super) fn crosses(&self, point: &Stationary) -> Result<bool, Refusal> {
         self.ring_evaluations.set(self.ring_evaluations.get() + 1);
-        let path = ring.path.clone();
-        let alone = Ring::new(&uncoupled, &self.mesh, &point.branch, ring.sigma, path)?;
-        Ok(-(ring.action - alone.action).exp_m1())
+        let [reactant, product] =
+            point
+                .ring
+                .occupations(&self.system, &self.mesh, &point.branch)?;
+        Ok((reactant > 0.5) != (product > 0.5))
+    }
+
+    /// Exponent `2 pi Delta^2 / (hbar v |F_0 - F_1|)` of the Landau--Zener probability to stay
+    /// on the diabatic state, the larger one of the two flux vertices.
+    ///
+    /// The speed `v` is that of the path, together with the thermal one. At high temperature
+    /// the path is at rest, and the average of `1 / v` over the thermal flux is
+    /// `sqrt(pi / 2)` in reduced units.
+    pub(super) fn hop_exponent(&self, path: &[f64]) -> f64 {
+        let nodes = path.len();
+        let degree = nodes / (4 * self.mesh.elements);
+        // One element of the reactant and one of the product panels lie next to the vertex.
+        let time = 0.5 / self.mesh.elements as f64;
+        let at = |v: usize| {
+            let vertex = v * nodes / 4;
+            let distance =
+                path[(vertex + degree) % nodes] - path[(vertex + nodes - degree) % nodes];
+            let speed = rgsafemath_core::hypot_certified(distance / time, (2.0 / PI).sqrt());
+            let [reactant, product] = self.system.states(path[vertex]);
+            2.0 * PI * self.system.coupling.powi(2) / (speed * (reactant[1] - product[1]).abs())
+        };
+        at(0).max(at(2))
     }
 
     /// Straight lines between the vertices.
@@ -185,6 +250,21 @@ impl Problem<'_> {
         sigma: f64,
         path: Vec<f64>,
     ) -> Result<Stationary, Refusal> {
+        let point = self.rest(branch, bounds, sigma, path)?;
+        if point.free {
+            return Err(Refusal::Free);
+        }
+        Ok(point)
+    }
+
+    /// The same, or a path with a [free](Stationary::free) direction.
+    pub(super) fn rest(
+        &self,
+        branch: &Branch,
+        bounds: &[Bounds; 4],
+        sigma: f64,
+        path: Vec<f64>,
+    ) -> Result<Stationary, Refusal> {
         let mut ring = self.ring(branch, sigma, path)?;
         let mut shift = 0.0;
         let mut decrement = f64::INFINITY;
@@ -207,10 +287,13 @@ impl Problem<'_> {
                 }
             };
             decrement = step.decrement();
-            if shift > 0.0 && decrement <= RIDGE {
-                return Err(Refusal::Unstable);
-            }
-            if decrement <= self.tolerance {
+            let free = shift > 0.0 && decrement <= RIDGE;
+            let reduction = if free {
+                self.free_direction(&ring, bounds)?
+            } else {
+                reduction
+            };
+            if free || decrement <= self.tolerance {
                 let held = step.rest.map(|bound| bound.is_some());
                 let (drift, curvature) = ring.drift(&reduction, bounds, &held)?;
                 return Ok(Stationary {
@@ -221,6 +304,7 @@ impl Problem<'_> {
                     drift,
                     curvature,
                     residual: decrement,
+                    free,
                 });
             }
             ring = self.descend(
@@ -237,6 +321,18 @@ impl Problem<'_> {
             };
         }
         Err(Refusal::NotConverged { decrement })
+    }
+
+    /// Quadratic model of the action for a path at rest with an indefinite Hessian, where
+    /// this is the rounding error of a [free](Stationary::free) direction.
+    fn free_direction(&self, ring: &Ring, bounds: &[Bounds; 4]) -> Result<Reduction, Refusal> {
+        let model = |curvature: f64| {
+            let model = ring.reduce(&self.mesh, curvature).ok()?;
+            ring.newton_step(&model, bounds).map(|_| model)
+        };
+        model(FREE_CURVATURE)
+            .and_then(|_| model(self.system.span().powi(-2)))
+            .ok_or(Refusal::Unstable)
     }
 
     /// Result of `attempt` for the longest part of a step that decreases the action.
@@ -358,7 +454,8 @@ impl Problem<'_> {
             let rounding = 32.0 * f64::EPSILON * point.reduction.time_scale;
             let resolved = self.tolerance * (-curvature).max(0.0).sqrt();
             if curvature < 0.0 && slope.abs() <= resolved.max(rounding) {
-                point.residual = point.residual.hypot(slope / (-curvature).sqrt());
+                point.residual =
+                    rgsafemath_core::hypot_certified(point.residual, slope / (-curvature).sqrt());
                 return Ok(point);
             }
             let room = if slope > 0.0 {
@@ -449,18 +546,32 @@ impl Problem<'_> {
                 .saddle_step(&point.reduction, bounds, &point.held)?;
             decrement = step.decrement();
             if decrement <= self.tolerance {
-                point.residual = point.residual.hypot(decrement);
+                point.residual = rgsafemath_core::hypot_certified(point.residual, decrement);
                 return Ok(Some(point));
             }
+            let ended = Cell::new(false);
             let attempt = |sigma: f64, path: Vec<f64>| {
+                ended.set(false);
                 if sigma.min(1.0 - sigma) < SMALLEST_PART {
                     return None;
                 }
                 let fixed = with_flux_of(&path);
-                let start = self.relax(branch, &fixed, sigma, path).ok()?;
-                self.climb(branch, &fixed, start).ok()
+                let top = match self.relax(branch, &fixed, sigma, path) {
+                    Ok(start) => self.climb(branch, &fixed, start).ok(),
+                    Err(Refusal::Free) => None,
+                    Err(_) => return None,
+                };
+                ended.set(top.is_none());
+                top
             };
-            point = self.descend(bounds, &point.ring, &step, attempt, |next| next.ring.action)?;
+            let action = |next: &Stationary| next.ring.action;
+            point = match self.descend(bounds, &point.ring, &step, attempt, action) {
+                Ok(next) => next,
+                // The path is left without a maximum, or with a free direction, also by the
+                // smallest displacement.
+                Err(_) if ended.get() => return Ok(None),
+                Err(reason) => return Err(reason),
+            };
         }
         Err(Refusal::NotConverged { decrement })
     }

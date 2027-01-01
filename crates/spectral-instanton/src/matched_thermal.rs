@@ -137,7 +137,7 @@ fn laurent(blocks: &[ResonantBlock], lambda: f64) -> (Series, Series) {
     let mut f1 = Series::zero();
     for b in blocks {
         let mut boltz = Series::zero();
-        let mut term = (-c * b.energy).exp();
+        let mut term = rgsafemath_core::exp_certified(-c * b.energy);
         for p in 0..=HIGH {
             boltz.set(p, term);
             term *= b.energy / (p + 1) as f64;
@@ -245,13 +245,13 @@ pub fn matched_thermal(
     } else {
         let x = std::f64::consts::PI * tau / c;
         let k = std::f64::consts::PI / c;
-        let (sin, cos) = x.sin_cos();
+        let (sin, cos) = rgsafemath_core::sincos_certified(x);
         let m = k / sin;
         let m1 = -k * k * cos / (sin * sin);
         let m2 = k * k * k * (1.0 + cos * cos) / (sin * sin * sin);
         let (mut d0, mut d1) = (0.0, 0.0);
         for b in blocks {
-            let boltz = (-tau * b.energy).exp();
+            let boltz = rgsafemath_core::exp_certified(-tau * b.energy);
             d0 += b.degeneracy as f64 * boltz * m;
             d1 -= boltz
                 * (b.trace_a / (lambda * lambda) * (tau * m2 + 2.0 * m1)
@@ -279,11 +279,11 @@ pub fn matched_thermal(
     let top = exps.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let (mut lead, mut first) = (0.0, 0.0);
     for (e, (a0, a1)) in exps.iter().zip(&amps) {
-        let weight = (e - top).exp();
+        let weight = rgsafemath_core::exp_certified(e - top);
         lead += weight * a0;
         first += weight * a1;
     }
-    let scale = tau / hbar * top.exp();
+    let scale = tau / hbar * rgsafemath_core::exp_certified(top);
     let primitive_lead = scale * lead;
     let primitive_total = scale * (lead + hbar * first);
     let boundary = tau * (b0 + hbar * b1);

@@ -3,12 +3,11 @@
 //! coupled double well, from close to the crossover to well below it.
 //!
 //! Both runs must return the same rate within half the ln κ target, and the
-//! interpolated run must not take more fluctuation products. The test is one
-//! function because the switch is process-wide.
+//! interpolated run must not take more fluctuation products.
 
 use spectral_instanton::{
-    coupled_masses, ln_kappa_target, set_hill_interpolation, uniform_ln_kappa_refined, ColdSystem,
-    CoupledWell, Eckart, Pes, SiError, KB_DEFAULT,
+    coupled_masses, ln_kappa_target, uniform_ln_kappa_refined_with, ColdSystem, CoupledWell,
+    Eckart, HillOptions, OrbitOptions, Pes, SiError, KB_DEFAULT,
 };
 
 fn crossover<P: Pes>(pes: &mut P, x_ts: &[f64], masses: &[f64]) -> f64 {
@@ -55,26 +54,26 @@ fn compare<P: Pes>(
     let (mut compared, mut saved) = (0, 0);
     for fraction in [0.95, 0.9, 0.8, 0.7, 0.6, 0.5, 0.35] {
         let temperature = fraction * t_c;
-        set_hill_interpolation(false);
-        let full = match uniform_ln_kappa_refined(
-            &mut make(),
-            &system,
-            temperature,
-            0,
-            None,
-            |_, _| Ok(()),
-        ) {
+        let solve = |hill: HillOptions| {
+            uniform_ln_kappa_refined_with(
+                &mut make(),
+                &system,
+                temperature,
+                0,
+                None,
+                &OrbitOptions::default(),
+                &hill,
+                |_, _| Ok(()),
+            )
+        };
+        let full = match solve(HillOptions::default()) {
             Ok(rate) => rate,
             Err(error) => {
                 eprintln!("{label} T/Tc {fraction}: the reference refused ({error}); not compared");
                 continue;
             }
         };
-        set_hill_interpolation(true);
-        let interpolated =
-            uniform_ln_kappa_refined(&mut make(), &system, temperature, 0, None, |_, _| Ok(()));
-        set_hill_interpolation(false);
-        let interpolated = interpolated?;
+        let interpolated = solve(HillOptions::default().with_interpolation(true))?;
         let gap = (interpolated.log_kappa - full.log_kappa).abs();
         eprintln!(
             "{label} T/Tc {fraction}: ln kappa {:.10} vs {:.10} (gap {gap:.2e}); Hill nodes {}; fluctuation products {} vs {}",

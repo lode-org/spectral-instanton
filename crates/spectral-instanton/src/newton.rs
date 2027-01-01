@@ -114,6 +114,10 @@ pub enum KrylovSolver {
 /// both places. Records from successive solves are concatenated in the
 /// order taken. Inside one solve the index counts every accepted and
 /// rejected step.
+///
+/// The last stage of a strict cold solve takes further corrections with one
+/// Jacobian, and a search with interpolated Hessians takes some that settle the
+/// distance between the jumps. Each of them that moved the orbit has a record too.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewtonIterate {

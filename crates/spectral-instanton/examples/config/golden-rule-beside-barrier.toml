@@ -1,0 +1,20 @@
+# Model A of Ye et al., J. Chem. Theory Comput. (2025), doi:10.1021/acs.jctc.5c01040.
+# The temperatures are beta = 1000 and 2500 per hartree, and the mass is 1836 electron masses.
+schema_version = 1
+temperatures = [315.775, 126.310]
+
+[system]
+name = "crossing next to a barrier"
+
+[model]
+kind = "diabatic"
+masses_amu = [1.0071927]
+
+[model.states]
+kind = "polynomial"
+file = "../../testdata/model_beside_barrier.json"
+reactant = "two wells"
+product = "repulsive"
+
+[output]
+format = "json"

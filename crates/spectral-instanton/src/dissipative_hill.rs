@@ -52,11 +52,15 @@ impl OhmicRationalApproximant {
             ));
         }
         // Split tol into three equal budgets: Poisson discretization + lower tail + upper tail.
-        let h = (PI * PI) / (1.0 + 12.0 / tol).ln();
-        let pref = (2.0 * h / PI) / (1.0 - (-h).exp());
+        let h = (PI * PI) / rgsafemath_core::ln_certified(1.0 + 12.0 / tol);
+        let pref = (2.0 * h / PI) / (1.0 - rgsafemath_core::exp_certified(-h));
         let tail_budget = tol / 3.0;
-        let j_min = (((tail_budget * s_min.sqrt() / pref).ln() / h).floor() as i32) + 1;
-        let j_max = (((pref * s_max.sqrt() / tail_budget).ln() / h).ceil() as i32) - 1;
+        let j_min = ((rgsafemath_core::ln_certified(tail_budget * s_min.sqrt() / pref) / h).floor()
+            as i32)
+            + 1;
+        let j_max = ((rgsafemath_core::ln_certified(pref * s_max.sqrt() / tail_budget) / h).ceil()
+            as i32)
+            - 1;
         if j_max < j_min {
             return Err(SiError::runtime("invalid Ohmic rational pole range"));
         }
@@ -65,16 +69,17 @@ impl OhmicRationalApproximant {
         let mut weights = Vec::with_capacity(count);
         let mut freqs = Vec::with_capacity(count);
         for j in j_min..=j_max {
-            let ej = (j as f64 * h).exp();
+            let ej = rgsafemath_core::exp_certified(j as f64 * h);
             weights.push((2.0 * h / PI) * ej);
             freqs.push(ej);
         }
 
         // Exact Poisson + geometric tail bound for the realized integer indices.
-        let exp_disc = (-PI * PI / h).exp();
+        let exp_disc = rgsafemath_core::exp_certified(-PI * PI / h);
         let disc_bound = 4.0 * exp_disc / (1.0 - exp_disc);
-        let lo_tail = pref * ((j_min - 1) as f64 * h).exp() / s_min.sqrt();
-        let hi_tail = pref * s_max.sqrt() * (-((j_max + 1) as f64 * h)).exp();
+        let lo_tail = pref * rgsafemath_core::exp_certified((j_min - 1) as f64 * h) / s_min.sqrt();
+        let hi_tail =
+            pref * s_max.sqrt() * rgsafemath_core::exp_certified(-((j_max + 1) as f64 * h));
         let relative_error_bound = disc_bound + lo_tail + hi_tail;
 
         Ok(Self {
@@ -101,51 +106,8 @@ impl OhmicRationalApproximant {
     }
 }
 
-/// Real digamma function `ψ(x) = Γ'(x) / Γ(x)` for `x > 0` accurate to `< 1e-15`.
-pub fn digamma_real(mut x: f64) -> f64 {
-    let mut acc = 0.0;
-    while x < 10.0 {
-        acc -= 1.0 / x;
-        x += 1.0;
-    }
-    let inv = 1.0 / x;
-    let inv2 = inv * inv;
-    acc + x.ln()
-        - 0.5 * inv
-        - inv2
-            * (1.0 / 12.0
-                - inv2 * (1.0 / 120.0 - inv2 * (1.0 / 252.0 - inv2 * (1.0 / 240.0 - inv2 / 132.0))))
-}
-
-/// Real part of digamma `Re ψ(z)` for complex `z = re + i im` with `re > 0`,
-/// accurate to `< 1e-14`.
-fn digamma_complex(mut re: f64, im: f64) -> (f64, f64) {
-    let (mut acc_re, mut acc_im) = (0.0, 0.0);
-    while re < 10.0 {
-        let denom = re * re + im * im;
-        acc_re -= re / denom;
-        acc_im += im / denom;
-        re += 1.0;
-    }
-    let r2 = re * re + im * im;
-    let ln_re = 0.5 * r2.ln();
-    let ln_im = im.atan2(re);
-    // z^{-1}, z^{-2}, z^{-4}, z^{-6}, z^{-8}
-    let cmul = |(a, b): (f64, f64), (c, d): (f64, f64)| (a * c - b * d, a * d + b * c);
-    let inv = (re / r2, -im / r2);
-    let inv2 = cmul(inv, inv);
-    let inv4 = cmul(inv2, inv2);
-    let inv6 = cmul(inv4, inv2);
-    let inv8 = cmul(inv4, inv4);
-    let series_re = -(1.0 / 12.0) * inv2.0 + (1.0 / 120.0) * inv4.0 - (1.0 / 252.0) * inv6.0
-        + (1.0 / 240.0) * inv8.0;
-    let series_im = -(1.0 / 12.0) * inv2.1 + (1.0 / 120.0) * inv4.1 - (1.0 / 252.0) * inv6.1
-        + (1.0 / 240.0) * inv8.1;
-    (
-        acc_re + ln_re - 0.5 * inv.0 + series_re,
-        acc_im + ln_im - 0.5 * inv.1 + series_im,
-    )
-}
+pub use crate::complex_special::digamma_real;
+use crate::complex_special::digamma_complex;
 
 /// Exact infinite sum `Σ_{k > m_cut} (a² k² + γ a k + ω_r²)⁻¹` for `a > 0, γ ≥ 0, ω_r² > 0`.
 pub fn dissipative_high_tail_sum(m_cut: usize, a: f64, gamma: f64, omega_r2: f64) -> f64 {
@@ -308,7 +270,10 @@ pub fn continuum_dissipative_fredholm_det(
         }
     }
     let low_evals = linalg::eigvalsh(&low_mat, n_low)?;
-    let low_log_abs_det: f64 = low_evals.iter().map(|ev| ev.abs().ln()).sum();
+    let low_log_abs_det: f64 = low_evals
+        .iter()
+        .map(|ev| rgsafemath_core::ln_certified(ev.abs()))
+        .sum();
 
     Ok(ContinuumDissipativeDet {
         m_cut,

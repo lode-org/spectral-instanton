@@ -24,6 +24,7 @@
 
 use crate::error::SiError;
 use crate::linalg;
+use crate::quad::gauss_legendre_rule;
 
 /// Smooth 2D potential energy surface `V(x, y)` with analytical gradient and
 /// Hessian used for exact OH-TST hyperplanar integration and geometric response.
@@ -59,7 +60,7 @@ impl Potential2D for SkewedDoubleWell {
         let d2v1 = 12.0 * x * x - 4.0;
 
         let z = self.skew_rate * x;
-        let th = z.tanh();
+        let th = rgsafemath_core::tanh_certified(z);
         let sech2 = 1.0 - th * th;
         let g = self.k_perp * (1.0 + self.skew_amp * th);
         let dg = self.k_perp * self.skew_amp * self.skew_rate * sech2;
@@ -112,44 +113,6 @@ pub struct OhtstResponse {
     pub optimized_curvature: f64,
 }
 
-fn gauss_legendre_sym(n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut nodes = vec![0.0; n];
-    let mut weights = vec![0.0; n];
-    let m = n.div_ceil(2);
-    for i in 0..m {
-        let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        for _ in 0..30 {
-            let mut p1 = 1.0;
-            let mut p2 = 0.0;
-            for j in 1..=n {
-                let p3 = p2;
-                p2 = p1;
-                p1 = ((2 * j - 1) as f64 * z * p2 - (j - 1) as f64 * p3) / j as f64;
-            }
-            let pp = n as f64 * (z * p1 - p2) / (z * z - 1.0);
-            let dz = p1 / pp;
-            z -= dz;
-            if dz.abs() < 1e-15 {
-                break;
-            }
-        }
-        let mut p1 = 1.0;
-        let mut p2 = 0.0;
-        for j in 1..=n {
-            let p3 = p2;
-            p2 = p1;
-            p1 = ((2 * j - 1) as f64 * z * p2 - (j - 1) as f64 * p3) / j as f64;
-        }
-        let pp = n as f64 * (z * p1 - p2) / (z * z - 1.0);
-        let w = 2.0 / ((1.0 - z * z) * pp * pp);
-        nodes[i] = -z;
-        nodes[n - 1 - i] = z;
-        weights[i] = w;
-        weights[n - 1 - i] = w;
-    }
-    (nodes, weights)
-}
-
 /// Evaluate `L(β, s, φ)` and its exact `(s, φ)` gradient, Hessian, and
 /// temperature cross-derivative `c = ∂_β ∇_θ L` on the hyperplane
 /// `q(s, φ, y) = s n(φ) + y t(φ)` with `n = (cos φ, sin φ)` and
@@ -165,15 +128,15 @@ pub fn evaluate_plane_2d<P: Potential2D>(
     if !(beta.is_finite() && beta > 0.0 && y_half.is_finite() && y_half > 0.0 && n_quad >= 16) {
         return Err(SiError::value("invalid evaluate_plane_2d arguments"));
     }
-    let (nodes, weights) = gauss_legendre_sym(n_quad);
-    let (sp, cp) = phi.sin_cos();
+    let rule = gauss_legendre_rule(n_quad)?;
+    let (sp, cp) = rgsafemath_core::sincos_certified(phi);
     let n_vec = [cp, sp];
     let t_vec = [-sp, cp];
 
     // Pre-pass for overflow-safe log-sum-exp shift.
     let mut vals = Vec::with_capacity(n_quad);
     let mut min_v = f64::INFINITY;
-    for (&xi, &wi) in nodes.iter().zip(&weights) {
+    for (&xi, &wi) in rule.nodes.iter().zip(&rule.weights) {
         let y = y_half * xi;
         let w = y_half * wi;
         let qx = s * n_vec[0] + y * t_vec[0];
@@ -210,7 +173,7 @@ pub fn evaluate_plane_2d<P: Potential2D>(
     let (mut e_vss, mut e_vsp, mut e_vpp) = (0.0, 0.0, 0.0);
 
     for &(w, v, vs, vp, vss, vsp, vpp) in &vals {
-        let bw = w * (-beta * (v - min_v)).exp();
+        let bw = w * rgsafemath_core::exp_certified(-beta * (v - min_v));
         z_shift += bw;
         e_v += bw * v;
         e_v2 += bw * v * v;
@@ -229,7 +192,7 @@ pub fn evaluate_plane_2d<P: Potential2D>(
         return Err(SiError::runtime("non-positive plane partition integral"));
     }
     let inv_z = 1.0 / z_shift;
-    let log_z = z_shift.ln() - beta * min_v;
+    let log_z = rgsafemath_core::ln_certified(z_shift) - beta * min_v;
     let mean_v = e_v * inv_z;
     let var_v = (e_v2 * inv_z - mean_v * mean_v).max(0.0);
     let m_vs = e_vs * inv_z;
@@ -275,7 +238,7 @@ pub fn optimize_ohtst_plane_2d<P: Potential2D>(
     let (_, _, h0) = pes.eval_jet(0.0, 0.0);
     let h0_mat = [h0[0], h0[1], h0[1], h0[2]];
     let (_, h0_vecs) = linalg::eigh(&h0_mat, 2)?;
-    let phi_saddle = h0_vecs[2].atan2(h0_vecs[0]);
+    let phi_saddle = rgsafemath_core::atan2_certified(h0_vecs[2], h0_vecs[0]);
     let fixed = evaluate_plane_2d(pes, beta, 0.0, phi_saddle, y_half, n_quad)?;
     let mut s = s_init;
     let mut phi = phi_init;
@@ -319,7 +282,7 @@ pub fn optimize_ohtst_plane_2d<P: Potential2D>(
     let relaxation_shift = cur.c_beta[0] * h_inv_c[0] + cur.c_beta[1] * h_inv_c[1];
     let frozen_curvature = cur.var_v;
     let optimized_curvature = frozen_curvature - relaxation_shift;
-    let flux_ratio = (cur.log_z - fixed.log_z).exp();
+    let flux_ratio = rgsafemath_core::exp_certified(cur.log_z - fixed.log_z);
 
     Ok(OhtstResponse {
         stats: cur,

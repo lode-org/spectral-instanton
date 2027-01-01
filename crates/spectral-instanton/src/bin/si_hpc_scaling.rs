@@ -10,6 +10,9 @@
 //! - 51-DOF H/Ta(110) BCC Tantalum interstitial diffusion (`ta_h/*.con`, `dim = 51 * N`)
 //! - 192-DOF periodic Ice-Ih 64-atom proton-transfer cell (`dim = 192 * N`)
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -30,7 +33,7 @@ use spectral_instanton::dlpack::{
     cuda_dlpack_to_f64_vec, dlpack_as_array_view, dlpack_to_con_frames, f64_slice_into_cuda_dlpack,
     f64_vec_into_dlpack, ChirpedOrbitDlpack,
 };
-use spectral_instanton::gpu::{gpu_available, gpu_device_info, gpu_peak_scratch_bytes, set_gpu_enabled};
+use spectral_instanton::gpu::{gpu_available, gpu_device_info, gpu_peak_scratch_bytes};
 use spectral_instanton::hpc::{
     active_thread_policy, chirped_cosine_hill_hpc_with_backend,
     chirped_temperature_ladder_hpc_with_backend, omp_max_threads, ComputeBackend, HpcThreadPool,
@@ -179,11 +182,11 @@ fn project_coupled_kink(
                 h
             };
             let tau = sched.tau(u);
-            let q0 = -pes.well_half_span * (0.5 * omega_bar * tau).tanh();
+            let q0 = -pes.well_half_span * rgsafemath_core::tanh_certified(0.5 * omega_bar * tau);
             let phi = if n == 0 {
                 1.0
             } else {
-                sqrt2 * ((n as f64) * pi * u).cos()
+                sqrt2 * rgsafemath_core::cos_certified((n as f64) * pi * u)
             };
             c_modes[n * d] += wu * q0 * phi;
             for a in 1..d {
@@ -241,8 +244,7 @@ fn read_con(path: &Path) -> Result<ConGeometry, SiError> {
     let masses_amu: Vec<f64> = (0..frame.atom_data.len())
         .map(|atom| frame.masses.get_f64(atom))
         .collect();
-    let box_a = frame.header.boxl;
-    let angles_deg = frame.header.angles;
+    let (box_a, angles_deg) = spectral_instanton::con_box(&frame.header)?;
     Ok(ConGeometry {
         frame,
         box_a,
@@ -310,6 +312,7 @@ fn fit_gp_surrogate(
     ell: f64,
     amp: f64,
     stride: usize,
+    gpu: bool,
 ) -> Result<(Arc<ChirpedPhaseSpaceKernel>, f64), SiError> {
     let m_nodes = 2 * cfg.n_modes + 1;
     let masses_unit = vec![1.0; d];
@@ -321,6 +324,7 @@ fn fit_gp_surrogate(
     let grad_slice = deriv_back.gradient.as_ref().unwrap();
 
     let mut gp_kernel = ChirpedPhaseSpaceKernel::new(d, ell, amp)?;
+    gp_kernel.set_gpu(gpu);
     for m in (0..m_nodes).step_by(stride.max(1)) {
         gp_kernel.add_energy_gradient(
             &path_slice[m * d..(m + 1) * d],
@@ -370,7 +374,7 @@ fn build_h_ch4_cbe_system(
     let base_pes = CoupledBouncePes::with_barrier(d, 0.5 + cbe_barrier_ha, well_span);
     let ref_h = base_pes.reference_hessian();
     let c_modes = project_coupled_kink(d, n_modes, &sched, &base_pes);
-    let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.75, 1.15, 4)?;
+    let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.75, 1.15, 4, true)?;
     let pes = base_pes.with_gp_surrogate(gp);
 
     let mut b = ConFrameBuilder::new([20.0, 20.0, 20.0], [90.0, 90.0, 90.0]);
@@ -435,7 +439,7 @@ fn build_malonaldehyde_system(
     let base_pes = CoupledBouncePes::with_barrier(d, 0.5 + barrier_ha, well_span);
     let ref_h = base_pes.reference_hessian();
     let c_modes = project_coupled_kink(d, n_modes, &sched, &base_pes);
-    let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.72, 1.12, 4)?;
+    let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.72, 1.12, 4, true)?;
     let pes = base_pes.with_gp_surrogate(gp);
     Ok(BuiltSystem {
         name: "Malonaldehyde C3H4O2 proton transfer (27-DOF)".to_string(),
@@ -513,7 +517,7 @@ fn build_ta_h_system(
     let base_pes = CoupledBouncePes::with_barrier(d, 0.5 + barrier_ha, well_span);
     let ref_h = base_pes.reference_hessian();
     let c_modes = project_coupled_kink(d, n_modes, &sched, &base_pes);
-    let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.74, 1.14, 4)?;
+    let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.74, 1.14, 4, true)?;
     let pes = base_pes.with_gp_surrogate(gp);
     Ok(BuiltSystem {
         name: "H/Ta(110) BCC Tantalum diffusion (51-DOF)".to_string(),
@@ -547,7 +551,7 @@ fn build_ice_ih_system(
     let ref_h = base_pes.reference_hessian();
     let c_modes = project_coupled_kink(d, n_modes, &sched, &base_pes);
     // Stride 4 keeps GP covariance order n_obs * (1 + 192) ~= 1737 (ideal for GPU Cholesky!)
-    let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.78, 1.10, 4)?;
+    let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.78, 1.10, 4, true)?;
     let pes = base_pes.with_gp_surrogate(gp);
     Ok(BuiltSystem {
         name: "Ice-Ih 64-atom proton transfer (192-DOF)".to_string(),
@@ -586,7 +590,7 @@ fn export_orbit_con(out_dir: &Path, sys: &BuiltSystem) -> Result<Option<ConOrbit
                     let p = if n == 0 {
                         1.0
                     } else {
-                        sqrt2 * ((n as f64) * pi * u).cos()
+                        sqrt2 * rgsafemath_core::cos_certified((n as f64) * pi * u)
                     };
                     disp += sys.c_modes[n * d + alpha] * p;
                 }
@@ -871,7 +875,7 @@ fn main() -> Result<(), SiError> {
         let base_pes = CoupledBouncePes::new(d);
         let ref_h = base_pes.reference_hessian();
         let c_modes = project_coupled_kink(d, n_modes, &sched, &base_pes);
-        let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.70, 1.10, 4)?;
+        let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.70, 1.10, 4, true)?;
         systems.push(BuiltSystem {
             name: "Coupled curvilinear bounce (6-DOF)".to_string(),
             slug: "coupled_bounce_6dof".to_string(),
@@ -941,10 +945,17 @@ fn main() -> Result<(), SiError> {
         let pool_mt = HpcThreadPool::new(cli.cpu_threads.max(1))?;
 
         for sys in &systems {
-            // CPU 1-thread leg (explicitly disables implicit GPU Cholesky offload)
-            set_gpu_enabled(false);
-            let (_, gp_cpu1_sec) =
-                fit_gp_surrogate(sys.dof, &sys.cfg, &sys.c_modes, &sys.pes, 0.74, 1.14, 4)?;
+            // CPU 1-thread leg factors the covariance on the host.
+            let (_, gp_cpu1_sec) = fit_gp_surrogate(
+                sys.dof,
+                &sys.cfg,
+                &sys.c_modes,
+                &sys.pes,
+                0.74,
+                1.14,
+                4,
+                false,
+            )?;
             let (res_cpu1, t_cpu1) = time_single_orbit(
                 sys,
                 &serial_comm,
@@ -1020,9 +1031,16 @@ fn main() -> Result<(), SiError> {
             }
 
             // GPU leg: cuSOLVER dsyevd + cuSOLVER dpotrf
-            set_gpu_enabled(true);
-            let (_, gp_gpu_sec) =
-                fit_gp_surrogate(sys.dof, &sys.cfg, &sys.c_modes, &sys.pes, 0.74, 1.14, 4)?;
+            let (_, gp_gpu_sec) = fit_gp_surrogate(
+                sys.dof,
+                &sys.cfg,
+                &sys.c_modes,
+                &sys.pes,
+                0.74,
+                1.14,
+                4,
+                true,
+            )?;
             let (res_gpu, t_gpu) =
                 time_single_orbit(sys, &serial_comm, &pool_mt, ComputeBackend::Gpu, cli.trials)?;
             let delta_gpu = (res_gpu.action_residual.half_action - ref_action)

@@ -4,9 +4,9 @@ use generic_pes_rate::{
     global_translations, harmonic_bead_log_q, harmonic_exact_log_q, jacobi_sym,
     logdet_cyclic_blocks, logdet_cyclic_strict, masses_from_dalton, max_abs, optimize,
     potential_index1, project_gradient, rate_from_well, reference_spectrum, refine_index1,
-    reset_dense_ring_allocations, spring_ring_kept_log, time_shift_vector, turning_observable,
-    unstable_mode, BondPair, GenericPesError, Jacobian, OrthoCell, Pes, PesOut, RateError,
-    RigidFrame, Ring,
+    reset_dense_ring_allocations, reset_ring_eliminations, ring_eliminations, spring_ring_kept_log,
+    time_shift_vector, turning_observable, unstable_mode, BondPair, GenericPesError, Jacobian, Pes,
+    PesOut, RateError, RigidFrame, Ring,
 };
 
 struct Eckart {
@@ -696,9 +696,7 @@ fn one_d_well(beads: usize, beta: f64) -> f64 {
 
 #[test]
 fn turning_point_uses_the_callers_indices_and_minimum_image() {
-    let cell = OrthoCell {
-        lengths: [10.0, 10.0, 10.0],
-    };
+    let cell = minimage::Cell::ortho(10.0, 10.0, 10.0).unwrap();
     let oh = BondPair {
         donor: 0,
         hydrogen: 1,
@@ -712,16 +710,30 @@ fn turning_point_uses_the_callers_indices_and_minimum_image() {
     coords[3] = 1.2;
     coords[6] = 9.7;
     coords[7] = 0.0;
-    let d = bond_difference(&cell, &coords, oh, nh);
+    let d = bond_difference(Some(&cell), &coords, oh, nh);
     let d_oh = 1.0;
-    let d_nh = cell.distance([9.7, 0.0, 0.0], [1.2, 0.0, 0.0]);
+    let d_nh = 1.5;
     assert!((d - (d_nh - d_oh)).abs() < 1e-12);
     let mut beads = Vec::new();
     beads.extend_from_slice(&coords);
     beads.extend_from_slice(&coords);
     beads[9] += 0.4;
-    let obs = turning_observable(&cell, &beads, 3, oh, nh);
+    let obs = turning_observable(Some(&cell), &beads, 3, oh, nh);
     assert!(obs.is_finite());
+
+    // The nearest image across the long diagonal of a hexagonal cell is not
+    // the one that the wrap in fractional coordinates gives.
+    let hexagonal = minimage::Cell::from_con_box([10.0, 10.0, 20.0], [90.0, 90.0, 60.0]).unwrap();
+    coords[3..6].copy_from_slice(&hexagonal.cartesian([0.4, 0.4, 0.0]));
+    coords[..3].copy_from_slice(&[0.0; 3]);
+    coords[6..].copy_from_slice(&[0.0; 3]);
+    coords[8] = 3.0;
+    let nearest = (28.0_f64).sqrt();
+    let d = bond_difference(Some(&hexagonal), &coords, oh, nh);
+    assert!((d - ((nearest * nearest + 9.0).sqrt() - nearest)).abs() < 1e-12);
+    let far = 0.4 * 300.0_f64.sqrt();
+    let d = bond_difference(None, &coords, oh, nh);
+    assert!((d - ((far * far + 9.0).sqrt() - far)).abs() < 1e-12);
 }
 
 struct OneWell;
@@ -1696,10 +1708,13 @@ struct WideSynthetic {
     curves: Vec<Vec<f64>>,
     v: Vec<f64>,
     spring: f64,
+    /// Geometries evaluated, by the highest derivative asked for.
+    geometries: [usize; 3],
 }
 
 impl Pes for WideSynthetic {
     fn evaluate(&mut self, x: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesOut {
+        self.geometries[usize::from(deriv)] += n_geom;
         let energy = vec![0.0; n_geom];
         let mut gradient = vec![0.0; n_geom * n_dof];
         let mut hessian = vec![0.0; n_geom * n_dof * n_dof];
@@ -1822,8 +1837,14 @@ fn synthetic_762_by_64_public_path_is_bounded() {
         projectors.push(q);
     }
     let reactant = collapsed_reactant(&ring, &vec![0.0; n]);
-    let mut pes = WideSynthetic { curves, v, spring };
+    let mut pes = WideSynthetic {
+        curves,
+        v,
+        spring,
+        geometries: [0; 3],
+    };
     reset_dense_ring_allocations();
+    reset_ring_eliminations();
     let started = std::time::Instant::now();
     let refined = refine_index1(&mut ring, &mut pes, &projectors, 1e-6).unwrap();
     let rate = rate_from_well(
@@ -1839,15 +1860,31 @@ fn synthetic_762_by_64_public_path_is_bounded() {
     let seconds = started.elapsed().as_secs_f64();
     let hwm = vm_hwm_kb();
     let dense = dense_ring_allocations();
+    let eliminations = ring_eliminations();
     println!(
-        "public 762x64 seconds {seconds} VmHWM_kB {hwm} dense {dense} negative {} removed {} stationarity {} shift_bound {}",
-        rate.n_negative_kept, rate.n_removed, refined.stationarity, rate.shift_error_bound
+        "public 762x64 seconds {seconds} VmHWM_kB {hwm} dense {dense} eliminations {eliminations} geometries {:?} negative {} removed {} stationarity {} shift_bound {}",
+        pes.geometries, rate.n_negative_kept, rate.n_removed, refined.stationarity, rate.shift_error_bound
     );
     assert_eq!(dense, 0);
+    // The path is stationary: three gradients confirm it, one is repeated
+    // before the rate, and the instanton and the reactant are each given an
+    // energy and a Hessian.
+    assert!(
+        pes.geometries
+            .iter()
+            .zip([2, 4, 2])
+            .all(|(spent, rings)| *spent <= rings * p),
+        "{:?}",
+        pes.geometries
+    );
+    // For the determinants of the instanton and of the reactant, for the
+    // inertia at both ends of the exclusion window, for the inverse iterations
+    // towards the time mode and the next one, and for the two counts that look
+    // for a direction of the reactant without a restoring force.
+    assert!(eliminations <= 8, "{eliminations}");
     assert_eq!(rate.n_negative_kept, neg_expected);
     assert!(neg_expected >= 1, "the synthetic ring is indefinite");
     assert_eq!(rate.n_removed, 4);
     assert!(rate.shift_error_bound <= 1e-4);
     assert!(hwm < 8_000_000, "VmHWM {hwm} kB");
-    assert!(seconds < 1800.0, "seconds {seconds}");
 }

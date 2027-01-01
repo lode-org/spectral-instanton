@@ -636,30 +636,20 @@ pub fn galerkin_closed_schur(
     })
 }
 
-/// Composite Simpson weights on `n` (odd) equispaced points over `[a, b]`.
+/// Composite Simpson weights on `n` (odd) equispaced points over `[a, b]`,
+/// each rounded once.
 ///
 /// # Errors
 ///
-/// An even count or fewer than three points.
+/// An even count, fewer than three points, or an end point that is not finite.
 pub fn simpson_weights(n: usize, a: f64, b: f64) -> Result<Vec<f64>, SiError> {
     if n < 3 || n % 2 == 0 {
         return Err(SiError::value(
             "composite Simpson needs an odd count of at least three",
         ));
     }
-    let h = (b - a) / (n - 1) as f64;
-    let mut w = vec![0.0; n];
-    for (i, wi) in w.iter_mut().enumerate() {
-        *wi = h / 3.0
-            * if i == 0 || i == n - 1 {
-                1.0
-            } else if i % 2 == 1 {
-                4.0
-            } else {
-                2.0
-            };
-    }
-    Ok(w)
+    rgsafemath_core::simpson_weights_certified(n - 1, a, b)
+        .map_err(|_| SiError::value("composite Simpson needs finite end points"))
 }
 
 /// One temperature row of [`thermal_enclosure`].
@@ -705,8 +695,14 @@ impl ThermalModel {
     pub fn boltzmann(&self, temperature: f64) -> (f64, f64) {
         let beta = 1.0 / (KB_HARTREE * temperature);
         let z = ((2.0 * self.mass / 3.0) / (2.0 * std::f64::consts::PI * beta)).sqrt()
-            * self.levels.iter().map(|&v| (-beta * v).exp()).sum::<f64>();
-        let fac = (-beta * self.energies[0]).exp() / (2.0 * std::f64::consts::PI * z) * RATE_UNIT;
+            * self
+                .levels
+                .iter()
+                .map(|&v| rgsafemath_core::exp_certified(-beta * v))
+                .sum::<f64>();
+        let fac = rgsafemath_core::exp_certified(-beta * self.energies[0])
+            / (2.0 * std::f64::consts::PI * z)
+            * RATE_UNIT;
         (beta, fac)
     }
 
@@ -724,7 +720,7 @@ impl ThermalModel {
             .map(|&t| {
                 let (beta, fac) = self.boltzmann(t);
                 (0..n)
-                    .map(|i| w[i] * (-beta * (e[i] - e[0])).exp() * fac)
+                    .map(|i| w[i] * rgsafemath_core::exp_certified(-beta * (e[i] - e[0])) * fac)
                     .collect()
             })
             .collect())
@@ -827,7 +823,11 @@ pub fn rule_rates(
             let (beta, fac) = model.boltzmann(t);
             let dot = |v: &[f64]| {
                 fac * (0..n)
-                    .map(|i| weights[i] * (-beta * (energies[i] - e0)).exp() * v[i])
+                    .map(|i| {
+                        weights[i]
+                            * rgsafemath_core::exp_certified(-beta * (energies[i] - e0))
+                            * v[i]
+                    })
                     .sum::<f64>()
             };
             let (o, lo, hi) = (dot(original), dot(lower).max(0.0), dot(upper));

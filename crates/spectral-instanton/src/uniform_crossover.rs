@@ -265,7 +265,7 @@ impl EckartFamily {
         }
         match self.uniform_kappa(beta) {
             Ok(kappa) if gt(kappa, 0.0) && self.direct_sum_accurate(beta, kappa) => {
-                finite(kappa.ln(), "uniform ln kappa")
+                finite(rgsafemath_core::ln_certified(kappa), "uniform ln kappa")
             }
             // A cancelled sum is `NonFinite` or an `OrbitTail` that grows. The
             // stable pair is the same formula with the pole removed.
@@ -288,7 +288,9 @@ impl EckartFamily {
         let beta = self.beta_c / ratio;
         let point = self.orbit_at(beta)?;
         finite(
-            beta.ln() + point.delta_s + 0.5 * (2.0 * PI / point.w2).ln(),
+            rgsafemath_core::ln_certified(beta)
+                + point.delta_s
+                + 0.5 * rgsafemath_core::ln_certified(2.0 * PI / point.w2),
             "instanton ln kappa",
         )
     }
@@ -342,7 +344,7 @@ impl EckartFamily {
         let mut kappa = if on_pole {
             0.0
         } else {
-            let parabolic = PI * z / (PI * z).sin();
+            let parabolic = PI * z / rgsafemath_core::sin_certified(PI * z);
             finite(parabolic, "parabolic barrier rate")?
         };
         let mut n = 1u32;
@@ -402,10 +404,10 @@ impl EckartFamily {
         finite(bare, "orbit bare prefactor")?;
         let below = beta > pole;
         if below {
-            let kappa_n = bare * delta_n.exp();
+            let kappa_n = bare * rgsafemath_core::exp_certified(delta_n);
             finite(kappa_n, "orbit instanton weight")?;
             let boundary = sign * bare / (2.0 * phi * PI.sqrt());
-            let erfc_term = sign * kappa_n * libm::erfc(-phi) / 2.0;
+            let erfc_term = sign * kappa_n * rgsafemath_core::erfc_certified(-phi) / 2.0;
             finite(boundary + erfc_term, "orbit connection")
         } else {
             // Above this orbit's own crossover the boundary and the erfc
@@ -664,7 +666,7 @@ impl EckartFamily {
         let Ok(direct) = self.direct_focused_pair(beta, n) else {
             return false;
         };
-        let sine = (PI * z).sin();
+        let sine = rgsafemath_core::sin_certified(PI * z);
         if sine == 0.0 || !sine.is_finite() {
             return false;
         }
@@ -684,7 +686,7 @@ impl EckartFamily {
         if delta == 0.0 || !delta.is_finite() {
             return Err(UniformRefusal::ActionRoot);
         }
-        let sine = (PI * z).sin();
+        let sine = rgsafemath_core::sin_certified(PI * z);
         if sine == 0.0 {
             return Err(UniformRefusal::NonFinite {
                 what: "parabolic barrier rate",
@@ -922,7 +924,7 @@ impl EckartFamily {
                     what: "uniform kappa",
                 });
             }
-            return finite(kappa.ln(), "uniform ln kappa");
+            return finite(rgsafemath_core::ln_certified(kappa), "uniform ln kappa");
         }
         if n_focus as f64 != nearest_real(z) {
             return Err(UniformRefusal::OrbitTail {
@@ -947,7 +949,10 @@ impl EckartFamily {
                 if passed && log_is_negligible(log_abs, &acc) && log_abs <= previous {
                     break;
                 }
-                if passed && previous.is_finite() && log_abs > previous + 2.0_f64.ln() {
+                if passed
+                    && previous.is_finite()
+                    && log_abs > previous + rgsafemath_core::ln_certified(2.0_f64)
+                {
                     return Err(UniformRefusal::OrbitTail {
                         order: n,
                         term: log_abs,
@@ -970,6 +975,8 @@ impl EckartFamily {
         acc.ln_kappa()
     }
 
+    /// `sign κ_n erfc(∓φ)/2` for the orbit nearest to `β`, `κ_n = bare exp(φ²)`.
+    /// Its boundary term `±bare/(2φ√π)` is part of [`Self::stable_pair`].
     fn add_focused_erfc(
         self,
         acc: &mut ScaledSum,
@@ -994,46 +1001,20 @@ impl EckartFamily {
             beta * (2.0 * PI / point.w2).sqrt() / (n as f64).sqrt(),
             "orbit bare prefactor",
         )?;
-        let log_kappa = bare.ln() + delta_n;
         let sign = orbit_sign(n);
-        let above = lt(beta, n as f64 * self.beta_c);
-        if lt(log_kappa, f64::MAX.ln()) {
-            let kappa_n = bare * delta_n.exp();
-            let tail = if above {
-                libm::erfc(phi)
-            } else {
-                libm::erfc(-phi)
-            };
+        if lt(beta, n as f64 * self.beta_c) {
+            // `exp(φ²) erfc(φ)` is at most 1 also where `exp(φ²)` overflows.
+            let tail = rgsafemath_core::erfcx_certified(phi);
+            return acc.add_linear(sign * bare * tail / 2.0);
+        }
+        let log_kappa = rgsafemath_core::ln_certified(bare) + delta_n;
+        if lt(log_kappa, rgsafemath_core::ln_certified(f64::MAX)) {
+            let kappa_n = bare * rgsafemath_core::exp_certified(delta_n);
+            let tail = rgsafemath_core::erfc_certified(-phi);
             acc.add_linear(sign * kappa_n * tail / 2.0)
-        } else if above {
-            // `erfc(φ)/2` is not 1 on this side. The weight that overflows is
-            // `bare e^{ΔS}`; the connection that remains is `bare * gap / 2`.
-            self.add_above_tail(acc, sign, bare, phi)
         } else {
             acc.add_signed_log(sign, log_kappa)
         }
-    }
-
-    /// `sign * bare * gap(φ) / 2` in value or, when that product overflows, in log.
-    fn add_above_tail(
-        self,
-        acc: &mut ScaledSum,
-        sign: f64,
-        bare: f64,
-        phi: f64,
-    ) -> Result<(), UniformRefusal> {
-        let gap = erfcx_gap(phi)?;
-        let value = sign * bare * gap / 2.0;
-        if value.is_finite() {
-            return acc.add_linear(value);
-        }
-        if !bare.is_finite() || bare == 0.0 || !gap.is_finite() || gap == 0.0 {
-            return Err(UniformRefusal::NonFinite {
-                what: "above-crossover connection",
-            });
-        }
-        let log_abs = bare.abs().ln() + gap.abs().ln() - 2.0_f64.ln();
-        acc.add_signed_log(sign * gap.signum(), log_abs)
     }
 
     fn orbit_log(self, beta: f64, n: u32) -> Result<(f64, f64), UniformRefusal> {
@@ -1062,8 +1043,11 @@ impl EckartFamily {
             "orbit bare prefactor",
         )?;
         let below = beta > pole;
-        if below && bare.ln() + delta_n >= f64::MAX.ln() {
-            return Ok((orbit_sign(n), bare.ln() + delta_n));
+        if below
+            && rgsafemath_core::ln_certified(bare) + delta_n
+                >= rgsafemath_core::ln_certified(f64::MAX)
+        {
+            return Ok((orbit_sign(n), rgsafemath_core::ln_certified(bare) + delta_n));
         }
         let value = self.orbit_term(beta, n, false)?;
         signed_log(value)
@@ -1211,9 +1195,9 @@ fn above_connection(sign: f64, bare: f64, phi: f64) -> Result<f64, UniformRefusa
 
 /// `erfcx(φ) - 1/(φ √π)`.
 ///
-/// The direct product `exp(φ²) erfc(φ)` is used while both factors are finite.
-/// Its absolute error is a rounding of `exp(φ²) erfc(φ)` plus a rounding of the
-/// leading `1/(φ √π)`. Past the overflow of `exp(φ²)` the continued fraction
+/// Up to `φ² = ln(f64::MAX)` the gap is the difference of the two terms. For
+/// large `φ` it is `1/(2φ²)` of either of them, so their roundings reach
+/// `4 φ² ε` of the gap, at most 7e-13. Past that `φ` the continued fraction
 ///
 /// `erfcx(φ) = lead / D`, `D = 1 + (1/2)/(φ² + 1/(1 + (3/2)/(φ² + 2/(1+⋯))))`
 ///
@@ -1222,44 +1206,24 @@ fn above_connection(sign: f64, bare: f64, phi: f64) -> Result<f64, UniformRefusa
 /// `-lead * tail / (1+tail)`. The algebraically identical
 /// `lead * (1-(1+tail))/(1+tail)` rounds a representable tail to zero, and
 /// that result is a typed non-finite refusal whenever the first asymptotic
-/// term `-lead/(2φ²)` is a nonzero finite value. Successive even convergents
-/// bracket the value, so the error is the last convergent step. The switch is
-/// whichever bound is smaller; there is no fixed `φ` cutoff.
-fn erfcx_gap(phi: f64) -> Result<f64, UniformRefusal> {
+/// term `-lead/(2φ²)` is a nonzero finite value. The depth grows until two
+/// successive even convergents agree to rounding.
+pub(crate) fn erfcx_gap(phi: f64) -> Result<f64, UniformRefusal> {
     if !phi.is_finite() || !gt(phi, 0.0) {
         return Err(UniformRefusal::NonFinite {
             what: "erfcx argument",
         });
     }
-    if let Some((value, _)) = direct_erfcx_gap(phi) {
-        return Ok(value);
+    if phi * phi > rgsafemath_core::ln_certified(f64::MAX) {
+        return continued_erfcx_gap(phi);
     }
-    continued_erfcx_gap(phi).map(|(value, _)| value)
+    finite(
+        rgsafemath_core::erfcx_certified(phi) - 1.0 / (phi * PI.sqrt()),
+        "erfcx gap",
+    )
 }
 
-fn direct_erfcx_gap(phi: f64) -> Option<(f64, f64)> {
-    let expo = phi * phi;
-    if expo > f64::MAX.ln() {
-        return None;
-    }
-    let erfc = libm::erfc(phi);
-    if erfc == 0.0 {
-        return None;
-    }
-    let scaled = expo.exp() * erfc;
-    let lead = 1.0 / (phi * PI.sqrt());
-    if !scaled.is_finite() || !lead.is_finite() {
-        return None;
-    }
-    let gap = scaled - lead;
-    if !gap.is_finite() {
-        return None;
-    }
-    let err = f64::EPSILON * (scaled.abs() + lead.abs());
-    Some((gap, err))
-}
-
-fn continued_erfcx_gap(phi: f64) -> Result<(f64, f64), UniformRefusal> {
+fn continued_erfcx_gap(phi: f64) -> Result<f64, UniformRefusal> {
     let mut previous: Option<f64> = None;
     let mut depth = 2u32;
     loop {
@@ -1267,7 +1231,7 @@ fn continued_erfcx_gap(phi: f64) -> Result<(f64, f64), UniformRefusal> {
         if let Some(before) = previous {
             let step = (gap - before).abs();
             if step <= f64::EPSILON * (1.0 + gap.abs()) {
-                return Ok((gap, step));
+                return Ok(gap);
             }
         }
         previous = Some(gap);
@@ -1322,9 +1286,9 @@ fn continued_fraction_gap(phi: f64, depth: u32) -> Result<f64, UniformRefusal> {
     Ok(gap)
 }
 
-struct Estimate {
-    value: f64,
-    remainder: f64,
+pub(crate) struct Estimate {
+    pub value: f64,
+    pub remainder: f64,
 }
 
 struct Poly(Vec<f64>);
@@ -1453,7 +1417,10 @@ fn falling_power(base: f64, power: f64, order: usize) -> Result<f64, UniformRefu
         }
     }
     let root = 1.0 - base;
-    finite(coef * root.powf(power - order as f64), "action derivative")
+    finite(
+        coef * rgsafemath_core::pow_certified(root, power - order as f64),
+        "action derivative",
+    )
 }
 
 fn orbit_sign(n: u32) -> f64 {
@@ -1489,7 +1456,8 @@ fn nearest_orbit(z: f64) -> u32 {
     }
 }
 
-fn regular_csc(delta: f64) -> Result<Estimate, UniformRefusal> {
+/// `π/sin(πδ) - 1/δ`, regular at `δ = 0`.
+pub(crate) fn regular_csc(delta: f64) -> Result<Estimate, UniformRefusal> {
     if delta == 0.0 {
         return Ok(Estimate {
             value: 0.0,
@@ -1498,7 +1466,7 @@ fn regular_csc(delta: f64) -> Result<Estimate, UniformRefusal> {
     }
     let series = csc_series(delta)?;
     let x = PI * delta;
-    let sinx = x.sin();
+    let sinx = rgsafemath_core::sin_certified(x);
     if sinx != 0.0 && x != 0.0 {
         let num = x - sinx;
         let den = x * sinx;
@@ -1618,11 +1586,11 @@ impl ScaledSum {
         }
         let shift = log_abs - self.log_scale;
         if gt(shift, 0.0) {
-            let factor = finite((-shift).exp(), "rate rescale")?;
+            let factor = finite(rgsafemath_core::exp_certified(-shift), "rate rescale")?;
             self.acc = self.acc * factor + sign;
             self.log_scale = log_abs;
         } else {
-            let factor = shift.exp();
+            let factor = rgsafemath_core::exp_certified(shift);
             if !factor.is_finite() {
                 return Err(UniformRefusal::NonFinite {
                     what: "rate rescale",
@@ -1644,7 +1612,10 @@ impl ScaledSum {
                 what: "uniform kappa",
             });
         }
-        finite(self.log_scale + self.acc.ln(), "uniform ln kappa")
+        finite(
+            self.log_scale + rgsafemath_core::ln_certified(self.acc),
+            "uniform ln kappa",
+        )
     }
 }
 
@@ -1654,15 +1625,15 @@ fn signed_log(value: f64) -> Result<(f64, f64), UniformRefusal> {
             what: "orbit connection",
         });
     }
-    Ok((value.signum(), value.abs().ln()))
+    Ok((value.signum(), rgsafemath_core::ln_certified(value.abs())))
 }
 
 fn log_is_negligible(log_abs: f64, acc: &ScaledSum) -> bool {
     if !acc.started || !gt(acc.acc.abs(), 0.0) {
         return false;
     }
-    let scale = acc.log_scale + acc.acc.abs().ln();
-    log_abs <= scale + f64::EPSILON.ln()
+    let scale = acc.log_scale + rgsafemath_core::ln_certified(acc.acc.abs());
+    log_abs <= scale + rgsafemath_core::ln_certified(f64::EPSILON)
 }
 
 #[cfg(test)]
@@ -1938,6 +1909,26 @@ mod tests {
     }
 
     #[test]
+    fn the_focused_sum_is_the_direct_sum_where_the_orbit_weight_overflows() {
+        // At `T = 1.5 T_c` the first orbit is above its crossover and the pole
+        // of the parabolic rate is far away, so both sums keep their digits.
+        // `ΔS` of that orbit is a sixth of the opacity.
+        let ratio = 1.5;
+        for opacity in [3000.0, 6000.0] {
+            let family = EckartFamily::new(0.0, opacity).expect("symmetric");
+            let beta = family.beta_c / ratio;
+            let delta_s = family.orbit_at(beta).expect("orbit").delta_s;
+            assert!((delta_s - opacity / 6.0).abs() < 1.0e-12 * opacity);
+            let direct = family.uniform_kappa(beta).expect("direct sum").ln();
+            let focused = family.uniform_ln_stable(beta).expect("focused sum");
+            assert!(
+                (focused - direct).abs() < 1.0e-12,
+                "opacity {opacity}: focused {focused} direct {direct}"
+            );
+        }
+    }
+
+    #[test]
     fn above_crossover_overflow_uses_the_erfc_tail() {
         let family = EckartFamily::new(0.0, 12.0).expect("symmetric");
         let ratio = 100.0;
@@ -1958,6 +1949,10 @@ mod tests {
             "branch log {} followed the instanton log {log_kappa}",
             acc.log_scale
         );
+        let phi = point.delta_s.sqrt();
+        let tail = (bare * rgsafemath_core::erfcx_certified(phi) / 2.0).ln();
+        let got = acc.ln_kappa().expect("one positive term");
+        assert!((got - tail).abs() < 1.0e-13, "tail {got} expected {tail}");
         assert!(matches!(
             family.uniform_ln_kappa(ratio),
             Err(UniformRefusal::Uncontrolled { .. })

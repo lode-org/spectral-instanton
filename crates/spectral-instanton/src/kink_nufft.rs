@@ -11,7 +11,9 @@ use rustfft::num_complex::Complex;
 #[cfg(test)]
 use crate::dct::forward_inplace;
 use crate::error::SiError;
-use crate::pes::{DirectionalProduct, Pes, PesDeriv};
+use crate::pes::Pes;
+#[cfg(test)]
+use crate::pes::{DirectionalProduct, PesDeriv};
 use crate::spectral::PI;
 
 /// Certified primed Hill log-determinant.
@@ -726,6 +728,7 @@ mod tests {
             1,
             PrefactorLimit {
                 nodes_ceiling: Some(uncapped.nodes),
+                ..PrefactorLimit::default()
             },
         ) {
             Ok(produced) => produced,
@@ -744,6 +747,7 @@ mod tests {
             1,
             PrefactorLimit {
                 nodes_ceiling: Some(low),
+                ..PrefactorLimit::default()
             },
         ) {
             Err(SiError::GridCeiling { requested, ceiling }) => {
@@ -755,6 +759,121 @@ mod tests {
                 );
             }
             other => panic!("expected GridCeiling, got {other:?}"),
+        }
+    }
+
+    /// The coupled well and a third proton coordinate, whose curvature rises
+    /// in a strip around the barrier top. The first grids step over the
+    /// strip, so the determinant changes by more than its rounding until the
+    /// nodes resolve it.
+    struct StiffStrip {
+        well: crate::doublewell::CoupledWell,
+        curvature: f64,
+        height: f64,
+        width: f64,
+    }
+
+    impl Pes for StiffStrip {
+        fn evaluate(&mut self, _xs: &[f64], n_geom: usize, _n_dof: usize, _deriv: u8) -> PesDeriv {
+            PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: None,
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let mut product = self.well.directional(&x[..2], &v[..2])?;
+            let across = x[0] / self.width;
+            let strip = self.height * (-across * across).exp();
+            let slope = -2.0 * across / self.width * strip;
+            let bend = (4.0 * across * across - 2.0) / (self.width * self.width) * strip;
+            product.value.push((self.curvature + strip) * v[2]);
+            product.cubic[0] += slope * v[2] * v[2];
+            product.cubic.push(2.0 * slope * v[0] * v[2]);
+            product.quartic[0] += 3.0 * bend * v[0] * v[2] * v[2];
+            product.quartic.push(3.0 * bend * v[0] * v[0] * v[2]);
+            product.ops += 30;
+            product.scale = product.scale.max(self.curvature + strip);
+            Ok(product)
+        }
+    }
+
+    #[test]
+    fn a_tolerance_ends_the_refinement_and_is_charged() {
+        let beta = 1.0 / (KB_DEFAULT * 150.0);
+        let orbit = crate::doublewell::solved_coupled_orbit(beta).expect("orbit");
+        let mut masses = orbit.masses.clone();
+        masses.push(masses[0]);
+        // The third coordinate rests at zero along the whole path.
+        let coeff: Vec<f64> = orbit
+            .coeff
+            .chunks_exact(2)
+            .flat_map(|mode| [mode[0], mode[1], 0.0])
+            .collect();
+        let surface = || StiffStrip {
+            well: crate::doublewell::CoupledWell::new(1.0),
+            curvature: 0.32,
+            height: 5.12,
+            width: 0.025,
+        };
+        let solve = |tolerance: Option<f64>| {
+            production_prefactor_with_limit(
+                &coeff,
+                orbit.k_count,
+                beta,
+                &masses,
+                &mut surface(),
+                1,
+                PrefactorLimit {
+                    tolerance,
+                    ..PrefactorLimit::default()
+                },
+            )
+        };
+        let full = solve(None).expect("full refinement");
+        let short = solve(Some(0.1)).expect("refinement to the tolerance");
+        assert!(
+            short.nodes < full.nodes,
+            "{} nodes against {}",
+            short.nodes,
+            full.nodes
+        );
+        let grid = |nodes: usize| {
+            uniform_column(
+                &coeff,
+                orbit.k_count,
+                beta,
+                &masses,
+                &mut surface(),
+                1,
+                nodes,
+            )
+            .expect("one grid")
+        };
+        let (coarse, fine) = (grid(short.nodes / 2), grid(short.nodes));
+        let rounding = coarse.bar + fine.bar;
+        let last = (fine.log_det - coarse.log_det).abs();
+        assert!(last > rounding, "last change {last:.3e} in {rounding:.3e}");
+        assert!(
+            (short.bar - (rounding + last)).abs() <= 1.0e-12 * short.bar,
+            "bar {:.6e} against {rounding:.6e} and {last:.6e}",
+            short.bar
+        );
+        // Rounding alone does not reach the resolved determinant.
+        let change = (short.log_det - full.log_det).abs();
+        assert!(
+            change > rounding + full.bar && change <= short.bar + full.bar,
+            "change {change:.3e}, bars {:.3e} and {:.3e}, rounding {rounding:.3e}",
+            short.bar,
+            full.bar
+        );
+        for refused in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let error = solve(Some(refused)).expect_err("tolerance");
+            assert_eq!(
+                error.to_string(),
+                "the ln kappa target must be finite and positive"
+            );
         }
     }
 
@@ -799,11 +918,14 @@ mod tests {
     }
 }
 
+/// Surface that records every directional query. The CBE kink test reads them.
+#[cfg(test)]
 struct Record<P> {
     inner: P,
     queries: Vec<Vec<f64>>,
 }
 
+#[cfg(test)]
 impl<P: Pes> Pes for Record<P> {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         self.inner.evaluate(xs, n_geom, n_dof, deriv)
@@ -878,6 +1000,17 @@ fn converged_prefactor_with_requirement<P: Pes>(
     query: PrefactorQuery,
 ) -> Result<KinkPrefactor, SiError> {
     let PrefactorQuery { requirement, limit } = query;
+    if limit
+        .tolerance
+        .is_some_and(|tolerance| !(tolerance.is_finite() && tolerance > 0.0))
+    {
+        return Err(SiError::value(
+            "the ln kappa target must be finite and positive",
+        ));
+    }
+    let settled = |change: f64, rounding: f64| {
+        change <= rounding || limit.tolerance.is_some_and(|tolerance| change <= tolerance)
+    };
     let highest = resolved_orbit_modes(coeff, k_count, beta, masses)? - 1;
     let nyquist = highest
         .checked_mul(2)
@@ -909,7 +1042,9 @@ fn converged_prefactor_with_requirement<P: Pes>(
             .checked_add(next.products)
             .ok_or_else(|| SiError::runtime("fluctuation product count wrapped"))?;
         if let Some((before, before_bar)) = previous {
-            if before <= before_bar && diff <= bar {
+            if settled(before, before_bar) && settled(diff, bar) {
+                // Rounding does not explain a larger change, so the grid does.
+                let bar = if diff <= bar { bar } else { bar + diff };
                 let times: Vec<f64> = (0..next.nodes)
                     .map(|index| beta * index as f64 / next.nodes as f64)
                     .collect();
@@ -1080,6 +1215,11 @@ pub struct PrefactorLimit {
     /// Maximum uniform Hill nodes while the shooting grid refines. `None`
     /// leaves the adaptive path uncapped and matches [`PrefactorLimit::default`].
     pub nodes_ceiling: Option<usize>,
+    /// Change of the log-determinant from one grid to the next that ends the
+    /// refinement when two changes in a row stay within it. The last change
+    /// then joins the bar. `None` refines until the changes lie inside the
+    /// rounding bars.
+    pub tolerance: Option<f64>,
 }
 
 fn refuse_if_exceeds_ceiling(requested: usize, limit: PrefactorLimit) -> Result<(), SiError> {
@@ -1111,7 +1251,7 @@ pub fn production_prefactor<P: Pes>(
     )
 }
 
-/// [`production_prefactor`] with an optional uniform-grid node ceiling.
+/// [`production_prefactor`] with the limits of its grid refinement.
 pub fn production_prefactor_with_limit<P: Pes>(
     coeff: &[f64],
     k_count: usize,

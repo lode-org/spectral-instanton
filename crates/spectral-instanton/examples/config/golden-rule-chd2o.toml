@@ -1,0 +1,22 @@
+schema_version = 1
+temperatures = [400.0]
+
+[system]
+name = "methoxy cation from the triplet to the singlet, AM1"
+
+[model]
+kind = "molecule"
+masses_amu = [12.0, 15.9949146, 1.00782503, 2.01410178, 2.01410178]
+coupling_cm1 = 40.8
+
+# Both states come from the MOPAC engine that rgpot builds. An engine reads encoded
+# settings: see "Surfaces from rgpot" in docs/orgmode/golden-rule-command.org.
+[model.surfaces]
+kind = "rgpot"
+minimum = "../../testdata/ch3o_am1_minimum.xyz"
+crossing = "../../testdata/ch3o_am1_crossing.xyz"
+reactant = { engine = "../../../../build/libmopac_engine.so", config = "../../../../build/ch3o_am1_triplet.bin" }
+product = { engine = "../../../../build/libmopac_engine.so", config = "../../../../build/ch3o_am1_singlet.bin" }
+
+[output]
+format = "json"

@@ -19,20 +19,22 @@ maturin develop --release
 spectral_instanton.run(config, command="rate", format="json") -> str
 #+end_src
 
-| Argument  | Type  | Meaning                                                                              |
-|-----------+-------+--------------------------------------------------------------------------------------|
+| Argument  | Type  | Meaning                                                          |
+|-----------+-------+------------------------------------------------------------------|
 | =config=  | =str= | Path of the TOML configuration. See the [[file:config.org][configuration reference]]. |
-| =command= | =str= | ="rate"=, ="orbit"= or ="scan"=.                                                     |
-| =format=  | =str= | ="json"= or ="csv"=.                                                                 |
+| =command= | =str= | ="rate"=, ="orbit"= or ="scan"=.                                 |
+| =format=  | =str= | ="json"=, ="csv"= or ="text"=.                                   |
 
 Returns the report as a string, byte for byte what the command prints for the same arguments. See the [[file:output.org][output reference]].
+
+=command="orbit"= also writes the orbit file that =[output].orbit_file= names.
 
 Raises:
 
 - =ValueError= for an unknown =command= or =format=;
 - =RuntimeError= when the configuration cannot be read or the run cannot start, with the message the command would print.
 
-A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows.
+A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows. A row with =status= =noise-limited= has a rate, but not with the accuracy of =certified= that was asked for. One with =bend-unfinished= has a rate whose bar lacks what the bend or another pair of modes does. One with =uncertain= has a rate whose error is not known; its bar reaches to the rate without tunnelling, is above 5, leaves out what follows a large first order, or is absent, as where the run recommends no rate. One with =hill-undecided= has a rate over a further hill without a bar.
 
 #+begin_src python
 import json
@@ -42,8 +44,9 @@ report = json.loads(
     spectral_instanton.run("examples/config/eckart.toml", command="rate")
 )
 for row in report["results"]:
-    if row["status"] == "ok":
-        print(row["temperature_k"], row["ln_kappa"], row["stopping_bar"]["total"])
+    if row["status"] != "refused":
+        best = row["recommended"]
+        print(row["temperature_k"], best["ln_kappa"], best["bar"], best["formula"])
     else:
         print(row["temperature_k"], "refused:", row["refusal"]["reason"])
 #+end_src

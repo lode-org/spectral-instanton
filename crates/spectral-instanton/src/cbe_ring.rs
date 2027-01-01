@@ -74,13 +74,15 @@ pub struct RingSaddle {
 
 /// Block tridiagonal symmetric matrix with scalar off-diagonal blocks `e_j I`
 /// and an optional dense border of `k` columns.
-struct Sector {
-    m: usize,
-    d: usize,
-    diag: Vec<Vec<f64>>,
-    off: Vec<f64>,
-    border: Vec<f64>,
-    k: usize,
+#[derive(Clone)]
+pub(crate) struct Sector {
+    pub(crate) m: usize,
+    pub(crate) d: usize,
+    pub(crate) diag: Vec<Vec<f64>>,
+    pub(crate) off: Vec<f64>,
+    /// Row-major `m d × k`.
+    pub(crate) border: Vec<f64>,
+    pub(crate) k: usize,
 }
 
 /// `V diag(1/λ) Vᵀ`, `Σ ln|λ|` and the count of negative `λ`.
@@ -93,7 +95,7 @@ fn inverse(block: &[f64], d: usize) -> Result<(Vec<f64>, f64, usize), SiError> {
         if *lambda == 0.0 || !lambda.is_finite() {
             return Err(SiError::runtime("a bead pivot of the ring is singular"));
         }
-        logabs += lambda.abs().ln();
+        logabs += rgsafemath_core::ln_certified(lambda.abs());
         if *lambda < 0.0 {
             negative += 1;
         }
@@ -119,12 +121,14 @@ fn apply(a: &[f64], x: &[f64], rows: usize, cols: usize) -> Vec<f64> {
     y
 }
 
-struct Factor {
+#[derive(Clone)]
+pub(crate) struct Factor {
     sinv: Vec<Vec<f64>>,
     what: Vec<Vec<f64>>,
     last: Vec<f64>,
-    logabs: f64,
-    negative: usize,
+    pub(crate) logabs: f64,
+    /// Negative eigenvalues of the bordered matrix, one of them per border.
+    pub(crate) negative: usize,
 }
 
 impl Sector {
@@ -134,7 +138,11 @@ impl Sector {
     }
 
     /// Bead-by-bead elimination with the last bead factored with the border.
-    fn factor(&self) -> Result<Factor, SiError> {
+    ///
+    /// The bead is a curvature and the corner of the border the inverse of one.
+    /// The eigenvalues of both together are off by the rounding of the larger
+    /// one, so the columns of the border get the unit in which the two are alike.
+    pub(crate) fn factor(&self) -> Result<Factor, SiError> {
         let (m, d, k) = (self.m, self.d, self.k);
         let mut sinv = Vec::with_capacity(m);
         let mut what = Vec::with_capacity(m);
@@ -179,6 +187,12 @@ impl Sector {
             s = next;
             w = wn;
         }
+        let largest = |v: &[f64]| v.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+        let unit = match (largest(&s), largest(&corner), largest(&w)) {
+            (bead, corner, _) if bead > 0.0 && corner > 0.0 => (bead / corner).sqrt(),
+            (bead, _, border) if bead > 0.0 && border > 0.0 => bead / border,
+            _ => 1.0,
+        };
         let n = d + k;
         let mut last = vec![0.0; n * n];
         for i in 0..d {
@@ -186,28 +200,36 @@ impl Sector {
                 last[i * n + j] = 0.5 * (s[i * d + j] + s[j * d + i]);
             }
             for c in 0..k {
-                last[i * n + d + c] = w[i * k + c];
-                last[(d + c) * n + i] = w[i * k + c];
+                last[i * n + d + c] = unit * w[i * k + c];
+                last[(d + c) * n + i] = unit * w[i * k + c];
             }
         }
         for a in 0..k {
             for b in 0..k {
-                last[(d + a) * n + d + b] = 0.5 * (corner[a * k + b] + corner[b * k + a]);
+                last[(d + a) * n + d + b] =
+                    0.5 * unit * (corner[a * k + b] + corner[b * k + a]) * unit;
             }
         }
-        let (lastinv, l, neg) = inverse(&last, n)?;
+        let (mut lastinv, l, neg) = inverse(&last, n)?;
+        for (cell, value) in lastinv.iter_mut().enumerate() {
+            for index in [cell / n, cell % n] {
+                if index >= d {
+                    *value *= unit;
+                }
+            }
+        }
         what.push(w);
         Ok(Factor {
             sinv,
             what,
             last: lastinv,
-            logabs: logabs + l,
+            logabs: logabs + l - 2.0 * k as f64 * rgsafemath_core::ln_certified(unit),
             negative: negative + neg,
         })
     }
 
     /// Solve the bordered system for `(z, λ)` with right side `(r, c)`.
-    fn solve(&self, f: &Factor, r: &[f64], c: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    pub(crate) fn solve(&self, f: &Factor, r: &[f64], c: &[f64]) -> (Vec<f64>, Vec<f64>) {
         let (m, d, k) = (self.m, self.d, self.k);
         let mut rh: Vec<Vec<f64>> = (0..m).map(|j| r[j * d..(j + 1) * d].to_vec()).collect();
         let mut ch = c.to_vec();
@@ -247,7 +269,7 @@ impl Sector {
         (z, lambda)
     }
 
-    fn product(&self, x: &[f64]) -> Vec<f64> {
+    pub(crate) fn product(&self, x: &[f64]) -> Vec<f64> {
         let (m, d) = (self.m, self.d);
         let mut y = vec![0.0; m * d];
         for j in 0..m {
@@ -570,13 +592,15 @@ pub fn ring_rung(
     }
     let log_det = even_factor.logabs + odd_factor.logabs;
     let removed = 7.0;
-    let raw = removed * n.ln() - (n * d as f64 - removed) * beta_n.ln() - 0.5 * log_det;
-    let phase_log = 0.5 * (2.0 * std::f64::consts::PI * bn * n / beta).ln();
+    let raw = removed * rgsafemath_core::ln_certified(n)
+        - (n * d as f64 - removed) * rgsafemath_core::ln_certified(beta_n)
+        - 0.5 * log_det;
+    let phase_log = 0.5 * rgsafemath_core::ln_certified(2.0 * std::f64::consts::PI * bn * n / beta);
     let action = beta_n * potential + 0.5 * bn / beta_n;
-    let eight_pi = (8.0 * std::f64::consts::PI).ln();
-    let log_rot = 0.5 * (eight_pi + log_i_ring - 3.0 * beta_n.ln())
-        - 3.0 * n.ln()
-        - 0.5 * (eight_pi + saddle.log_det_i - 3.0 * beta.ln());
+    let eight_pi = rgsafemath_core::ln_certified(8.0 * std::f64::consts::PI);
+    let log_rot = 0.5 * (eight_pi + log_i_ring - 3.0 * rgsafemath_core::ln_certified(beta_n))
+        - 3.0 * rgsafemath_core::ln_certified(n)
+        - 0.5 * (eight_pi + saddle.log_det_i - 3.0 * rgsafemath_core::ln_certified(beta));
     let log_kappa = raw + phase_log + log_rot + saddle.log_2sinh - action;
     Ok((
         RingRung {
@@ -622,4 +646,57 @@ pub fn even_power_bracket(log_kappa: &[f64]) -> Result<(f64, f64, f64), SiError>
     let a = log_kappa[n - 1] + tail(0.25);
     let b = log_kappa[n - 1] + tail(ratio);
     Ok((a.min(b), a.max(b), ratio))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Six beads with an unstable, a stiff and a free coordinate. The free one
+    /// is bordered. All curvatures have the factor `unit`.
+    fn ring(unit: f64) -> Sector {
+        let (m, d) = (6, 3);
+        let bead = |j: usize| {
+            let spring = if j == 0 || j == m - 1 { 1.0 } else { 2.0 };
+            let block = [
+                [spring - 0.03, 0.02, 0.0],
+                [0.02, spring + 5.0, 0.0],
+                [0.0, 0.0, spring],
+            ];
+            block.concat().iter().map(|value| unit * value).collect()
+        };
+        Sector {
+            m,
+            d,
+            diag: (0..m).map(bead).collect(),
+            off: vec![-unit; m - 1],
+            border: [0.0, 0.0, 1.0].repeat(m),
+            k: 1,
+        }
+    }
+
+    /// The vibrations of heavy atoms on a soft surface are the same ring in
+    /// another unit. At 1e-9 the corner of the border is 1e18 times the bead.
+    #[test]
+    fn a_softer_ring_has_the_same_factor_in_its_unit() {
+        let right: Vec<f64> = (0..18).map(|i| 0.3 + 0.1 * f64::from(i % 7)).collect();
+        let stiff = ring(1.0);
+        let known = stiff.factor().expect("a factor");
+        assert_eq!(known.negative, 2);
+        let (moved, held) = stiff.solve(&known, &right, &[0.2]);
+        for unit in [1.0e-3, 1.0e-9, 1.0e-15] {
+            let soft = ring(unit);
+            let factor = soft.factor().expect("a factor");
+            assert_eq!(factor.negative, known.negative, "{unit:e}");
+            // The determinant has 18 curvatures and loses one to the border.
+            let log = factor.logabs - 17.0 * unit.ln();
+            assert!((log - known.logabs).abs() < 1.0e-10, "{unit:e}: {log}");
+            let load: Vec<f64> = right.iter().map(|value| unit * value).collect();
+            let (now, force) = soft.solve(&factor, &load, &[0.2]);
+            for (now, then) in now.iter().zip(&moved) {
+                assert!((now - then).abs() < 1.0e-10, "{unit:e}: {now} {then}");
+            }
+            assert!((force[0] / unit - held[0]).abs() < 1.0e-10, "{unit:e}");
+        }
+    }
 }

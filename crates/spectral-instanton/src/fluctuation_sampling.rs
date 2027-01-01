@@ -28,6 +28,7 @@ use crate::linalg::eigh;
 use crate::pes::Pes;
 use crate::spectral::fluctuation_samples;
 use rgmin::laplace_quad::psis_smooth_log_weights;
+use rgsafemath_core::log_sum_exp_certified;
 use std::f64::consts::PI;
 
 /// Result of [`anharmonic_fluctuation_factor`].
@@ -86,16 +87,13 @@ impl Xoshiro {
         ((self.next() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
     }
     fn normal(&mut self) -> f64 {
-        (-2.0 * self.uniform().ln()).sqrt() * (2.0 * PI * self.uniform()).cos()
+        (-2.0 * rgsafemath_core::ln_certified(self.uniform())).sqrt()
+            * rgsafemath_core::cos_certified(2.0 * PI * self.uniform())
     }
 }
 
 fn log_mean_exp(v: &[f64]) -> f64 {
-    let m = v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    if !m.is_finite() {
-        return f64::NEG_INFINITY;
-    }
-    m + (v.iter().map(|x| (x - m).exp()).sum::<f64>() / v.len() as f64).ln()
+    log_sum_exp_certified(v) - rgsafemath_core::ln_certified(v.len() as f64)
 }
 
 /// The second variation about a path, diagonalized, with what a draw needs.
@@ -157,7 +155,10 @@ impl Fluctuations {
                 for k in 1..=nq / 2 {
                     let nu = omega * k as f64;
                     let weight = if k == nq / 2 { 1.0 } else { 2.0 };
-                    sum += weight * nu * nu * (2.0 * PI * (k * s) as f64 / nq as f64).cos();
+                    sum += weight
+                        * nu
+                        * nu
+                        * rgsafemath_core::cos_certified(2.0 * PI * (k * s) as f64 / nq as f64);
                 }
                 sum / nq as f64
             })
@@ -186,7 +187,7 @@ impl Fluctuations {
                 let (mut velocity, mut acceleration) = (vec![0.0; d], vec![0.0; d]);
                 for k in 1..k_count {
                     let nu = omega * k as f64;
-                    let (s, c) = (nu * dt * i as f64).sin_cos();
+                    let (s, c) = rgsafemath_core::sincos_certified(nu * dt * i as f64);
                     for p in 0..d {
                         let amp = coeff[k * d + p] * root[p];
                         velocity[p] -= nu * amp * s;
@@ -361,7 +362,10 @@ pub fn anharmonic_fluctuation_factor<P: Pes>(
     let ln_factor = log_mean_exp(&logs);
     let per_pair: Vec<f64> = pair_weights
         .iter()
-        .map(|p| 0.5 * ((p[0] - ln_factor).exp() + (p[1] - ln_factor).exp()))
+        .map(|p| {
+            0.5 * (rgsafemath_core::exp_certified(p[0] - ln_factor)
+                + rgsafemath_core::exp_certified(p[1] - ln_factor))
+        })
         .collect();
     let mean = per_pair.iter().sum::<f64>() / pairs as f64;
     let spread = per_pair.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (pairs - 1) as f64;
@@ -456,7 +460,7 @@ pub fn annealed_fluctuation_factor<P: Pes>(
         let (mut s1, mut s2) = (0.0, 0.0);
         for &v in ds {
             let wgt = if v.is_finite() {
-                (-step * (v - lo)).exp()
+                rgsafemath_core::exp_certified(-step * (v - lo))
             } else {
                 0.0
             };
@@ -497,7 +501,10 @@ pub fn annealed_fluctuation_factor<P: Pes>(
         ladder.push(lambda);
         // Systematic resampling on the incremental weights.
         let top = logs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let weights: Vec<f64> = logs.iter().map(|v| (v - top).exp()).collect();
+        let weights: Vec<f64> = logs
+            .iter()
+            .map(|v| rgsafemath_core::exp_certified(v - top))
+            .collect();
         let total: f64 = weights.iter().sum();
         let offset = rng.uniform();
         let (mut cursor, mut running) = (0usize, weights[0]);
@@ -525,7 +532,9 @@ pub fn annealed_fluctuation_factor<P: Pes>(
                 let taylor = fl.taylor(&eta);
                 let new = fl.shift(pes, &eta, 1.0, taylor);
                 tried += 1;
-                if new.is_finite() && rng.uniform().ln() < -lambda * (new - ds[i]) {
+                if new.is_finite()
+                    && rgsafemath_core::ln_certified(rng.uniform()) < -lambda * (new - ds[i])
+                {
                     z[i].copy_from_slice(&trial);
                     ds[i] = new;
                     hit += 1;

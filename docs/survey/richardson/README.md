@@ -47,13 +47,15 @@ separate finite-bead RPI implementation, an exact one-dimensional Eckart
 referee, and an unconditional surrogate-orbit driver with feature-gated GPR
 adapters.
 
-It does **not** go beyond Richardson in every physical regime. Complete
-golden-rule and arbitrary-coupling nonadiabatic rates, microcanonical/DoS
-rates, the multidimensional all-temperature uniform formula, production
-thermal RPI+PC, general molecular splittings, branch-point/conical-intersection
-theory, and condensed-phase bath physics are absent. The top five plan is
-therefore RPI+PC, uniform crossover, golden-rule/Marcus, microcanonical, and
-arbitrary-coupling NRPI, in that order.
+It also has golden-rule and arbitrary-coupling nonadiabatic rates, a uniform
+rate through the crossover for the Eckart barrier and the first correction to
+the ring-polymer instanton (RPI+PC). These were added after the survey and are
+checked on models, see `gap-matrix.md`.
+
+It does **not** go beyond Richardson in every physical regime. Microcanonical
+rates of molecules, the multidimensional all-temperature uniform formula,
+general molecular splittings, branch-point and conical-intersection theory, and
+condensed-phase baths are absent.
 
 ## Search limitation
 

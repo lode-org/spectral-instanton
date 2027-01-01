@@ -13,6 +13,9 @@
 //! si-gpridge-cbe --capi /path/libgpr_optim.so --cbe build/libcbe.so \
 //!     --saddle testdata/cbe_saddle_x.f64 --temperature 300 --hill true
 //! ```
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -68,8 +71,9 @@ fn main() {
     let temperature: f64 = arg("--temperature")
         .map(|s| s.parse().unwrap())
         .unwrap_or(300.0);
+    let mut orbit_options = spectral_instanton::OrbitOptions::default();
     if std::env::args().any(|a| a == "--secant") {
-        spectral_instanton::set_amplitude_root(spectral_instanton::AmplitudeRoot::Secant);
+        orbit_options.amplitude_root = spectral_instanton::AmplitudeRoot::Secant;
     }
     let policy = match arg("--hill").as_deref().unwrap_or("true") {
         "true" => HillPolicy::True,
@@ -160,6 +164,8 @@ fn main() {
         seed,
         surrogate_passes,
         tolerance,
+        &orbit_options,
+        &spectral_instanton::HillOptions::default(),
     );
     let wall = t0.elapsed().as_secs_f64();
     let stats = pes.stats;

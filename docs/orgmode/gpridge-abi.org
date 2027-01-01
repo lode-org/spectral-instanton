@@ -1,16 +1,26 @@
-#+TITLE: GPRidge Curvature Surrogate (ABI 1.18–1.26)
+#+TITLE: GPRidge Curvature Surrogate
 #+OPTIONS: toc:nil num:nil
 
-When enabled via =--features gpridge=, =spectral-instanton= loads =libgpridge.so= dynamically at runtime (via =GPR_CAPI= or an explicit path passed to =GpCurvaturePes::new=) with no compile-time link dependency on =TheochemUI/gpridge=. Every energy-and-gradient observation returned by the physical =Pes= oracle is stored in an exact-bit archive, and the Gaussian process models the anharmonic residual around the true quadratic expansion at the saddle so that curvature falls back smoothly to the exact saddle Hessian far from training points.
+When enabled via =--features gpridge=, =spectral-instanton= loads =libgpridge.so= dynamically at runtime (via =GPR_CAPI= or an explicit path passed to =GpCurvaturePes::new=) with no compile-time link dependency on =TheochemUI/gpridge=. Every energy-and-gradient observation returned by the physical =Pes= oracle is stored in an exact-bit archive, and the Gaussian process models the anharmonic residual around the true quadratic expansion at the saddle so that curvature falls back smoothly to the exact saddle Hessian far from training points. Laude, Calderini, Tew and Richardson, Faraday Discuss. 212, 237 (2018), doi:10.1039/c8fd00085a, find instantons on such a process, which there also learns Hessians. The kernel takes the inverse distances of the atoms (Koistinen, Ásgeirsson, Vehtari and Jónsson, J. Chem. Theory Comput. 15, 6738 (2019), doi:10.1021/acs.jctc.9b00692).
 
-* C ABI 1.18--1.26 Contract
-=crates/spectral-instanton/src/gpridge.rs= matches the =TheochemUI/gpridge= C ABI (=gpr/capi/gpr_optim_c.h=) across versions =1.18= through =1.26=. An older library is refused:
+* Versions of gpridge
+The library says its C ABI (=gpr/capi/gpridge_c.h=) when it is loaded, before the first force. A version that is not in this table is refused with a message that names the ones that work.
+
+| Used for             | C ABI           | gpridge releases                          |
+|----------------------+-----------------+-------------------------------------------|
+| =kind = "gpridge"=   | 1.18--1.30, 2.0 | 1.0.0 to 2.2.0                            |
+| =[surrogate]=        | 1.30, 2.0       | 2.0.0 to 2.2.0 (1.30 is in no release)    |
+
+C ABI 2.0 removed three functions of 1.30 that this crate doesn't call. The functions, structures and constants that it uses are the same in both.
+
+* What the curvature uses
 
 - *=GprModelConfig::use_hssvd_backend= (ABI 1.18+)*: selects the posterior linear solver (=0= = library default, =1= = HS-SVD, =2= = Cholesky). Select =2= (Cholesky) when enabling =RefitPolicy::Judged= or exact curvature trace variance queries.
 - *=GpCurvaturePes::hessian_batch= (=gpr_model_mean_hessian_batch_checked=, ABI 1.20--1.26)*: 11-argument checked batch entry point returning the posterior-mean Hessian plus the saddle Hessian across =n= geometries in one call, agreeing with per-point =GpCurvaturePes::hessian= to IEEE-754 machine precision (=0.000e0= max discrepancy on the synthetic dimer benchmark).
 - *=GpCurvaturePes::hessian_trace_variance= (=gpr_model_hessian_trace_variance_checked=, ABI 1.26)*: 11-argument checked entry point returning the exact posterior variance \(\mathrm{Var}[\mathrm{Tr}(W H_{\mathrm{GP}}(x))]\) for any symmetric weight matrix \(W \in \mathbb{R}^{D\times D}\), allowing curvature uncertainty quantification along the instanton orbit without drawing samples.
 - *Judged Cholesky appends (=RefitPolicy::Judged=)*: new rows whose physical prediction error stays within =sigmas= posterior standard deviations are appended to the Cholesky factor in place via =gpr_model_append_fixed_checked= without refitting hyperparameters.
 - *Anchor with a gradient*: =GpCurvaturePes::new_with_gradient= puts the quadratic prior at a geometry whose gradient is not zero, such as the crossing point of two diabatic surfaces. A =golden::DiabaticPair= of two such surfaces is what =lobatto_golden_rule_surrogate_orbit= works on, see [[file:nonadiabatic.org][the nonadiabatic solver]].
+- *Expansion in distances*: =GpCurvaturePes::with_distance_expansion= expands the quadratic prior of a free molecule in the distances of its atoms instead of their Cartesian coordinates. The kernel does not change when the molecule turns, so the process cannot learn the false torque of a Cartesian expansion away from the reference. A flat reference is refused, because its distances do not fix the geometry to first order.
 
 * Synthetic Anharmonic Dimer Benchmark
 =crates/spectral-instanton/examples/gpridge_batch_hessian.rs= trains =GpCurvaturePes= on a 2-atom anharmonic dimer \(V(r) = \tfrac12 k_2 (r-r_0)^2 + \tfrac16 k_3 (r-r_0)^3 + \tfrac{1}{24} k_4 (r-r_0)^4\) with tight observation noise (\(\sigma^2 = 10^{-10}\), jitter \(10^{-12}\)) and Cholesky posterior (=use_hssvd_backend = 2=), then evaluates =hessian_batch= and =hessian_trace_variance= across 25 held-out bond lengths \(r \in [1.14, 1.66]\).
@@ -42,7 +52,9 @@ python3 ../../scripts/make_gpridge_abi_figure.py \
   ../../docs/measurements/gpridge-abi-126.tsv \
   ../../docs/_static/figures
 
-# Run all unit and live libgpridge.so tests
-cargo test --locked --release --features gpridge gpridge::tests
-cargo test --locked --release --features gpridge gpridge::tests -- --ignored
+# Run the tests that need no library, and then those that call libgpridge.so
+cargo test --locked --release --features gpridge --lib -- gpridge gp_local::
+cargo test --locked --release --features gpridge --lib -- gpridge gp_local:: --ignored --skip cbe
 #+end_src
+
+The skipped test needs the H + CH4 surface, that is =--features cbe-surface=.

@@ -1,5 +1,8 @@
 //! Fixed-grid CBE Hill tail and an independent stable-shooting score.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -75,6 +78,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None,
         0,
         Some(action_tolerance()),
+        &spectral_instanton::OrbitOptions::default(),
+        &spectral_instanton::HillOptions::default(),
     )?;
     let seed_wall = seed_started.elapsed().as_secs_f64();
     if seed.nq != first_nodes {

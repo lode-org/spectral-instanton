@@ -5,7 +5,8 @@ contains the numerical routines for these comparisons. The original dumps
 use the source tree at `f3d89957261229909eb3720ae1305c6c7648a8fa`.
 
 The dumps were made with that tree, NumPy 1.26.4, and SciPy 1.14.1.
-CBE uses `build/libcbe.so` (built from `cbe-surface/` via `--features cbe-surface`, using the i-PI 3.3.1 analytic gradient).
+CBE uses `build/libcbe.so` (built from `cbe-surface/` via `--features cbe-surface`, using the i-PI 3.3.1 analytic gradient with the unit of its energy).
+Its reference was made again after that unit was corrected, with version 1.0.0 of the reproducibility package.
 
 ```
 cd crates/spectral-instanton
@@ -25,12 +26,12 @@ assigning a fixed tolerance. A serial Netlib release run printed:
 
 | case | quantity | `|rel|` |
 | --- | --- | --- |
-| CBE 300 K | coefficients | 1.957e-14 |
-| CBE 300 K | action | 1.572e-13 |
-| CBE 300 K | complex-step kappa against Python | 7.610e-10 |
-| CBE 300 K | finite-difference kappa against Python | 8.657e-12 |
-| CBE 300 K | `h` versus `2h` truncation estimate | 6.592e-10 |
-| CBE 300 K | complex-step versus finite-difference convention | 7.696e-10 |
+| CBE 300 K | coefficients | 1.893e-14 |
+| CBE 300 K | action | 2.382e-14 |
+| CBE 300 K | complex-step kappa against Python | 1.100e-9 |
+| CBE 300 K | finite-difference kappa against Python | 3.199e-10 |
+| CBE 300 K | `h` versus `2h` truncation estimate | 6.544e-10 |
+| CBE 300 K | complex-step versus finite-difference convention | 7.803e-10 |
 | double well V0 = 1 | phi2 | 4.547e-13 |
 | double well V0 = 1 | splitting | 2.273e-13 |
 | double well V0 = 2 | phi2 | 1.705e-13 |
@@ -42,9 +43,9 @@ assigning a fixed tolerance. A serial Netlib release run printed:
 
 | case | quantity | Python |
 | --- | --- | --- |
-| CBE 300 K | kappa | 9.712425801958842 |
-| CBE 300 K | Rust complex-step kappa | 9.712425794567762 |
-| CBE 300 K | action | -0.1398293147647025 |
+| CBE 300 K | kappa | 9.712419546324634 |
+| CBE 300 K | Rust complex-step kappa | 9.712419535639299 |
+| CBE 300 K | action | -0.13982931477564864 |
 | CBE 300 K | coefficients | `testdata/cbe300_coeff.f64`, 16 by 18 |
 | double well, every V0 | phi2 | 0.2604166939937343 |
 | double well V0 = 2 | splitting | 4.392352973546909e-08 |
@@ -53,7 +54,7 @@ assigning a fixed tolerance. A serial Netlib release run printed:
 | double well V0 = 0.25 | splitting | 2.2732416995271787e-01 |
 
 CBE also checks the saddle energy, the first Hessian row, cosine count 16,
-Hill modes 18, 128 samples, and the call counts 724 / 532 / 226.
+Hill modes 18, 128 samples, and the call counts 757 / 565 / 226.
 The double well checks Hill modes 95 and 512 samples.
 The double-well digits are the closed cotangent pair sum in `scripts/si/src/hill.py` of the reproducibility package.
 The previous integral tail locked phi2 `0.26041669386977417`, and splittings

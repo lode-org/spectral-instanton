@@ -20,7 +20,7 @@ pub fn write(
         };
         let mut xy = [0.0, 0.0];
         for (k, c) in coeff.chunks_exact(2).enumerate() {
-            let weight = (k as f64 * phase).cos();
+            let weight = rgsafemath_core::cos_certified(k as f64 * phase);
             xy[0] += c[0] * weight;
             xy[1] += c[1] * weight;
         }

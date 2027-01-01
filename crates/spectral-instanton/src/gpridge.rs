@@ -9,12 +9,20 @@
 //! `gpr_model_predict_hessian_action_checked` on that vector and adds the
 //! saddle matrix times the same vector. The process is trained on the residual of the
 //! quadratic expansion at the saddle, so far from data its curvature returns
-//! to the saddle Hessian.
+//! to the saddle Hessian. [`GpCurvaturePes::with_distance_expansion`] expands in the
+//! distances of the atoms, for a molecule that turns.
+//!
+//! Laude, Calderini, Tew and Richardson, Faraday Discuss. 212, 237 (2018),
+//! doi:10.1039/c8fd00085a, find instantons on such a process, which there also learns
+//! Hessians. The kernel of gpridge takes the inverse distances of the atoms, Koistinen,
+//! Ásgeirsson, Vehtari and Jónsson, J. Chem. Theory Comput. 15, 6738 (2019),
+//! doi:10.1021/acs.jctc.9b00692.
 //!
 //! [`HillPolicy`] says whether the fluctuation Hessians of the Hill
 //! determinant come from the process too, or from `O`. The saddle Hessian is
 //! always the true one. The C API is loaded at run time from the shared
 //! library gpridge builds, so this crate links nothing from gpridge.
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::Path;
@@ -23,33 +31,29 @@ use std::time::{Duration, Instant};
 use libloading::{Library, Symbol};
 
 use crate::error::SiError;
+use crate::gpridge_abi;
 
-/// Rows the GP trains on: the most recent this many observations, or all of
-/// them at zero (the default). A refit solves an n(d+1) system and optimises
-/// hyperparameters on it, so a window bounds its cost while the newest rows,
-/// those on and near the current orbit, keep the local curvature.
-static TRAINING_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Train on the most recent `rows` observations; zero trains on all of them.
-pub fn set_gpridge_training_window(rows: usize) {
-    TRAINING_WINDOW.store(rows, std::sync::atomic::Ordering::Relaxed);
+/// How a Gaussian process chooses the rows of a refit.
+///
+/// `window` zero trains on every row. A positive window keeps the most recent
+/// rows, which sit on and near the current orbit. `fixed_refits` appends later
+/// rows at the first fit's hyperparameters and selects the Cholesky backend
+/// that update needs. A library that cannot extend the posterior in place
+/// falls back to a full fit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpTraining {
+    pub window: usize,
+    pub fixed_refits: bool,
 }
 
-/// After the first fit, condition the process on new rows at its fitted
-/// hyperparameters (gpr_model_append_fixed_checked, a Cholesky block update)
-/// instead of resetting and re-optimising them on every row. A library that
-/// cannot extend the posterior in place falls back to a full fit.
-static FIXED_REFITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Append later rows at the first fit's hyperparameters (true) or refit all
-/// of them on every change (false, the default).
-pub fn set_gpridge_fixed_refits(enabled: bool) {
-    FIXED_REFITS.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
-use crate::pes::{symmetric_mean, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::pes::{symmetric_hessian, symmetric_mean, DirectionalProduct, Pes, PesDeriv, Phase};
 
 #[path = "gpridge_directional.rs"]
 mod gpridge_directional;
+#[path = "gpridge_distances.rs"]
+mod gpridge_distances;
+
+use gpridge_distances::DistanceExpansion;
 
 /// Whether the C API fits a second derivative. `gpr_model_train` takes
 /// energies and gradients only (ABI 1.12), so a Hessian of the process is a
@@ -83,9 +87,7 @@ pub enum RefitPolicy {
     /// the default model), or a row whose variance or posterior bar cannot be
     /// judged, refits cold on every row. The bar is `sigmas` times the square
     /// root of the variance; a product that is not finite does not accept the
-    /// row. `sigmas` is the caller's: this crate keeps no floor. Needs
-    /// gpridge C ABI 1.13, checked with `gpr_abi_check` when the policy is
-    /// chosen.
+    /// row. `sigmas` is the caller's: this crate keeps no floor.
     Judged { sigmas: f64 },
 }
 
@@ -104,7 +106,7 @@ pub struct GpStats {
     pub gp_predictions: u64,
     pub fits: u64,
     /// Refits that appended rows at fixed hyperparameters (see
-    /// [`set_gpridge_fixed_refits`]); `fits` counts the full ones.
+    /// [`GpTraining::fixed_refits`]); `fits` counts the full ones.
     pub fixed_appends: u64,
     pub observations: u64,
     /// Rows with a non-finite geometry, energy or gradient. They did not join
@@ -164,7 +166,7 @@ pub struct GpAtomsSpec {
     pub fixed_tail: Vec<f64>,
 }
 
-/// `gpr_atoms_config_t` of `gpr/capi/gpr_optim_c.h` (ABI 1.12), field for field.
+/// `gpr_atoms_config_t` of `gpr/capi/gpridge_c.h` (ABI 1.12), field for field.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct GprAtomsConfig {
@@ -176,7 +178,7 @@ struct GprAtomsConfig {
     actdist_fro: f64,
 }
 
-/// `gpr_model_config_t` of `gpr/capi/gpr_optim_c.h`, field for field.
+/// `gpr_model_config_t` of `gpr/capi/gpridge_c.h`, field for field.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct GprModelConfig {
@@ -200,6 +202,15 @@ pub struct GprModelConfig {
     pub use_hssvd_backend: c_int,
 }
 
+impl GprModelConfig {
+    /// Solve for the posterior by Cholesky. A process that fits all its rows again for
+    /// every new one needs this: the default solver takes about twenty times longer per
+    /// fit for the same Hessian.
+    pub(crate) fn solve_by_cholesky(&mut self) {
+        self.use_hssvd_backend = GPR_HSSVD_BACKEND_CHOLESKY;
+    }
+}
+
 const GPR_MODEL_GP: c_int = 0;
 const GPR_SUCCESS: c_int = 0;
 /// gpr_status_t: feature absent from this build or this posterior.
@@ -207,14 +218,6 @@ const GPR_ERR_UNSUPPORTED: c_int = -10;
 /// gpr_hssvd_backend_t: 0 keeps the library default (HS-SVD), 1 selects
 /// HS-SVD, 2 selects the Cholesky posterior.
 const GPR_HSSVD_BACKEND_CHOLESKY: c_int = 2;
-const GPR_C_ABI_MAJOR: c_int = 1;
-/// Minimum required ABI minor: `GprModelConfig` includes the trailing
-/// `use_hssvd_backend` field introduced in gpridge C ABI 1.18.
-const GPR_C_ABI_MINOR: c_int = 18;
-const GPRIDGE_REVISION: &str = "6307825d3e56e0e4cb0c5ad55f106f312bbe2808";
-/// The ABI minor that publishes `gpr_model_append_fixed_checked`, the call
-/// [`RefitPolicy::Judged`] appends with (gpridge develop, ABI 1.13).
-const GPR_C_ABI_JUDGE_MINOR: c_int = 13;
 
 fn validate_model_config(cfg: &GprModelConfig) -> Result<(), SiError> {
     let floats = [
@@ -330,8 +333,6 @@ type ModelPredictBatchChecked = unsafe extern "C" fn(
     c_int,
 ) -> c_int;
 type ModelNObservations = unsafe extern "C" fn(*mut c_void) -> c_int;
-type AbiVersion = unsafe extern "C" fn(*mut c_int, *mut c_int);
-type AbiCheck = unsafe extern "C" fn(c_int, c_int) -> c_int;
 type LastError = unsafe extern "C" fn() -> *const c_char;
 type ModelMeanHessianBatchChecked = unsafe extern "C" fn(
     *mut c_void,
@@ -389,7 +390,7 @@ pub struct GprRuntimeInfo {
     pub has_trace_variance: bool,
 }
 
-/// The calls of [`RefitPolicy::Judged`], looked up after the ABI gate.
+/// The calls of [`RefitPolicy::Judged`], looked up when the policy is chosen.
 #[derive(Clone, Copy)]
 struct JudgeApi {
     predict_batch_checked: ModelPredictBatchChecked,
@@ -443,22 +444,9 @@ struct Capi {
 
 impl Capi {
     fn open(path: &Path) -> Result<Self, SiError> {
-        let lib = unsafe { Library::new(path) }
-            .map_err(|e| SiError::runtime(format!("gpridge C API {}: {e}", path.display())))?;
+        let lib = gpridge_abi::open(path, gpridge_abi::Uses::Model)?;
         unsafe {
-            let abi_check: AbiCheck = sym(&lib, b"gpr_abi_check\0")?;
             let last_error: LastError = sym(&lib, b"gpr_last_error\0")?;
-            if abi_check(GPR_C_ABI_MAJOR, GPR_C_ABI_MINOR) != GPR_SUCCESS {
-                let pointer = last_error();
-                let message = if pointer.is_null() {
-                    "gpr_last_error returned null".into()
-                } else {
-                    CStr::from_ptr(pointer).to_string_lossy()
-                };
-                return Err(SiError::runtime(format!(
-                    "gpridge {GPRIDGE_REVISION} C ABI {GPR_C_ABI_MAJOR}.{GPR_C_ABI_MINOR}: {message}"
-                )));
-            }
             Ok(Self {
                 atoms_create: sym(&lib, b"gpr_atoms_create\0").ok(),
                 atoms_create_simple: sym(&lib, b"gpr_atoms_create_simple\0")?,
@@ -511,27 +499,13 @@ impl Capi {
         }
     }
 
-    /// Gate on the loaded library's own ABI, then look up the calls the judged
-    /// policy needs. Nothing is looked up on a library that fails the gate.
+    /// Look up the calls of the judged policy, which every library that `open`
+    /// accepts has.
     fn enable_judging(&mut self) -> Result<(), SiError> {
-        self.enable_judging_from(GPR_C_ABI_MAJOR, GPR_C_ABI_JUDGE_MINOR)
-    }
-
-    fn enable_judging_from(&mut self, major: c_int, minor: c_int) -> Result<(), SiError> {
         if self.judge.is_some() {
             return Ok(());
         }
         unsafe {
-            let abi_check: AbiCheck = sym(&self._lib, b"gpr_abi_check\0")?;
-            if abi_check(major, minor) != GPR_SUCCESS {
-                let abi_version: AbiVersion = sym(&self._lib, b"gpr_abi_version\0")?;
-                let (mut loaded_major, mut loaded_minor) = (0, 0);
-                abi_version(&mut loaded_major, &mut loaded_minor);
-                return Err(SiError::runtime(format!(
-                    "RefitPolicy::Judged needs gpridge C ABI {major}.{minor}; the library is {loaded_major}.{loaded_minor}: {}",
-                    self.error()
-                )));
-            }
             self.judge = Some(JudgeApi {
                 predict_batch_checked: sym(&self._lib, b"gpr_model_predict_batch_checked\0")?,
                 append_fixed_checked: sym(&self._lib, b"gpr_model_append_fixed_checked\0")?,
@@ -557,6 +531,9 @@ struct SaddleQuadratic {
     e: f64,
     g: Vec<f64>,
     h: Vec<f64>,
+    /// The same expansion in the distances of the atoms, in place of the one in
+    /// their coordinates.
+    distances: Option<DistanceExpansion>,
 }
 
 impl SaddleQuadratic {
@@ -579,10 +556,23 @@ impl SaddleQuadratic {
             e,
             g: vec![0.0; d],
             h: symmetric,
+            distances: None,
         })
     }
 
+    /// Row-major second derivatives at `x`.
+    fn hessian(&self, x: &[f64]) -> Cow<'_, [f64]> {
+        match &self.distances {
+            Some(distances) => distances.hessian(x).into(),
+            None => self.h.as_slice().into(),
+        }
+    }
+
     fn energy_gradient(&self, x: &[f64]) -> (f64, Vec<f64>) {
+        if let Some(distances) = &self.distances {
+            let (energy, gradient) = distances.energy_gradient(x);
+            return (self.e + energy, gradient);
+        }
         let d = self.x.len();
         let dx: Vec<f64> = (0..d).map(|a| x[a] - self.x[a]).collect();
         let mut hdx = vec![0.0; d];
@@ -608,6 +598,7 @@ struct GpInitSpec<'a> {
     policy: HillPolicy,
     fixed_tail: Vec<f64>,
     gp_dof: usize,
+    training: GpTraining,
 }
 
 /// The true surface for values and gradients, gpridge for curvature.
@@ -628,6 +619,8 @@ pub struct GpCurvaturePes<O: Pes> {
     saddle: SaddleQuadratic,
     /// Rows the model holds; the rows after them are waiting.
     held: usize,
+    training_window: usize,
+    fixed_refits: bool,
     rows_x: Vec<f64>,
     rows_e: Vec<f64>,
     rows_g: Vec<f64>,
@@ -804,8 +797,34 @@ impl<O: Pes> GpCurvaturePes<O> {
         policy: HillPolicy,
         config: impl FnOnce(&mut GprModelConfig),
     ) -> Result<Self, SiError> {
+        Self::new_with_training(
+            oracle,
+            capi,
+            x_ts,
+            e_ts,
+            h_ts,
+            policy,
+            GpTraining::default(),
+            config,
+        )
+    }
+
+    /// [`Self::new`] with the refit window and the fixed-hyperparameter update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_training(
+        oracle: O,
+        capi: &Path,
+        x_ts: &[f64],
+        e_ts: f64,
+        h_ts: &[f64],
+        policy: HillPolicy,
+        training: GpTraining,
+        config: impl FnOnce(&mut GprModelConfig),
+    ) -> Result<Self, SiError> {
         let g_ts = vec![0.0; x_ts.len()];
-        Self::new_with_gradient(oracle, capi, x_ts, e_ts, &g_ts, h_ts, policy, config)
+        Self::new_with_gradient_trained(
+            oracle, capi, x_ts, e_ts, &g_ts, h_ts, policy, training, config,
+        )
     }
 
     /// Like [`Self::new`] at a point with the gradient `g_ts`, such as a crossing
@@ -821,6 +840,31 @@ impl<O: Pes> GpCurvaturePes<O> {
         policy: HillPolicy,
         config: impl FnOnce(&mut GprModelConfig),
     ) -> Result<Self, SiError> {
+        Self::new_with_gradient_trained(
+            oracle,
+            capi,
+            x_ts,
+            e_ts,
+            g_ts,
+            h_ts,
+            policy,
+            GpTraining::default(),
+            config,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_gradient_trained(
+        oracle: O,
+        capi: &Path,
+        x_ts: &[f64],
+        e_ts: f64,
+        g_ts: &[f64],
+        h_ts: &[f64],
+        policy: HillPolicy,
+        training: GpTraining,
+        config: impl FnOnce(&mut GprModelConfig),
+    ) -> Result<Self, SiError> {
         let n_dof = x_ts.len();
         if n_dof == 0
             || !n_dof.is_multiple_of(3)
@@ -831,6 +875,8 @@ impl<O: Pes> GpCurvaturePes<O> {
                 "saddle: n_dof must be 3 n_atoms, g_ts n_dof and h_ts n_dof^2",
             ));
         }
+        symmetric_hessian(h_ts, n_dof)
+            .map_err(|error| SiError::value(format!("saddle_hessian: {error}")))?;
         let capi = Capi::open(capi)?;
         let atoms = build_atoms_handle(&capi, n_dof / 3, None)?;
         let init = GpInitSpec {
@@ -841,6 +887,7 @@ impl<O: Pes> GpCurvaturePes<O> {
             policy,
             fixed_tail: Vec::new(),
             gp_dof: n_dof,
+            training,
         };
         Self::finish_init(oracle, capi, atoms, init, config)
     }
@@ -878,6 +925,7 @@ impl<O: Pes> GpCurvaturePes<O> {
             policy,
             fixed_tail: spec.fixed_tail.clone(),
             gp_dof,
+            training: GpTraining::default(),
         };
         Self::finish_init(oracle, capi, atoms, init, config)
     }
@@ -930,11 +978,9 @@ impl<O: Pes> GpCurvaturePes<O> {
         // Fixed refits extend a dense Cholesky factor, which the HS-SVD
         // backend does not keep. A library without the switch keeps its
         // default and falls back to full fits.
-        if let (GPR_SUCCESS, true, Some(set)) = (
-            rc,
-            FIXED_REFITS.load(std::sync::atomic::Ordering::Relaxed),
-            capi.model_set_hssvd_backend,
-        ) {
+        if let (GPR_SUCCESS, true, Some(set)) =
+            (rc, init.training.fixed_refits, capi.model_set_hssvd_backend)
+        {
             rc = unsafe { set(model, GPR_HSSVD_BACKEND_CHOLESKY) };
         }
         if rc != GPR_SUCCESS {
@@ -962,6 +1008,7 @@ impl<O: Pes> GpCurvaturePes<O> {
                 e: init.e_ts,
                 g: vec![0.0; n_dof],
                 h: vec![0.0; n_dof * n_dof],
+                distances: None,
             },
         };
         saddle.g = init.g_ts.to_vec();
@@ -980,6 +1027,8 @@ impl<O: Pes> GpCurvaturePes<O> {
             phase: Phase::Saddle,
             saddle,
             held: 0,
+            training_window: init.training.window,
+            fixed_refits: init.training.fixed_refits,
             rows_x: Vec::new(),
             rows_e: Vec::new(),
             rows_g: Vec::new(),
@@ -996,7 +1045,7 @@ impl<O: Pes> GpCurvaturePes<O> {
 
     /// Choose how the model follows new rows. [`RefitPolicy::Judged`] is an
     /// error when `sigmas` is not a positive finite number, or when the loaded
-    /// gpridge does not pass the ABI gate for the calls it needs.
+    /// gpridge lacks the calls it needs.
     pub fn with_refit_policy(mut self, policy: RefitPolicy) -> Result<Self, SiError> {
         if let RefitPolicy::Judged { sigmas } = policy {
             if !(sigmas.is_finite() && sigmas > 0.0) {
@@ -1018,6 +1067,20 @@ impl<O: Pes> GpCurvaturePes<O> {
             }
         }
         self.refit = policy;
+        Ok(self)
+    }
+
+    /// Learn the residual of a second-order expansion in the distances of the atoms
+    /// instead of their coordinates. The surface is a free molecule in Cartesian
+    /// coordinates with a Hessian at the reference, and has learned no point yet.
+    /// Refused for a flat reference, whose distances do not fix it to first order.
+    pub fn with_distance_expansion(mut self) -> Result<Self, SiError> {
+        if !(self.rows_e.is_empty() && self.has_saddle_hessian && self.fixed_tail.is_empty()) {
+            return Err(SiError::value(
+                "an expansion in distances needs a free molecule with a Hessian and no points",
+            ));
+        }
+        self.saddle.distances = Some(DistanceExpansion::new(&self.saddle)?);
         Ok(self)
     }
 
@@ -1052,6 +1115,17 @@ impl<O: Pes> GpCurvaturePes<O> {
 
     pub fn oracle(&mut self) -> &mut O {
         &mut self.oracle
+    }
+
+    /// Major and minor version of the C ABI, from the library that is loaded.
+    pub fn abi_version(&self) -> Result<(i32, i32), SiError> {
+        let (mut major, mut minor) = (0, 0);
+        unsafe {
+            let version: unsafe extern "C" fn(*mut c_int, *mut c_int) =
+                sym(&self.capi._lib, b"gpr_abi_version\0")?;
+            version(&mut major, &mut minor);
+        }
+        Ok((major, minor))
     }
 
     /// Whether the true surface answers a directional second derivative.
@@ -1454,10 +1528,10 @@ impl<O: Pes> GpCurvaturePes<O> {
             return self.retrain_all();
         }
         let total = self.rows_e.len();
-        let window = TRAINING_WINDOW.load(std::sync::atomic::Ordering::Relaxed);
+        let window = self.training_window;
         let d = self.gp_dof;
         if let (true, 0, true, Some(append)) = (
-            FIXED_REFITS.load(std::sync::atomic::Ordering::Relaxed),
+            self.fixed_refits,
             window,
             self.fitted_rows > 0 && self.fitted_rows < total,
             self.capi.model_append_fixed_checked,
@@ -1827,7 +1901,7 @@ impl<O: Pes> GpCurvaturePes<O> {
         if h.iter().any(|v| !v.is_finite()) {
             return Err(SiError::NonFiniteCurvature);
         }
-        for (v, s) in h.iter_mut().zip(&self.saddle.h) {
+        for (v, s) in h.iter_mut().zip(self.saddle.hessian(x).iter()) {
             *v += s;
         }
         // 1e308 + 1e308 overflows after both blocks were finite.
@@ -1937,7 +2011,8 @@ impl<O: Pes> GpCurvaturePes<O> {
                     return Err(SiError::NonFiniteCurvature);
                 }
                 for m in 0..n {
-                    for (v, s) in h[m * d2..(m + 1) * d2].iter_mut().zip(&self.saddle.h) {
+                    let expansion = self.saddle.hessian(&xs[m * d..(m + 1) * d]);
+                    for (v, s) in h[m * d2..(m + 1) * d2].iter_mut().zip(expansion.iter()) {
                         *v += s;
                     }
                 }
@@ -2297,6 +2372,15 @@ impl<O: Pes> Pes for GpCurvaturePes<O> {
         !self.curvature_from_surface()
     }
 
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.orbit_from_surface != (self.policy == HillPolicy::True)
+            || self.oracle.curvature_depends_on_phase()
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        self.phase == Phase::Surrogate
+    }
+
     /// The posterior always has a directional derivative. In the phases
     /// that read the surface the answer is the surface's own, so a caller
     /// falls back to `product` on a surface with forces and products only.
@@ -2321,6 +2405,18 @@ impl<O: Pes> Pes for GpCurvaturePes<O> {
             return product;
         }
         Ok(self.directional(x, v)?.value)
+    }
+
+    /// From the surface where its products are used. Those of the process are
+    /// derivatives of one smooth function and carry no noise.
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        if !self.curvature_from_surface() {
+            return Ok(None);
+        }
+        let started = Instant::now();
+        let product = self.oracle.independent_product(x, v);
+        self.timers.oracle += started.elapsed();
+        product
     }
 
     fn set_phase(&mut self, phase: Phase) {
@@ -2612,6 +2708,56 @@ mod tests {
         assert!(matches!(forwarded, SiError::NonFiniteCurvature));
     }
 
+    /// What a surface says about a phase is what its ledger counts there.
+    #[test]
+    fn a_phase_says_which_values_need_no_true_call() {
+        for phase in [Phase::Saddle, Phase::Orbit, Phase::Hill, Phase::Surrogate] {
+            for (policy, orbit_from_surface) in [
+                (HillPolicy::Gp, false),
+                (HillPolicy::True, false),
+                (HillPolicy::Gp, true),
+            ] {
+                for order in 0..=2 {
+                    let mut pes =
+                        variance_stub_configured(stub_batch_checked, stub_variance, Vec::new());
+                    pes.gp_dof = 3;
+                    pes.fixed_tail.clear();
+                    (pes.phase, pes.policy) = (phase, policy);
+                    pes.orbit_from_surface = orbit_from_surface;
+                    let values = u64::from(!pes.values_without_surface_calls());
+                    let hessians = u64::from(!pes.curvature_without_surface_calls());
+                    // `Silent` has no gradient to learn, and is counted all the same.
+                    let _ = pes.try_evaluate(&[0.0; 3], 1, 3, order);
+                    let expected = (values, if order == 2 { hessians } else { 0 });
+                    assert_eq!(
+                        (pes.stats.true_energy_calls, pes.stats.true_hessian_calls),
+                        expected,
+                        "{phase:?}, {policy:?}, {orbit_from_surface}, order {order}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_determinant_of_the_fit_reads_no_hessian_of_the_search_on_the_surface() {
+        for policy in [HillPolicy::Gp, HillPolicy::True] {
+            for orbit_from_surface in [false, true] {
+                let mut pes = variance_stub_pes();
+                (pes.policy, pes.orbit_from_surface) = (policy, orbit_from_surface);
+                let from_surface = [Phase::Orbit, Phase::Hill].map(|phase| {
+                    pes.phase = phase;
+                    !pes.curvature_without_surface_calls()
+                });
+                assert_eq!(
+                    pes.curvature_depends_on_phase(),
+                    from_surface[0] != from_surface[1],
+                    "{policy:?}, {orbit_from_surface}"
+                );
+            }
+        }
+    }
+
     struct Silent;
 
     impl Pes for Silent {
@@ -2682,8 +2828,11 @@ mod tests {
                 e: 0.0,
                 g: vec![0.0; 3],
                 h: vec![0.0; 9],
+                distances: None,
             },
             held: 0,
+            training_window: 0,
+            fixed_refits: false,
             rows_x: Vec::new(),
             rows_e,
             rows_g: Vec::new(),
@@ -3080,6 +3229,21 @@ mod tests {
         }
     }
 
+    /// The check comes before the library is opened.
+    #[test]
+    fn a_saddle_hessian_with_one_triangle_is_refused() {
+        let mut h = saddle_hessian(6);
+        h[1] = 0.5;
+        let x_ts = dimer(1.2, 0.02);
+        let none = Path::new("no-such-library");
+        let refused = GpCurvaturePes::new(Rest, none, &x_ts, 0.0, &h, HillPolicy::Gp, |_| {});
+        let error = refused.err().expect("one triangle").to_string();
+        assert!(
+            error.contains("saddle_hessian: the Hessian has one triangle only"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn a_symmetric_saddle_hessian_is_kept_to_the_bit() {
         let d = 6;
@@ -3341,7 +3505,7 @@ mod tests {
         )
         .expect("gpridge")
         .with_refit_policy(policy)
-        .expect("the gpridge under test passes the ABI gate");
+        .expect("the gpridge under test has the calls");
         // A judged fit selects the Cholesky factor. The default keeps none.
         if !cholesky {
             let select = pes.capi.model_set_hssvd_backend.expect("symbol");
@@ -3420,48 +3584,10 @@ mod tests {
 
     #[test]
     #[ignore = "needs GPR_CAPI"]
-    fn the_abi_gate_names_both_versions_and_loads_no_call_below_the_required_minor() {
-        let library = library();
-        let mut capi = Capi::open(&library).expect("library");
-        let (mut major, mut minor) = (0, 0);
-        unsafe {
-            let version: AbiVersion = sym(&capi._lib, b"gpr_abi_version\0").expect("symbol");
-            version(&mut major, &mut minor);
-        }
-        assert_eq!(major, GPR_C_ABI_MAJOR);
-        let refused = capi
-            .enable_judging_from(major, minor + 1)
-            .expect_err("a minor above the library's");
-        let message = refused.to_string();
-        assert!(matches!(refused, SiError::Runtime(_)));
-        assert!(
-            message.contains(&format!("{major}.{}", minor + 1)),
-            "{message}"
-        );
-        assert!(message.contains(&format!("{major}.{minor}")), "{message}");
-        assert!(capi.judge.is_none(), "nothing is looked up past the gate");
-        assert!(capi.enable_judging_from(major + 1, 0).is_err());
+    fn the_judged_policy_finds_its_calls_in_the_library() {
+        let mut capi = Capi::open(&library()).expect("library");
         assert!(capi.judge.is_none());
-        capi.enable_judging_from(major, minor)
-            .expect("the library's own version");
-        assert!(capi.judge.is_some());
-    }
-
-    #[test]
-    #[ignore = "needs GPR_CAPI"]
-    fn the_judged_policy_passes_the_gate_on_a_library_that_publishes_the_append() {
-        let library = library();
-        let mut capi = Capi::open(&library).expect("library");
-        let (mut major, mut minor) = (0, 0);
-        unsafe {
-            let version: AbiVersion = sym(&capi._lib, b"gpr_abi_version\0").expect("symbol");
-            version(&mut major, &mut minor);
-        }
-        assert!(
-            minor >= GPR_C_ABI_JUDGE_MINOR,
-            "the library under test is {major}.{minor}, below the {GPR_C_ABI_JUDGE_MINOR} that publishes the append"
-        );
-        capi.enable_judging().expect("gate");
+        capi.enable_judging().expect("calls");
         assert!(capi.judge.is_some());
     }
 

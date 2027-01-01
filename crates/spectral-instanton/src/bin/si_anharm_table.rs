@@ -16,6 +16,9 @@
 //! the first family orbit from the saddle at that period over the crossover
 //! period and continues them, when it lies below the target.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::collections::HashMap;
 use std::env;
 use std::f64::consts::PI;

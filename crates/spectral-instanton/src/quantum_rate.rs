@@ -13,11 +13,13 @@ use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::hill::{action_tolerance, LN_KAPPA_TARGET};
 use crate::kink_nufft::production_prefactor;
+use crate::log_domain::{log_cosh, softplus};
 use crate::orbit::{solve_orbit, OrbitFrame, OrbitSeed};
 use crate::pes::{DirectionalProduct, Pes, PesDeriv};
 use crate::resurgence::StieltjesWitness;
 use crate::spectral::{cosine_path, kinetic_integrals, thermal_phase, KB_DEFAULT};
 use maryada::{Interval, IntervalOps};
+use rgsafemath_core::log_sinh_positive;
 
 #[derive(Clone, Debug)]
 pub struct Eckart {
@@ -55,9 +57,9 @@ impl Eckart {
 
     fn local(&self, x: f64) -> (f64, f64, f64) {
         let u = x / self.width;
-        let sech = u.cosh().recip();
+        let sech = rgsafemath_core::cosh_certified(u).recip();
         let sech2 = sech * sech;
-        let tanh = u.tanh();
+        let tanh = rgsafemath_core::tanh_certified(u);
         let energy = self.barrier * sech2;
         let gradient = -2.0 * self.barrier * sech2 * tanh / self.width;
         let curvature =
@@ -107,7 +109,7 @@ impl Pes for Eckart {
         let (_, _, curvature) = self.local(x[0]);
         let value = curvature * v[0];
         let u = x[0] / self.width;
-        let tanh = u.tanh();
+        let tanh = rgsafemath_core::tanh_certified(u);
         let tanh2 = tanh * tanh;
         let sech2 = 1.0 - tanh2;
         let cubic_derivative =
@@ -161,7 +163,7 @@ impl AsymmetricEckart {
 
     /// `[V, V', V'', V''', V'''']` at `x`.
     fn jet(&self, x: f64) -> [f64; 5] {
-        let t = (x / self.width).tanh();
+        let t = rgsafemath_core::tanh_certified(x / self.width);
         let horner = |p: &[f64]| p.iter().rev().fold(0.0, |acc, c| acc * t + c);
         let mut p = self.polynomial();
         let mut out = [0.0; 5];
@@ -196,7 +198,7 @@ impl AsymmetricEckart {
                 "asymmetric Eckart has no interior barrier top",
             ));
         }
-        let x = self.width * t.atanh();
+        let x = self.width * rgsafemath_core::atanh_certified(t);
         let energy = self.jet(x)[0];
         if !(x.is_finite() && energy.is_finite()) {
             return Err(SiError::value(
@@ -275,6 +277,8 @@ pub struct ColdEckartRate {
     pub bar: f64,
     pub conversion_bar: f64,
     pub det_bar: f64,
+    /// [`ColdRate::continuum_estimate`](crate::ColdRate::continuum_estimate).
+    pub continuum_estimate: Option<f64>,
     pub orbit_bar: f64,
     pub roundoff_bar: f64,
     pub symmetry_bar: f64,
@@ -366,8 +370,11 @@ pub fn semiclassical_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<f
     // α (β_red − 1)² / β_red, as α (β_red − 1) ((β_red − 1) / β_red).
     // Dividing before the second multiply stays finite when (β_red − 1)²
     // overflows, and it does not cancel as β_red → 1⁺.
-    let log_prefactor =
-        (2.0_f64).ln() + 0.5 * (std::f64::consts::PI.ln() + opacity.ln() - reduced_beta.ln());
+    let log_prefactor = rgsafemath_core::ln_certified(2.0_f64)
+        + 0.5
+            * (rgsafemath_core::ln_certified(std::f64::consts::PI)
+                + rgsafemath_core::ln_certified(opacity)
+                - rgsafemath_core::ln_certified(reduced_beta));
     let gap = reduced_beta - 1.0;
     let log_rate = log_prefactor + opacity * (gap * (gap / reduced_beta));
     if !log_rate.is_finite() {
@@ -410,8 +417,8 @@ pub struct ErrorFunctionTruncation {
 
 /// Evaluate the uncertified error-function energy-integral truncation `ln Φ(z)`.
 ///
-/// `erfc` is `libm::erfc`, the pure-Rust math already on the stack through
-/// `maryada`. It is not a C `libm` call.
+/// The upper tail and the density of the normal distribution are those of
+/// `rgsafemath_core`, each rounded once.
 pub fn error_function_crossover_truncation(
     base_ln_kappa: f64,
     base_bar: f64,
@@ -433,19 +440,16 @@ pub fn error_function_crossover_truncation(
             "error-function crossover truncation requires finite rate, non-negative bars, and positive z and opacity",
         ));
     }
-    let arg = z / std::f64::consts::SQRT_2;
-    let tail_half = 0.5 * libm::erfc(arg);
+    let tail_half = rgsafemath_core::normal_sf_certified(z);
     if !tail_half.is_finite()
         || tail_half.partial_cmp(&0.0) == Some(std::cmp::Ordering::Less)
         || tail_half.partial_cmp(&0.5) == Some(std::cmp::Ordering::Greater)
     {
-        return Err(SiError::runtime(
-            "erfc evaluation left the [0, 1] tail interval",
-        ));
+        return Err(SiError::runtime("the normal tail left [0, 1/2]"));
     }
     let phi_cdf = 1.0 - tail_half;
-    let delta_ln_kappa = (-tail_half).ln_1p();
-    let normal_pdf = (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt();
+    let delta_ln_kappa = rgsafemath_core::ln1p_certified(-tail_half);
+    let normal_pdf = rgsafemath_core::normal_pdf_certified(z);
     let d_ln_phi_dz = normal_pdf / phi_cdf;
     let parameter_bar = (d_ln_phi_dz * sigma_z).abs();
     let roundoff_bar = (8.0 + z * z) * f64::EPSILON * delta_ln_kappa.abs().next_up();
@@ -486,41 +490,18 @@ pub fn semiclassical_eckart_rate_erf_truncated(
     error_function_crossover_truncation(base, base_bar, z, sigma_z, opacity)
 }
 
-fn log_cosh(value: f64) -> f64 {
-    let magnitude = value.abs();
-    magnitude + libm::log1p(libm::exp(-2.0 * magnitude)) - std::f64::consts::LN_2
-}
-
-fn log_add_exp(left: f64, right: f64) -> f64 {
-    if left == f64::NEG_INFINITY && right == f64::NEG_INFINITY {
-        return f64::NEG_INFINITY;
-    }
-    let largest = left.max(right);
-    let smallest = left.min(right);
-    largest + libm::log1p(libm::exp(smallest - largest))
-}
-
-fn log_sinh_positive(value: f64) -> Result<f64, SiError> {
-    if !(value > 0.0) {
-        return Err(SiError::value("positive sinh argument"));
-    }
-    if value > 1.0 {
-        Ok(value + libm::log1p(-libm::exp(-2.0 * value)) - std::f64::consts::LN_2)
-    } else {
-        Ok(libm::log(libm::sinh(value)))
-    }
-}
-
-fn transmission(barrier: &Eckart, energy: f64) -> Result<f64, SiError> {
+/// Analytic Eckart transmission, the reference for the uniform connection.
+pub fn eckart_exact_transmission(barrier: &Eckart, energy: f64) -> Result<f64, SiError> {
     if !(energy > 0.0) {
         return Err(SiError::value("positive scattering energy"));
     }
     let alpha = barrier.opacity();
     let wave = 2.0 * alpha * (energy / barrier.barrier).sqrt();
     let shape = (4.0 * alpha * alpha - std::f64::consts::PI.powi(2)).sqrt();
-    let log_numerator = std::f64::consts::LN_2 + 2.0 * log_sinh_positive(0.5 * wave)?;
-    let log_denominator = log_add_exp(log_cosh(wave), log_cosh(shape));
-    let probability = libm::exp(log_numerator - log_denominator);
+    // `1/P = 1 + cosh²(shape/2)/sinh²(wave/2)`. This form stays at most 1 when
+    // rounded, also far above the barrier, where `P` is 1 to the last bit.
+    let log_ratio = 2.0 * (log_cosh(0.5 * shape) - log_sinh_positive(0.5 * wave));
+    let probability = rgsafemath_core::exp_certified(-softplus(log_ratio));
     if !(probability >= 0.0 && probability <= 1.0) {
         return Err(SiError::runtime(
             "Eckart transmission left the probability interval",
@@ -536,8 +517,8 @@ fn midpoint_integral(
     panels: usize,
 ) -> Result<f64, SiError> {
     let integral = gauss_jacobi_quad::midpoint_integral(upper, panels, |scaled| {
-        let probability = transmission(barrier, scaled / beta)?;
-        Ok::<f64, SiError>(libm::exp(-scaled) * probability)
+        let probability = eckart_exact_transmission(barrier, scaled / beta)?;
+        Ok::<f64, SiError>(rgsafemath_core::exp_certified(-scaled) * probability)
     })?;
     if !(integral > 0.0 && integral.is_finite()) {
         return Err(SiError::runtime(
@@ -551,7 +532,9 @@ fn midpoint_integral(
 ///
 /// The integral is `exp(beta V0) ∫ exp(-u) P(u/beta) du`.  Refinement has no
 /// user-tuned cutoff: both the integration tail and the nested-grid change
-/// must fit the crate's common `ln kappa` target.
+/// must fit the crate's common `ln kappa` target. The transmission is analytic
+/// in `u`, so the midpoint error is a series in the squared step: the value
+/// drops its first term, a third of the change that the bar holds in full.
 pub fn exact_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<ExactQuantumRate, SiError> {
     if !(temperature > 0.0) {
         return Err(SiError::value("Eckart rate temperature"));
@@ -573,7 +556,7 @@ pub fn exact_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<ExactQuan
             .checked_add(fine_panels as u64)
             .ok_or_else(|| SiError::runtime("Eckart energy-evaluation count overflowed"))?;
         let discretization = (fine - coarse).abs();
-        let tail = libm::exp(-upper);
+        let tail = rgsafemath_core::exp_certified(-upper);
         let charged = certified_math::charged_steps(fine_panels)
             .ok_or_else(|| SiError::runtime("Eckart quadrature roundoff count overflowed"))?;
         let accumulation = charged as f64 * f64::EPSILON;
@@ -584,13 +567,14 @@ pub fn exact_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<ExactQuan
         }
         let roundoff = accumulation / (1.0 - accumulation) * fine;
         let relative = (discretization + tail + roundoff) / fine;
-        let log_kappa = beta * barrier.barrier + libm::log(fine);
+        let integral = fine + (fine - coarse) / 3.0;
+        let log_kappa = beta * barrier.barrier + rgsafemath_core::ln_certified(integral);
         let final_steps = certified_math::charged_steps(8)
             .ok_or_else(|| SiError::runtime("Eckart final roundoff count overflowed"))?;
         let final_accumulation = final_steps as f64 * f64::EPSILON;
         let final_roundoff =
             final_accumulation / (1.0 - final_accumulation) * (1.0 + log_kappa.abs());
-        let bar = (libm::log1p(relative) + final_roundoff).next_up();
+        let bar = (rgsafemath_core::ln1p_certified(relative) + final_roundoff).next_up();
         if bar <= LN_KAPPA_TARGET {
             return Ok(ExactQuantumRate {
                 log_kappa,
@@ -671,7 +655,7 @@ pub fn shooting_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<Shooti
     // scattering energy integral instead carries the steepest-descent
     // Jacobian d beta / d E.  On the Eckart orbit their ratio is
     // sqrt(reduced_beta - 1).
-    let energy_saddle_conversion = -0.5 * (reduced_beta - 1.0).ln();
+    let energy_saddle_conversion = -0.5 * rgsafemath_core::ln_certified(reduced_beta - 1.0);
     let log_kappa = qtst_log_kappa + longitudinal_conversion + energy_saddle_conversion;
     if !log_kappa.is_finite() {
         return Err(SiError::runtime("the Eckart shooting rate was not finite"));
@@ -727,7 +711,7 @@ pub fn cold_eckart_rate_with_options(
     let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, options)?;
     let qtst_log_kappa = rate.log_kappa;
     let longitudinal_conversion = -rate.log_det;
-    let energy_saddle_conversion = -0.5 * (reduced_beta - 1.0).ln();
+    let energy_saddle_conversion = -0.5 * rgsafemath_core::ln_certified(reduced_beta - 1.0);
     let log_kappa = qtst_log_kappa + longitudinal_conversion + energy_saddle_conversion;
     if !log_kappa.is_finite() {
         return Err(SiError::runtime(
@@ -787,6 +771,7 @@ pub fn cold_eckart_rate_with_options(
         bar: rate.bar,
         conversion_bar,
         det_bar: rate.det_bar,
+        continuum_estimate: rate.continuum_estimate,
         orbit_bar: rate.orbit_bar,
         roundoff_bar: rate.roundoff_bar,
         symmetry_bar: rate.symmetry_bar,
@@ -955,6 +940,46 @@ mod tests {
     }
 
     #[test]
+    fn exact_thermal_rate_holds_far_above_the_crossover() {
+        // `scripts/exact_eckart_crossover.py --opacity .. --ratios ..`
+        let cases = [
+            (4.0, 10.0, 0.054_360_381_703_415_47),
+            (6.0, 1.5, 0.769_336_818_454_758_9),
+            (6.0, 3.5, 0.194_180_216_511_887_86),
+            (6.0, 50.0, 0.006_100_460_651_882_649),
+            (12.0, 1.5, 0.796_556_565_974_661_4),
+            (12.0, 2.5, 0.304_608_100_306_108),
+            (12.0, 10.0, 0.029_652_969_879_014_506),
+        ];
+        for (opacity, ratio, reference) in cases {
+            let barrier = Eckart::from_opacity(opacity, 300.0).expect("barrier");
+            let rate = exact_eckart_rate(&barrier, 300.0 * ratio).expect("exact rate");
+            let error = (rate.log_kappa - reference).abs();
+            assert!(
+                error <= 1.0e-8 && error <= rate.bar,
+                "opacity {opacity}, T/Tc {ratio}: {} versus {reference}, bar {}",
+                rate.log_kappa,
+                rate.bar
+            );
+        }
+    }
+
+    #[test]
+    fn transmission_is_a_probability_at_any_energy() {
+        for opacity in [2.0, 6.0, 12.0, 24.0] {
+            let barrier = Eckart::from_opacity(opacity, 300.0).expect("barrier");
+            let mut last = 0.0;
+            for step in 1..4000 {
+                let energy = barrier.barrier * 1.0e-3 * 1.005_f64.powi(step);
+                let probability = eckart_exact_transmission(&barrier, energy).expect("energy");
+                assert!(probability >= last - 4.0 * f64::EPSILON && probability <= 1.0);
+                last = probability;
+            }
+            assert_eq!(last, 1.0);
+        }
+    }
+
+    #[test]
     fn eckart_products_do_not_form_a_hessian() {
         let mut barrier = Eckart::from_opacity(12.0, 300.0).expect("barrier");
         let evaluated = barrier.evaluate(&[0.0], 1, 1, 2);
@@ -1098,10 +1123,10 @@ mod tests {
             effective_opacity,
         )
         .expect("valid truncation");
-        let expected_tail_half = 0.5 * libm::erfc(z / std::f64::consts::SQRT_2);
+        let expected_tail_half = rgsafemath_core::normal_sf_certified(z);
         let expected_phi = 1.0 - expected_tail_half;
         let expected_delta = (-expected_tail_half).ln_1p();
-        let expected_pdf = (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt();
+        let expected_pdf = rgsafemath_core::normal_pdf_certified(z);
         let expected_param_bar = ((expected_pdf / expected_phi) * sigma_z).abs();
         let expected_roundoff_bar = (8.0 + z * z) * f64::EPSILON * expected_delta.abs().next_up();
         let expected_model_bar = std::f64::consts::PI * std::f64::consts::PI
@@ -1134,6 +1159,7 @@ mod tests {
         strict.certify = crate::CertifyOptions {
             strict: true,
             jacobi_flow: false,
+            feast_hill: false,
         };
         assert!(matches!(
             cold_eckart_rate_with_options(&barrier, 100.0, strict),
@@ -1741,17 +1767,5 @@ mod tests {
             trunc_150.delta_ln_kappa
         );
         Ok(())
-    }
-
-    #[test]
-    fn log_add_exp_handles_neg_infinity_and_wide_separation() {
-        assert_eq!(
-            log_add_exp(f64::NEG_INFINITY, f64::NEG_INFINITY),
-            f64::NEG_INFINITY
-        );
-        assert_eq!(log_add_exp(f64::NEG_INFINITY, -3.5), -3.5);
-        assert_eq!(log_add_exp(2.25, f64::NEG_INFINITY), 2.25);
-        let wide = log_add_exp(10.0, -40.0);
-        assert!((wide - (10.0 + (-50.0_f64).exp())).abs() < 1e-15);
     }
 }

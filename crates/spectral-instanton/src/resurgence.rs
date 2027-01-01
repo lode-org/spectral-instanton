@@ -505,16 +505,22 @@ fn lateral_borel_pade(c: &[f64], error: &[f64], stride: usize) -> Result<Lateral
     let mut nearest = 0.5 * std::f64::consts::PI;
     for root in roots {
         let on_axis = root.1 == 0.0 && root.0 > 0.0;
-        let radius = root.0.hypot(root.1).powf(1.0 / stride as f64);
-        let angle = root.1.atan2(root.0);
+        let radius = rgsafemath_core::pow_certified(
+            rgsafemath_core::hypot_certified(root.0, root.1),
+            1.0 / stride as f64,
+        );
+        let angle = rgsafemath_core::atan2_certified(root.1, root.0);
         for k in 0..stride {
             let turn = (angle + 2.0 * std::f64::consts::PI * k as f64) / stride as f64;
-            let pole = (radius * turn.cos(), radius * turn.sin());
+            let pole = (
+                radius * rgsafemath_core::cos_certified(turn),
+                radius * rgsafemath_core::sin_certified(turn),
+            );
             poles.push(pole);
             if on_axis && k == 0 {
                 axis_poles += 1;
             } else {
-                nearest = nearest.min(pole.1.atan2(pole.0).abs());
+                nearest = nearest.min(rgsafemath_core::atan2_certified(pole.1, pole.0).abs());
             }
         }
     }
@@ -544,7 +550,7 @@ fn lateral_borel_pade(c: &[f64], error: &[f64], stride: usize) -> Result<Lateral
 /// unit circle the reversed polynomial in `1/s` is used, so no power of `s`
 /// overflows.
 fn log_polynomial(c: &[f64], s: Pole) -> (f64, Pole, f64) {
-    let norm = s.0.hypot(s.1);
+    let norm = rgsafemath_core::hypot_certified(s.0, s.1);
     let (value, magnitude, shift, rotation) = if norm <= 1.0 {
         (
             chorner(c, s),
@@ -556,21 +562,28 @@ fn log_polynomial(c: &[f64], s: Pole) -> (f64, Pole, f64) {
         let reversed: Vec<f64> = c.iter().rev().copied().collect();
         let z = cdiv((1.0, 0.0), s);
         let degree = (c.len() - 1) as f64;
-        let angle = degree * s.1.atan2(s.0);
+        let angle = degree * rgsafemath_core::atan2_certified(s.1, s.0);
         (
             chorner(&reversed, z),
             polynomial_magnitude(&reversed, 1.0 / norm),
-            degree * norm.ln(),
-            (angle.cos(), angle.sin()),
+            degree * rgsafemath_core::ln_certified(norm),
+            (
+                rgsafemath_core::cos_certified(angle),
+                rgsafemath_core::sin_certified(angle),
+            ),
         )
     };
-    let modulus = value.0.hypot(value.1);
+    let modulus = rgsafemath_core::hypot_certified(value.0, value.1);
     let unit = if modulus > 0.0 {
         cmul((value.0 / modulus, value.1 / modulus), rotation)
     } else {
         rotation
     };
-    (modulus.ln() + shift, unit, magnitude.ln() + shift)
+    (
+        rgsafemath_core::ln_certified(modulus) + shift,
+        unit,
+        rgsafemath_core::ln_certified(magnitude) + shift,
+    )
 }
 
 fn polynomial_magnitude(c: &[f64], radius: f64) -> f64 {
@@ -637,7 +650,10 @@ struct RayPanel {
 /// from `Σ |p_k| |s|^k` and `Σ |q_k| |s|^k`. A panel too narrow to split
 /// refuses. Returns the integral and the summed `|K15 - G7|`.
 fn ray_laplace(p: &[f64], q: &[f64], stride: usize, theta: f64) -> Result<(Pole, f64), Refusal> {
-    let direction = (theta.cos(), theta.sin());
+    let direction = (
+        rgsafemath_core::cos_certified(theta),
+        rgsafemath_core::sin_certified(theta),
+    );
     let rule = gk15();
     let degrees = ((p.len() - 1) as f64, (q.len() - 1) as f64);
     let integrand = |u: f64| -> Result<(Pole, f64), Refusal> {
@@ -652,17 +668,23 @@ fn ray_laplace(p: &[f64], q: &[f64], stride: usize, theta: f64) -> Result<(Pole,
         }
         let (log_p, unit_p, log_p_abs) = log_polynomial(p, s);
         let (log_q, unit_q, log_q_abs) = log_polynomial(q, s);
-        let log_weight = -t.0 - 2.0 * (1.0 - u).ln() - log_q;
-        let magnitude = (log_p + log_weight).exp();
-        let numerator_noise = (log_p_abs + log_weight).exp();
-        let condition_q = (log_q_abs - log_q).exp();
+        let log_weight = -t.0 - 2.0 * rgsafemath_core::ln_certified(1.0 - u) - log_q;
+        let magnitude = rgsafemath_core::exp_certified(log_p + log_weight);
+        let numerator_noise = rgsafemath_core::exp_certified(log_p_abs + log_weight);
+        let condition_q = rgsafemath_core::exp_certified(log_q_abs - log_q);
         if !(magnitude.is_finite() && numerator_noise.is_finite() && condition_q.is_finite()) {
             return Err(Refusal::NotFinite {
                 index: q.len(),
                 value: exact(u),
             });
         }
-        let unit = cmul(cmul(unit_p, (unit_q.0, -unit_q.1)), (t.1.cos(), -t.1.sin()));
+        let unit = cmul(
+            cmul(unit_p, (unit_q.0, -unit_q.1)),
+            (
+                rgsafemath_core::cos_certified(t.1),
+                -rgsafemath_core::sin_certified(t.1),
+            ),
+        );
         let value = cmul((magnitude * unit.0, magnitude * unit.1), direction);
         let noise = f64::EPSILON
             * (degrees.0 * numerator_noise + (degrees.1 * condition_q + 1.0) * magnitude);
@@ -682,14 +704,14 @@ fn ray_laplace(p: &[f64], q: &[f64], stride: usize, theta: f64) -> Result<(Pole,
             gauss.0 += wg * half * value.0;
             gauss.1 += wg * half * value.1;
             noise += wk * half * node_noise;
-            mass += wk * half * value.0.hypot(value.1);
+            mass += wk * half * rgsafemath_core::hypot_certified(value.0, value.1);
         }
         noise += rule.len() as f64 * f64::EPSILON * mass;
         Ok(RayPanel {
             left,
             right,
             kronrod,
-            error: (kronrod.0 - gauss.0).hypot(kronrod.1 - gauss.1),
+            error: rgsafemath_core::hypot_certified(kronrod.0 - gauss.0, kronrod.1 - gauss.1),
             noise,
         })
     };

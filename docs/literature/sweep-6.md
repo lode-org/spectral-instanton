@@ -764,9 +764,7 @@ at least 8 and the tail of the dropped half is below `eta`. The result
 can be 4. The comment at `orbit.rs:837-838` calls the same cut a
 power-of-two length. `trim_tail` (`orbit.rs:817`) uses the same loop at
 `orbit.rs:831-833`. The surrogate path calls `truncate_to_tail` at
-`orbit.rs:975`.
-`crates/generic-pes-rate/src/bounds.rs:169` (`tail_bound`) is a separate
-coefficient-tail bound. `dealias_m`
+`orbit.rs:975`. `dealias_m`
 (`galerkin.rs:15-17`) returns twice the cosine count.
 `soft_cosine_count` (`galerkin.rs:1324`) keeps higher cosines while
 their kinetic diagonal does not exceed the reactant curvature

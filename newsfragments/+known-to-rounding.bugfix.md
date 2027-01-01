@@ -1,0 +1,1 @@
+A learned curvature with a variance that gpridge rounds to zero now counts as known in `si-gpridge-cpmd --dft`, with the noise of the forces as its error. The program refused the temperature as if the surface did not depend on that motion.

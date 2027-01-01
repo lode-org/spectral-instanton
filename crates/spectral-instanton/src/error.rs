@@ -1368,7 +1368,8 @@ pub enum SiError {
         bar: f64,
     },
     /// A colder instanton stage produced a higher rate than the warmer instanton stage
-    /// under the empirical Ta-route monotonicity policy.
+    /// under the empirical Ta-route monotonicity policy. Nothing returns it any more: the
+    /// ladder prints such a row and names the rise in its warning.
     NonMonotonicInstantonRate {
         temperature_k: f64,
         ln_k_s: f64,
@@ -1402,7 +1403,8 @@ pub enum SiError {
     },
     /// The transition-state product in ln κ and the Hill surface are not the
     /// same model. `shift` is the trained product minus the product taken
-    /// before that surface was trained. A Hill gap does not measure it.
+    /// before that surface was trained, and larger than the error of that one.
+    /// A Hill gap does not measure it.
     InconsistentTsProduct {
         shift: f64,
     },
@@ -2802,7 +2804,7 @@ impl fmt::Display for SiError {
             ),
             SiError::InconsistentTsProduct { shift } => write!(
                 f,
-                "transition-state product and the Hill surface differ by {shift}"
+                "transition-state product and the Hill surface differ by {shift}, more than the error of the first"
             ),
             SiError::GridCeiling { requested, ceiling } => write!(
                 f,

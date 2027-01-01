@@ -1177,6 +1177,22 @@ pub fn learned_log_2sinh_error<O: Pes>(
     Ok(error)
 }
 
+/// How many of the directions `bought` lie closest to the column `axis` of `axes`. New
+/// forces turn the axes and change their order, so an index says nothing about a direction.
+#[cfg(any(test, feature = "gpridge"))]
+fn pairs_along(bought: &[Vec<f64>], axes: &[f64], axis: usize) -> usize {
+    let overlap = |u: &[f64], column: usize| -> f64 {
+        let along = axes.iter().skip(column).step_by(u.len());
+        u.iter().zip(along).map(|(a, b)| a * b).sum::<f64>().abs()
+    };
+    bought
+        .iter()
+        .filter(|u| {
+            (0..u.len()).max_by(|&a, &b| overlap(u, a).total_cmp(&overlap(u, b))) == Some(axis)
+        })
+        .count()
+}
+
 /// What [`learn_curvature_along_orbit`] reached.
 #[cfg(feature = "gpridge")]
 #[derive(Debug, Clone, Copy)]
@@ -1242,7 +1258,7 @@ pub fn learn_curvature_along_orbit<O: Pes>(
     };
     let noise = gradient_noise / step;
     let mut nq = orbit.min_nq.max(8);
-    let mut pairs: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut pairs: HashMap<Vec<u64>, Vec<Vec<f64>>> = HashMap::new();
     let mut forces = 0;
     let mut depends_on_every_motion = false;
     loop {
@@ -1259,10 +1275,13 @@ pub fn learn_curvature_along_orbit<O: Pes>(
             )
         };
         let (mut w, mut path) = sample(pes, nq)?;
-        let needed = nodes_for_weights(&w, nq, d, orbit.beta)?.next_power_of_two();
-        if needed > nq {
+        // A finer grid can find a stiffer place, which needs a finer one again.
+        loop {
+            let needed = nodes_for_weights(&w, nq, d, orbit.beta)?.next_power_of_two();
+            if needed <= nq {
+                break;
+            }
             nq = needed;
-            pairs.clear();
             (w, path) = sample(pes, nq)?;
         }
         if !depends_on_every_motion {
@@ -1364,13 +1383,15 @@ pub fn learn_curvature_along_orbit<O: Pes>(
         }
         let axis = widest(&parts);
         let u = axis_of(t, axis);
-        let times = pairs.entry((t, axis)).or_insert(0);
-        *times += 1;
-        let reach = *times as f64 * step;
+        let bought = pairs
+            .entry(x.iter().map(|c| c.to_bits()).collect())
+            .or_default();
+        let reach = (1 + pairs_along(bought, &axes[t].1, axis)) as f64 * step;
         let places: Vec<f64> = [reach, -reach]
             .iter()
             .flat_map(|side| x.iter().zip(&u).map(move |(c, a)| c + side * a))
             .collect();
+        bought.push(u);
         pes.acquire(&places, 2)?;
         forces += 2;
     }
@@ -3320,5 +3341,19 @@ mod tests {
         );
         assert!(change.abs() <= charge, "{change:e} against {charge:e}");
         assert!(response.products > 0);
+    }
+
+    #[test]
+    fn a_pair_counts_for_its_direction_when_the_axes_change_their_order() {
+        let (c, s) = (0.1_f64.cos(), 0.1_f64.sin());
+        let bought = [vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0], vec![c, s, 0.0]];
+        // Columns: the second axis first, the third one, then the first one with its sign
+        // turned, all a little off.
+        let axes = [-s, 0.0, -c, c, 0.0, -s, 0.0, 1.0, 0.0];
+        assert_eq!(
+            [0, 1, 2].map(|axis| pairs_along(&bought, &axes, axis)),
+            [1, 0, 2]
+        );
+        assert_eq!(pairs_along(&[], &axes, 0), 0);
     }
 }

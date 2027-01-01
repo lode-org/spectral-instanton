@@ -1177,20 +1177,24 @@ pub fn learned_log_2sinh_error<O: Pes>(
     Ok(error)
 }
 
-/// How many of the directions `bought` lie closest to the column `axis` of `axes`. New
-/// forces turn the axes and change their order, so an index says nothing about a direction.
+/// How many steps away the next pair of forces along the column `axis` of `axes` goes: one
+/// more than the farthest pair in `bought`, a direction and its steps, that lies closest to
+/// that column. New forces turn the axes and change their order, so neither an index nor a
+/// number of pairs says which places are taken.
 #[cfg(any(test, feature = "gpridge"))]
-fn pairs_along(bought: &[Vec<f64>], axes: &[f64], axis: usize) -> usize {
+fn next_reach(bought: &[(Vec<f64>, usize)], axes: &[f64], axis: usize) -> usize {
     let overlap = |u: &[f64], column: usize| -> f64 {
         let along = axes.iter().skip(column).step_by(u.len());
         u.iter().zip(along).map(|(a, b)| a * b).sum::<f64>().abs()
     };
-    bought
+    let closest = |u: &[f64]| {
+        (0..u.len()).max_by(|&a, &b| overlap(u, a).total_cmp(&overlap(u, b))) == Some(axis)
+    };
+    let farthest = bought
         .iter()
-        .filter(|u| {
-            (0..u.len()).max_by(|&a, &b| overlap(u, a).total_cmp(&overlap(u, b))) == Some(axis)
-        })
-        .count()
+        .filter(|(u, _)| closest(u))
+        .map(|&(_, steps)| steps);
+    1 + farthest.max().unwrap_or(0)
 }
 
 /// What [`learn_curvature_along_orbit`] reached.
@@ -1258,7 +1262,7 @@ pub fn learn_curvature_along_orbit<O: Pes>(
     };
     let noise = gradient_noise / step;
     let mut nq = orbit.min_nq.max(8);
-    let mut pairs: HashMap<Vec<u64>, Vec<Vec<f64>>> = HashMap::new();
+    let mut pairs: HashMap<Vec<u64>, Vec<(Vec<f64>, usize)>> = HashMap::new();
     let mut forces = 0;
     let mut depends_on_every_motion = false;
     loop {
@@ -1386,12 +1390,13 @@ pub fn learn_curvature_along_orbit<O: Pes>(
         let bought = pairs
             .entry(x.iter().map(|c| c.to_bits()).collect())
             .or_default();
-        let reach = (1 + pairs_along(bought, &axes[t].1, axis)) as f64 * step;
+        let steps = next_reach(bought, &axes[t].1, axis);
+        let reach = steps as f64 * step;
         let places: Vec<f64> = [reach, -reach]
             .iter()
             .flat_map(|side| x.iter().zip(&u).map(move |(c, a)| c + side * a))
             .collect();
-        bought.push(u);
+        bought.push((u, steps));
         pes.acquire(&places, 2)?;
         forces += 2;
     }
@@ -3344,16 +3349,21 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_counts_for_its_direction_when_the_axes_change_their_order() {
+    fn the_next_pair_goes_past_the_farthest_one_along_its_direction() {
         let (c, s) = (0.1_f64.cos(), 0.1_f64.sin());
-        let bought = [vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0], vec![c, s, 0.0]];
+        // The first pair along the first axis was nearer to the second one.
+        let bought = [
+            (vec![s, c, 0.0], 1),
+            (vec![1.0, 0.0, 0.0], 2),
+            (vec![0.0, 1.0, 0.0], 2),
+        ];
         // Columns: the second axis first, the third one, then the first one with its sign
         // turned, all a little off.
         let axes = [-s, 0.0, -c, c, 0.0, -s, 0.0, 1.0, 0.0];
         assert_eq!(
-            [0, 1, 2].map(|axis| pairs_along(&bought, &axes, axis)),
-            [1, 0, 2]
+            [0, 1, 2].map(|axis| next_reach(&bought, &axes, axis)),
+            [3, 1, 3]
         );
-        assert_eq!(pairs_along(&[], &axes, 0), 0);
+        assert_eq!(next_reach(&[], &axes, 0), 1);
     }
 }

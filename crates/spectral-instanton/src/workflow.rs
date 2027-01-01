@@ -3377,6 +3377,7 @@ fn run_rows<P: Pes>(
                 } else {
                     Differenced::of(solved.as_ref(), orbit)
                 };
+                let calls = calls_for_step_error(calls, solved.as_ref());
                 let failure = step_error(&system, beta, differenced, calls, free).map(|error| {
                     products = match (&noisy, error) {
                         (Some(noisy), ProductError::Estimate(size)) => {
@@ -3677,7 +3678,7 @@ fn run_rows<P: Pes>(
                         &system,
                         beta,
                         Differenced::of(turn.turned.as_deref(), &orbit),
-                        calls,
+                        calls_for_step_error(calls, turn.turned.as_deref()),
                         free,
                     )?;
                     Ok((error, orbit))
@@ -4102,9 +4103,10 @@ fn integrate_bend<P: Pes>(
         bend_failure = after.failure.clone();
         let calls = calls_between(before, &after) + exact_between(before, &after);
         let bent = Some(&bend.gaussian).filter(|_| bend.gaussian_orbit == GaussianOrbit::Bent);
-        match (bend.bent_orbit.as_ref())
-            .map(|orbit| step_error(Differenced::of(bent, orbit), calls))
-        {
+        match (bend.bent_orbit.as_ref()).map(|orbit| {
+            let calls = calls_for_step_error(calls, bent);
+            step_error(Differenced::of(bent, orbit), calls)
+        }) {
             Some(Ok(error)) => {
                 products = error;
                 let compared = monitor(pes);
@@ -6671,6 +6673,13 @@ fn use_whole_hessians(gate: &mut EngineGate, handle: &EngineHandle) -> Result<()
         gate.set_hessian(move |x| lock_engine(&engine)?.whole_hessian(x));
     }
     Ok(())
+}
+
+/// The force calls of a row that set the number of points for the estimate of its step error.
+/// What a corner of the curvature took is no reason for more of them: it says nothing about the
+/// products, and beside a jump of the slope other points give another estimate.
+fn calls_for_step_error(calls: u64, rate: Option<&ColdRate>) -> u64 {
+    calls.saturating_sub(rate.map_or(0, |rate| rate.corner_forces))
 }
 
 /// Share of a row's force calls that the estimate of the step error may add.

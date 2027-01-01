@@ -1121,6 +1121,9 @@ pub struct ColdRate {
     /// against the propagated one, or zero where both legs are propagated.
     pub symmetry_bar: f64,
     pub forces: u64,
+    /// Part of `forces` that the orbit took at a corner of the curvature after its
+    /// points were doubled once. Zero on a rate read from a checkpoint.
+    pub corner_forces: u64,
     pub hvps: u64,
     pub action: f64,
     pub log_det: f64,
@@ -1648,6 +1651,45 @@ fn saddle_length(
         square += length(&rigid_block(&kin, k_count), k_count - 1, &rest[d..])?;
     }
     Ok(square.sqrt())
+}
+
+/// What [`SaddleBlocks::apply`] makes of `v` when it is applied twice, with one
+/// Cholesky factor for each block like [`saddle_length`]. `grid` may have many more
+/// points than `k_count`.
+fn saddle_solve(
+    saddle: &SaddleModes,
+    grid: &ChirpGrid,
+    k_count: usize,
+    rigid: bool,
+    v: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = v.len() / k_count;
+    let (kin, pot) = chirp::gram_matrices_on_many_nodes(k_count, grid)?;
+    let mut rest = v.to_vec();
+    let mut out = vec![0.0; v.len()];
+    for (mode, value) in saddle.vectors.iter().zip(&saddle.values) {
+        let along: Vec<f64> = v.chunks_exact(d).map(|row| dot(row, mode)).collect();
+        for (row, along) in rest.chunks_exact_mut(d).zip(&along) {
+            (row.iter_mut().zip(mode)).for_each(|(x, u)| *x -= along * u);
+        }
+        let factor = linalg::factor_positive_definite(&saddle_block(&kin, &pot, *value), k_count)?;
+        let along = linalg::solve_spd(&factor, &along).map_err(SiError::Spd)?;
+        for (row, along) in out.chunks_exact_mut(d).zip(&along) {
+            (row.iter_mut().zip(mode)).for_each(|(x, u)| *x += along * u);
+        }
+    }
+    if rigid {
+        let n = k_count - 1;
+        let factor = linalg::factor_positive_definite(&rigid_block(&kin, k_count), n)?;
+        for i in 0..d {
+            let column: Vec<f64> = rest[d..].iter().skip(i).step_by(d).copied().collect();
+            let column = linalg::solve_spd(&factor, &column).map_err(SiError::Spd)?;
+            for (row, x) in out[d..].chunks_exact_mut(d).zip(column) {
+                row[i] += x;
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3092,9 +3134,11 @@ struct LastCorrection {
     /// Whether noise of the forces is what keeps the point from the orbit. The
     /// limit on the noise of the products then holds for its error.
     noise: bool,
-    /// A step as long as this one to the other side, where noise makes the orbit
-    /// as likely to be there.
+    /// A step as long as this one to the other side, where the orbit is as likely
+    /// to be there.
     ahead: Option<Vec<f64>>,
+    /// Steps by which noise of the forces can have moved the orbit, one for each draw.
+    drawn: Vec<Vec<f64>>,
 }
 
 impl LastCorrection {
@@ -3108,6 +3152,7 @@ impl LastCorrection {
             measure: false,
             noise: false,
             ahead: None,
+            drawn: vec![],
         }
     }
 
@@ -3123,6 +3168,7 @@ impl LastCorrection {
             measure: false,
             noise: false,
             ahead: None,
+            drawn: vec![],
         }
     }
 
@@ -4460,6 +4506,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 measure: false,
                 noise: false,
                 ahead: Some(between(&found.point, &ahead)),
+                drawn: vec![],
             });
         }
         Ok(found)
@@ -5754,6 +5801,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         measure: false,
                         noise: false,
                         ahead: None,
+                        drawn: vec![],
                     });
                     return Ok(TerminalStage::Settled {
                         point: trial,
@@ -9206,6 +9254,7 @@ fn with_known_shape<P: Pes>(
     let bent = ColdOrbit {
         hvps,
         forces: straight.forces,
+        corner_forces: straight.corner_forces,
         ..orbit
     };
     with_shape(pes, system, options, bent, KnownShape::Bent { error })
@@ -9675,6 +9724,8 @@ pub(crate) struct ColdOrbit {
     residual_norm: f64,
     contraction_diagnostic: f64,
     forces: u64,
+    /// The part of them behind [`ColdRate::corner_forces`].
+    corner_forces: u64,
     hvps: u64,
     rungs: usize,
     rejected: usize,
@@ -9704,6 +9755,7 @@ impl ColdOrbit {
         };
         Ok(Self {
             forces: total(start.forces, self.forces)?,
+            corner_forces: total(start.corner_forces, self.corner_forces)?,
             hvps: total(start.hvps, self.hvps)?,
             force_noise: ForceNoise::of_both(self.force_noise, start.force_noise),
             measured_noise: ForceNoise::of_both(self.measured_noise, start.measured_noise),
@@ -9740,6 +9792,7 @@ impl ColdOrbit {
             measure: last.measure,
             noise: last.noise,
             ahead: None,
+            drawn: vec![],
         });
         let total = |a: u64, b: u64| {
             a.checked_add(b)
@@ -10374,6 +10427,7 @@ fn correct_seeded_orbit<P: Pes>(
     let mut contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
         SiError::runtime("the seeded cold orbit ended without a contraction diagnostic")
     })?;
+    let mut corner_forces = 0;
     if !strict {
         corrected = machine.refined(corrected)?;
         let tol = accuracy.share();
@@ -10384,6 +10438,7 @@ fn correct_seeded_orbit<P: Pes>(
             corrected.local = refined.local;
             corrected.residual_norm = refined.residual_norm;
             contraction_diagnostic = refined.distance;
+            corner_forces = refined.further;
         }
     }
     let (coeff, k_count) = stored_orbit_coefficients(
@@ -10416,6 +10471,7 @@ fn correct_seeded_orbit<P: Pes>(
         residual_norm: corrected.residual_norm,
         contraction_diagnostic,
         forces,
+        corner_forces,
         hvps,
         rungs: 1,
         rejected: 0,
@@ -11972,6 +12028,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         residual_norm: corrected.residual_norm,
         contraction_diagnostic,
         forces,
+        corner_forces: 0,
         hvps,
         rungs: 1,
         rejected: 0,
@@ -12355,6 +12412,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         residual_norm,
         contraction_diagnostic,
         forces: orbit_forces,
+        corner_forces: 0,
         hvps: orbit_hvps,
         rungs,
         rejected,
@@ -13394,6 +13452,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         Ok(map) => map,
         Err(error) => return Err(refuse(error, linear)),
     };
+    let mut corner_forces = 0;
     let (
         point,
         local,
@@ -13567,6 +13626,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                 marched.local = refined.local;
                 marched.residual_norm = refined.residual_norm;
                 marched.contraction_diagnostic = refined.distance;
+                corner_forces = refined.further;
             }
         }
         (
@@ -13597,6 +13657,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
             residual_norm,
             contraction_diagnostic,
             forces: orbit_forces,
+            corner_forces,
             hvps: orbit_hvps,
             rungs,
             rejected,
@@ -14536,6 +14597,7 @@ fn finish_hill_rate(
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
         forces: orbit.forces,
+        corner_forces: orbit.corner_forces,
         hvps,
         action,
         log_det: ratio.raw,
@@ -14791,6 +14853,7 @@ fn finish_with_hill<P: Pes>(
         residual_norm,
         contraction_diagnostic,
         forces: orbit_forces,
+        corner_forces,
         hvps: orbit_hvps,
         rungs,
         rejected,
@@ -15446,6 +15509,8 @@ fn finish_with_hill<P: Pes>(
     };
     // A corner of the curvature at which the determinant was matched.
     let mut corner = None;
+    // Where the curvature jumps along the orbit.
+    let mut jumps = Vec::new();
     let panel_determinant = |pes: &mut NodeHessians<'_, dyn Pes>,
                              coeff: &[f64],
                              dirichlet: &SectorModes,
@@ -15624,6 +15689,7 @@ fn finish_with_hill<P: Pes>(
                     det.products = pes.products - asked;
                     product_change = det.product_change.clone();
                     symmetry_bar = det.reflection_error;
+                    jumps.clone_from(&det.jumps);
                     det
                 }
                 ColdDeterminant::ChirpLogDomain => {
@@ -15732,6 +15798,10 @@ fn finish_with_hill<P: Pes>(
         .correction
         .as_ref()
         .filter(|correction| !correction.negligible(tol));
+    // Followed without noise too, the jumps put the bar of a right rate beside a strong
+    // corner above the target: its orbit has too few cosines.
+    let noisy = measured.is_some_and(|correction| !correction.drawn.is_empty());
+    let followed: &[sector_det::Jump] = if noisy { &jumps } else { &[] };
     // What `ln κ` is at another path less what it is at this one.
     let mut change_to = |other: &[f64]| -> Result<(f64, u64), SiError> {
         let path = chirp::grid_series(other, k_count, d, grid, 0)?;
@@ -15779,7 +15849,7 @@ fn finish_with_hill<P: Pes>(
                 .checked_mul(2 * coarse)
                 .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
             let here = matched_at(match_at)?;
-            sector_det::sector_ratio_change(&here, &there, pes, panels, sector_options)?
+            sector_det::sector_ratio_change(&here, &there, pes, panels, sector_options, followed)?
         };
         Ok((change + rest, products))
     };
@@ -15799,7 +15869,17 @@ fn finish_with_hill<P: Pes>(
                 change = change.abs().max(ahead.abs());
                 products += more;
             }
-            (orbit_error(change, correction.left)?, products)
+            // The noise is as likely to push to either side, so one of them is enough.
+            let mut squares = 0.0;
+            for step in &correction.drawn {
+                let (change, more) = beside(step, 1.0)?;
+                squares += change * change;
+                products += more;
+            }
+            let draws = correction.drawn.len().max(1) as f64;
+            let of_forces = sector_det::NOISE_ROOM * (squares / draws).sqrt();
+            let measured = orbit_error(change, correction.left)?;
+            (measured.hypot(of_forces), products)
         }
     };
     let node_gradients = pes.gradients;
@@ -15853,7 +15933,8 @@ fn finish_with_hill<P: Pes>(
     // Noise can be all of it then, and refuses no rate here. Noise of the forces can move the
     // orbit by more than the error of the products, and no further step gets below it. It also
     // keeps the integrals of the forces on fewer and on more points apart.
-    let of_forces = measured.is_some_and(|correction| correction.ahead.is_some());
+    let of_forces =
+        measured.is_some_and(|correction| correction.ahead.is_some() && !correction.measure);
     let moved_by_noise =
         orbit.force_noise.is_some() || measured.is_some_and(|correction| correction.noise);
     let by_noise = of_forces
@@ -15919,6 +16000,7 @@ fn finish_with_hill<P: Pes>(
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
         forces,
+        corner_forces: *corner_forces,
         hvps,
         action,
         log_det: det_raw,
@@ -17450,6 +17532,7 @@ fn read_rate(
         roundoff_bar,
         symmetry_bar,
         forces,
+        corner_forces: 0,
         hvps,
         action,
         log_det,
@@ -23762,6 +23845,7 @@ pub(crate) mod tests {
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
             forces: 1,
+            corner_forces: 0,
             hvps: 2,
             action: 0.3,
             log_det: 0.4,
@@ -27417,6 +27501,7 @@ pub(crate) mod tests {
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
             forces: 0,
+            corner_forces: 0,
             hvps: 0,
             action: 0.0,
             log_det: 0.0,
@@ -30922,6 +31007,7 @@ pub(crate) mod tests {
                 roundoff_bar,
                 symmetry_bar,
                 forces: _,
+                corner_forces: _,
                 hvps: _,
                 action,
                 log_det,
@@ -34083,6 +34169,7 @@ pub(crate) mod tests {
     fn better_determinant_keeps_the_smaller_bar_and_refuses_a_contradiction() {
         let det = |raw: f64, bar: f64| sector_det::SectorDet {
             raw,
+            jumps: Vec::new(),
             bar,
             continuum_estimate: 0.0,
             step_estimate: 0.0,
@@ -34140,6 +34227,7 @@ pub(crate) mod tests {
         let det = |bar: f64, step_estimate: f64| {
             Ok(sector_det::SectorDet {
                 raw: 1.0,
+                jumps: Vec::new(),
                 bar,
                 // The rounding in the newest gap makes this as large as the bar.
                 continuum_estimate: bar,
@@ -34952,6 +35040,7 @@ pub(crate) mod tests {
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
             forces: 0,
+            corner_forces: 0,
             hvps: 0,
             action: 0.0,
             log_det: 0.0,
@@ -37963,8 +38052,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The Cholesky factors give the length that the roots of the preconditioner
-    /// give, with and without rigid motion.
+    /// The Cholesky factors give the length and the step that the roots of the
+    /// preconditioner give, with and without rigid motion.
     #[test]
     fn a_length_needs_no_root_of_the_preconditioner() -> Result<(), SiError> {
         let (k_count, d) = (24, 3);
@@ -37988,10 +38077,16 @@ pub(crate) mod tests {
             if rigid {
                 blocks.enable_translation_root(&grid)?;
             }
-            let root = norm(&blocks.apply(&v));
+            let applied = blocks.apply(&v);
+            let root = norm(&applied);
             let length = saddle_length(&saddle, &grid, k_count, rigid, &v)?;
             assert!((length - root).abs() < 1e-11 * root, "{length:e} {root:e}");
             lengths.push(length);
+            let twice = blocks.apply(&applied);
+            let step = saddle_solve(&saddle, &grid, k_count, rigid, &v)?;
+            let apart: Vec<f64> = step.iter().zip(&twice).map(|(a, b)| a - b).collect();
+            let apart = norm(&apart);
+            assert!(apart < 1e-11 * norm(&twice), "{apart:e}");
         }
         assert!(lengths[0] > 1.01 * lengths[1]);
         saddle.values[1] = f64::NAN;
@@ -41529,6 +41624,7 @@ pub(crate) mod tests {
             residual_norm: 0.0,
             contraction_diagnostic: 1.0,
             forces: 0,
+            corner_forces: 0,
             hvps: 0,
             rungs: 1,
             rejected: 0,
@@ -43374,6 +43470,7 @@ pub(crate) mod tests {
             residual_norm: 0.0,
             contraction_diagnostic: 1.0,
             forces: 0,
+            corner_forces: 0,
             hvps: 0,
             rungs: 1,
             rejected: 0,
@@ -48569,6 +48666,7 @@ pub(crate) mod tests {
             residual_norm: 0.0,
             contraction_diagnostic: 0.0,
             forces: 0,
+            corner_forces: 0,
             hvps: 0,
             rungs: 1,
             rejected: 0,

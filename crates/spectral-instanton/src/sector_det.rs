@@ -375,6 +375,8 @@ pub struct SectorProblem<'a, X> {
 #[derive(Debug, Clone)]
 pub struct SectorDet {
     pub raw: f64,
+    /// Where the curvature jumps in the half period.
+    pub(crate) jumps: Vec<Jump>,
     /// Error bar stored with [`SectorDet::raw`].
     ///
     /// On the Neville path this is the truncation piece of the certified
@@ -1271,6 +1273,30 @@ struct Legs {
 }
 
 impl Legs {
+    /// As many steps in each stretch, between the times that `moved` pairs with
+    /// the bounds of these. The first pair is that of the match.
+    fn moved(&self, moved: &[[f64; 2]]) -> Self {
+        let to = |time: f64| {
+            let pair = moved.iter().find(|pair| pair[0] == time);
+            pair.map_or(time, |pair| pair[1])
+        };
+        let leg = |leg: &[Stretch]| {
+            let ends = leg.iter().skip(1).map(|next| to(next.start));
+            (leg.iter().zip(ends.chain(std::iter::once(moved[0][1]))))
+                .map(|(stretch, end)| Stretch {
+                    start: to(stretch.start),
+                    h: (end - to(stretch.start)) / stretch.steps as f64,
+                    ends: stretch.ends.map(to),
+                    ..*stretch
+                })
+                .collect()
+        };
+        Self {
+            forward: leg(&self.forward),
+            backward: leg(&self.backward),
+        }
+    }
+
     fn uniform(half: f64, n_steps: usize, n_star: usize) -> Self {
         let h = half / n_steps as f64;
         Self {
@@ -1357,12 +1383,73 @@ impl Legs {
     }
 }
 
+/// `jumps` in the whole half period, where a `reflected` one has them in its
+/// first half alone.
+fn over_the_half(jumps: &[Jump], reflected: bool, half: f64) -> Vec<Jump> {
+    let mut all = jumps.to_vec();
+    if reflected {
+        let image = |jump: &Jump| Jump {
+            at: half - jump.at,
+            before: half - jump.after,
+            after: half - jump.before,
+            ..jump.clone()
+        };
+        all.extend(jumps.iter().filter(|jump| 2.0 * jump.at != half).map(image));
+        all.sort_by(|a, b| a.at.total_cmp(&b.at));
+    }
+    all
+}
+
+/// The times on both sides of `jump` on a path beside the one it was found on,
+/// or `None` where there is none within `most`. `sides` are the curvatures before
+/// and after it, and `curvature` is that of the other path.
+fn jump_beside(
+    jump: &Jump,
+    sides: &[Vec<f64>; 2],
+    curvature: &mut dyn FnMut(f64) -> Result<Vec<f64>, SiError>,
+    most: f64,
+    half: f64,
+) -> Result<Option<[f64; 2]>, SiError> {
+    /// First distance to look at, in distances between the two sides.
+    const FIRST: f64 = 4.0;
+    /// The next distance over the one before.
+    const FURTHER: f64 = 8.0;
+    /// Share of the distance down to which the place is halved.
+    const CLOSE: f64 = 1e-3;
+    let mut after = |tau: f64| -> Result<bool, SiError> {
+        let value = curvature(tau)?;
+        let [before, after] = [0, 1].map(|side| norm(&difference(&value, &sides[side])));
+        Ok(after < before)
+    };
+    let mut reach = FIRST * (jump.after - jump.before);
+    let (mut low, mut high) = loop {
+        let (low, high) = ((jump.at - reach).max(0.0), (jump.at + reach).min(half));
+        if !after(low)? && after(high)? {
+            break (low, high);
+        }
+        reach *= FURTHER;
+        if reach > most {
+            return Ok(None);
+        }
+    };
+    let least = CLOSE * (high - low);
+    while high - low > least {
+        let middle = 0.5 * (low + high);
+        if after(middle)? {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    Ok(Some([low, high]))
+}
+
 /// Panels of the coarsest level in the shortest stretch.
 const FEWEST_PANELS: usize = 2;
 
 /// A place in the half period where the curvature jumps.
 #[derive(Debug, Clone)]
-struct Jump {
+pub(crate) struct Jump {
     at: f64,
     /// The surface is read here for the side of the smaller times.
     before: f64,
@@ -4628,6 +4715,7 @@ where
                 + problem.removed as f64 * problem.beta.ln();
             return Ok(SectorDet {
                 raw,
+                jumps: Vec::new(),
                 bar: 0.5 * gap,
                 continuum_estimate: 0.5 * gap,
                 step_estimate: 0.5 * gap,
@@ -9077,6 +9165,11 @@ where
             None
         };
         Ok(Some(SectorDet {
+            jumps: over_the_half(
+                table.jumps,
+                self.quarter_reflection.is_some(),
+                0.5 * problem.beta,
+            ),
             raw: -0.5 * (problem.masses.len() as f64 * 4.0_f64.ln() + level.extrapolant)
                 + problem.removed as f64 * problem.beta.ln(),
             bar: summed_sector_bar(bar, level.column_bar)?,
@@ -9431,6 +9524,7 @@ pub(crate) fn sector_ratio_change<X, Y, P>(
     pes: &mut P,
     panels: usize,
     options: SectorOptions,
+    jumps: &[Jump],
 ) -> Result<(f64, u64), SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
@@ -9438,9 +9532,14 @@ where
     P: Pes,
 {
     let mut products = 0;
+    let legs = legs_beside(from, to, pes, panels, options, jumps, &mut products)?;
+    let [here_on, there_on] = match &legs {
+        Some([here, there]) => [Some(here), Some(there)],
+        None => [None, None],
+    };
     let mut change = |options| -> Result<f64, SiError> {
-        let there = log_det_on_one_grid(to, pes, panels, options, &mut products)?;
-        let here = log_det_on_one_grid(from, pes, panels, options, &mut products)?;
+        let there = log_det_on_one_grid(to, pes, panels, options, there_on, &mut products)?;
+        let here = log_det_on_one_grid(from, pes, panels, options, here_on, &mut products)?;
         Ok(-0.5 * precise(there - here))
     };
     let change = match change(options) {
@@ -9450,13 +9549,75 @@ where
     Ok((change, products))
 }
 
+/// The grids of [`sector_ratio_change`] where the curvature jumps at `jumps` on
+/// the path `from`, or `None` where it jumps on no path or not on both.
+///
+/// A jump is at another time on the path `to`. That changes the determinant in
+/// first order, and a grid that is the same for both paths does not see it with
+/// any number of steps.
+fn legs_beside<X, Y, P>(
+    from: &SectorProblem<'_, X>,
+    to: &SectorProblem<'_, Y>,
+    pes: &mut P,
+    panels: usize,
+    options: SectorOptions,
+    jumps: &[Jump],
+    products: &mut u64,
+) -> Result<Option<[Legs; 2]>, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    Y: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    let half = 0.5 * from.beta;
+    let mut sides = Vec::with_capacity(jumps.len());
+    if !jumps.is_empty() {
+        let mut prop = open_propagator(from, pes, options, None)?;
+        for jump in jumps {
+            sides.push([
+                prop.curvature_at(jump.before)?,
+                prop.curvature_at(jump.after)?,
+            ]);
+        }
+        *products += prop.products;
+    }
+    let mut kept = Vec::with_capacity(jumps.len());
+    // The zero modes are those at the match, so a jump there does not move it.
+    let mut moved = vec![[from.tau_star, to.tau_star]];
+    if !jumps.is_empty() {
+        let mut prop = open_propagator(to, pes, options, None)?;
+        for (jump, sides) in jumps.iter().zip(&sides) {
+            let most = half / panels as f64;
+            let there = jump_beside(jump, sides, &mut |tau| prop.curvature_at(tau), most, half)?;
+            let Some([low, high]) = there else {
+                continue;
+            };
+            let at = 0.5 * (low + high);
+            moved.extend([
+                [jump.at, at],
+                [jump.before, (low - (jump.at - jump.before)).max(0.0)],
+                [jump.after, (high + (jump.after - jump.at)).min(half)],
+            ]);
+            kept.push(jump.clone());
+        }
+        *products += prop.products;
+    }
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    let here = Legs::split(half, from.tau_star, panels, 1, &kept);
+    let there = here.moved(&moved);
+    Ok(Some([here, there]))
+}
+
 /// `ln(D_B D_C)` on one grid of `panels` steps a half period, with the error
-/// of that step.
+/// of that step, or on `legs`.
 fn log_det_on_one_grid<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
     panels: usize,
     options: SectorOptions,
+    legs: Option<&Legs>,
     products: &mut u64,
 ) -> Result<TwoFloat, SiError>
 where
@@ -9478,15 +9639,21 @@ where
             problem.tau_star
         )));
     }
-    let legs = if on_node {
-        Legs::uniform(half, panels, star)
+    let own;
+    let legs = if let Some(legs) = legs {
+        legs
     } else {
-        Legs::split(half, problem.tau_star, panels, 1, &[])
+        own = if on_node {
+            Legs::uniform(half, panels, star)
+        } else {
+            Legs::split(half, problem.tau_star, panels, 1, &[])
+        };
+        &own
     };
     let mut prop = open_propagator(problem, pes, options, None)?;
-    let odd = sector_log_det(&mut prop, &legs, None);
+    let odd = sector_log_det(&mut prop, legs, None);
     let both = odd.and_then(|odd| {
-        let even = sector_log_det(&mut prop, &legs, odd.state.as_ref())?;
+        let even = sector_log_det(&mut prop, legs, odd.state.as_ref())?;
         Ok(odd.value + even.value)
     });
     *products += prop.products;
@@ -9828,6 +9995,7 @@ where
                         )?);
                     }
                     let mut det = SectorDet {
+                        jumps: over_the_half(&jumps, quarter_reflection.is_some(), half),
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
                             + problem.removed as f64 * problem.beta.ln(),
                         bar: summed_sector_bar(bar.max(defect), levels[level - 1].column_bar)?,
@@ -10062,6 +10230,7 @@ where
             if bar <= tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR) && fell(defect) {
                 let [dirichlet, neumann, kink] = taken.conditions;
                 let det = SectorDet {
+                    jumps: over_the_half(&jumps, quarter_reflection.is_some(), half),
                     raw: -0.5 * (d as f64 * 4.0_f64.ln() + taken.extrapolant)
                         + problem.removed as f64 * problem.beta.ln(),
                     bar: summed_sector_bar(bar, taken.column_bar)?,

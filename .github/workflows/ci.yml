@@ -61,10 +61,26 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: crates/spectral-instanton
+      # rustc takes up to 16 GB for the tests of the library, which is all the
+      # memory of the runner. With one job it still takes more than 12 GB.
+      # Without room for the file the build goes on as before.
+      - name: Add swap
+        run: |
+          df -h /
+          free -m
+          if [ "$(df --output=avail -BG / | tail -n 1 | tr -dc 0-9)" -ge 32 ]; then
+            sudo fallocate -l 16G /swapfile-build
+            sudo chmod 600 /swapfile-build
+            sudo mkswap /swapfile-build
+            sudo swapon /swapfile-build
+          fi
+          swapon --show
       # Release builds: several tests solve orbits and factor matrices that
       # are far too slow without optimisation.
       - name: Build with default features
-        run: cargo build --release --locked --all-targets
+        run: >-
+          /usr/bin/time -f 'largest process: %M KB, time: %E'
+          cargo build --release --locked --all-targets
       - name: Test with default features
         run: cargo test --release --locked --no-fail-fast
 
@@ -92,8 +108,21 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: crates/spectral-instanton
+      # The same swap as in the job above.
+      - name: Add swap
+        run: |
+          df -h /
+          free -m
+          if [ "$(df --output=avail -BG / | tail -n 1 | tr -dc 0-9)" -ge 32 ]; then
+            sudo fallocate -l 16G /swapfile-build
+            sudo chmod 600 /swapfile-build
+            sudo mkswap /swapfile-build
+            sudo swapon /swapfile-build
+          fi
+          swapon --show
       - name: Test with the surface
         run: >-
+          /usr/bin/time -f 'largest process: %M KB, time: %E'
           cargo test --release --locked --no-fail-fast --features cbe-surface
           --lib --test prefactor_tail_mesh --test parity --
           orbit_response:: hill orbit:: galerkin:: cbe:: bend:: doublewell::

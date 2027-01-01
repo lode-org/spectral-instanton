@@ -8756,8 +8756,8 @@ impl Pes for CountedPes<'_> {
         widths: &[f64],
     ) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError> {
         let found = self.inner.force_differences(x, v, widths);
-        if !matches!(found, Ok(None)) {
-            self.counter.add(2 * widths.len(), 1);
+        if let Some(forces) = crate::pes::forces_of_differences(&found, widths.len()) {
+            self.counter.add(forces, 1);
         }
         found
     }

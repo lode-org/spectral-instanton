@@ -145,6 +145,20 @@ pub struct ForceDifference {
     pub misfit: f64,
 }
 
+/// Forces that [`Pes::force_differences`] took for what it `found`, where `asked` were asked
+/// for: two for each difference, and none for those that reach too far. After a failure it is
+/// the most that it can have taken. `None` where the surface has no such differences.
+pub(crate) fn forces_of_differences(
+    found: &Result<Option<Vec<ForceDifference>>, SiError>,
+    asked: usize,
+) -> Option<usize> {
+    match found {
+        Ok(None) => None,
+        Ok(Some(found)) => Some(2 * found.len()),
+        Err(_) => Some(2 * asked),
+    }
+}
+
 /// Python `pes(xs, deriv)` with `xs` of shape `(n_geom, n_dof)` and `deriv` in {0, 1, 2}.
 ///
 /// A thread-local surface plugs in here. An rgpot CPMD evaluator and a gpridge
@@ -1142,8 +1156,8 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
         widths: &[f64],
     ) -> Result<Option<Vec<ForceDifference>>, SiError> {
         let found = self.surface.force_differences(x, v, widths);
-        if !matches!(found, Ok(None)) {
-            self.count(2 * widths.len(), 1);
+        if let Some(forces) = forces_of_differences(&found, widths.len()) {
+            self.count(forces, 1);
         }
         found
     }
@@ -2475,5 +2489,54 @@ mod tests {
             let more = noisy.det_bar - quiet.det_bar;
             assert!((more - charged).abs() < 1.0e-12, "{more:e} {charged:e}");
         }
+    }
+
+    /// Differences up to twice the step. Farther ones are left out.
+    struct NearOnly {
+        forces: u64,
+    }
+
+    impl Pes for NearOnly {
+        fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            unreachable!("only differences are asked for")
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+
+        fn force_differences(
+            &mut self,
+            _: &[f64],
+            v: &[f64],
+            widths: &[f64],
+        ) -> Result<Option<Vec<ForceDifference>>, SiError> {
+            let near = widths.iter().take_while(|width| **width <= 2.0).count();
+            self.forces += 2 * near as u64;
+            let one = ForceDifference {
+                product: v.to_vec(),
+                misfit: 0.0,
+            };
+            Ok(Some(vec![one; near]))
+        }
+    }
+
+    #[test]
+    fn a_difference_that_reaches_too_far_counts_no_forces() {
+        let mut surface = NearOnly { forces: 0 };
+        let mut tally = CallTally::new(&mut surface);
+        let mut nodes = crate::node_hessians::NodeHessians::new(&mut tally, false, true);
+        let mut counted = crate::cold::CountedPes::new(&mut nodes);
+        for (widths, left) in [(&[1.0, 2.0, 4.0][..], 2), (&[8.0], 0), (&[1.0], 1)] {
+            let found = counted.force_differences(&[0.0], &[1.0], widths);
+            assert_eq!(found.expect("differences").expect("some").len(), left);
+        }
+        assert_eq!(counted.counter.gradient, 6);
+        assert_eq!(nodes.gradients, 6);
+        assert_eq!((tally.gradients, tally.geometries), (6, 6));
+        assert_eq!(surface.forces, 6);
+        let failed = Err(SiError::runtime("no convergence"));
+        assert_eq!(forces_of_differences(&failed, 3), Some(6));
+        assert_eq!(forces_of_differences(&Ok(None), 3), None);
     }
 }

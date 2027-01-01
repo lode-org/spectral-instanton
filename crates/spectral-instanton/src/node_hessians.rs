@@ -1433,8 +1433,8 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
         widths: &[f64],
     ) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError> {
         let found = self.surface.force_differences(x, v, widths);
-        if !matches!(found, Ok(None)) {
-            self.gradients += 2 * widths.len() as u64;
+        if let Some(forces) = crate::pes::forces_of_differences(&found, widths.len()) {
+            self.gradients += forces as u64;
         }
         found
     }

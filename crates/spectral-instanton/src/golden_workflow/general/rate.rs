@@ -15,6 +15,7 @@ use rayon::prelude::*;
 use super::quadratic::{Coordinate, Frame, Surfaces};
 use super::reference::{Effort, Pairs, Reference, Start};
 use super::returns::{later, Later, MOST_CHANGE, MOST_TIMES, TIME_STEP, WINDOW_END};
+use super::returns::{SPACING, WIDE_SPACING};
 use super::ring::{Paths, FEW};
 use super::sampler::{seeded, Sampler, Share, Walkers};
 use crate::error::SiError;
@@ -34,6 +35,8 @@ const GOAL: f64 = 0.03;
 const TOO_NOISY: f64 = 0.15;
 /// Part of the integral after the last node that is not worth another one.
 const NO_REST: f64 = 0.1 * GOAL;
+/// Least error of the grid for the molecule that comes back. Two grids can agree by chance.
+const LEAST_GRID: f64 = 0.002;
 const TRIES: u64 = 4;
 /// From one deviation to 19 in 20, for a deviation from few samples.
 const COVER: f64 = 2.36;
@@ -69,6 +72,10 @@ pub(super) struct Rate {
     pub degree: f64,
     pub beads: f64,
     pub returns: f64,
+    /// What a grid with wider steps changes in `returns`.
+    pub grid: f64,
+    /// The part of `error` that falls with the number of walkers.
+    pub noise: f64,
     /// Whether `log` depends on the window of energies.
     pub needs_window: bool,
     /// Share of the thermal time on the product, for each crossing.
@@ -120,6 +127,8 @@ struct Run<'a, S> {
     wells: Vec<Reference>,
     curves: Vec<Curve>,
     returns: Later,
+    /// What a grid with wider steps changes in the size of `returns`.
+    grid: f64,
 }
 
 /// Which parts of the samples count, and with which window.
@@ -190,14 +199,17 @@ impl<S: Surfaces> Problem<'_, S> {
         let late = mean(|value| -(-value.late.min(MOST_CHANGE)).ln_1p());
         let on_grid = 0.5 * (first.0.returns.size + second.0.returns.size);
         let returns = on_grid.max(late);
+        let grid = 0.5 * (first.0.grid + second.0.grid);
         let [half, _, twice] = first.0.returns.changes;
         let windows = mean(|value| value.windows[0] - value.windows[1]);
         Ok(Rate {
             log: mean(|value| value.log),
-            error: COVER * statistical.max(references) + degree + beads + returns,
+            error: COVER * statistical.max(references) + degree + beads + returns + grid,
             degree,
             beads,
             returns,
+            grid,
+            noise: COVER * statistical,
             needs_window: (half - twice).abs() > DEPENDS || windows.abs() > DEPENDS,
             shares: first
                 .0
@@ -231,22 +243,22 @@ impl<'a, S: Surfaces> Run<'a, S> {
         let wells = start(problem.wells, false, of_wells).references(REFERENCE, of(2))?;
         let mut curves = Vec::with_capacity(crossings.len());
         let mut returns: Option<Later> = None;
+        let mut grid = LEAST_GRID;
         for (pair, structure) in crossings.iter().zip(problem.crossings) {
             if !pair.crosses(problem.beta) {
                 return Err(none_with(
                     pair,
-                    "the time on the product is not between zero and the thermal time. The crossing \
-                     is inverted, or it is next to a minimum",
+                    "the time on the product is not between zero and the thermal time, so the \
+                     crossing is inverted or next to a minimum",
                 ));
             }
             curves.push(Curve::of(pair, problem.window)?);
-            let here = later(
-                problem.frame,
-                problem.surfaces,
-                pair,
-                structure,
-                problem.window,
-            )?;
+            let on_grid = |spacing: f64| {
+                let (frame, surfaces) = (problem.frame, problem.surfaces);
+                later(frame, surfaces, pair, structure, problem.window, spacing)
+            };
+            let here = on_grid(SPACING)?;
+            grid = grid.max((on_grid(WIDE_SPACING)?.size - here.size).abs());
             if returns.is_none_or(|returns| here.size > returns.size) {
                 returns = Some(here);
             }
@@ -258,6 +270,7 @@ impl<'a, S: Surfaces> Run<'a, S> {
             wells,
             curves,
             returns: returns.ok_or_else(|| none("there is no crossing"))?,
+            grid,
         })
     }
 
@@ -763,8 +776,8 @@ fn none_with(pair: &Reference, what: &str) -> SiError {
         return none(what);
     }
     none(
-        "no pair of quadratic surfaces was found whose paths go where those of the molecule go. \
-         Fewer than one in a thousand of them would count",
+        "no pair of quadratic surfaces was found whose paths go where those of the molecule go: \
+         fewer than one in a thousand of them would count",
     )
 }
 

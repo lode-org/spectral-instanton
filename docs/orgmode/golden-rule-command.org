@@ -1676,7 +1676,7 @@ It is not good for these:
 - *A coupling that is zero near the crossing and changes its sign there.* The two sides take away from each other, and the correlation function decays slowly. The rate has a large error then, often between 0.4 and 1 in $\ln k$.
 - *Two states whose difference hardly changes near the minimum,* as in a molecule with two equal ends where it is largest in the middle. The correlation function turns many times before it is gone, and the error can be larger than 1 in $\ln k$.
 - *A product that holds the molecule with few levels.* See [[*The window of energies][below]].
-- *A molecule that comes back to the crossing.* The paths seldom reach the time when it is back. What lies after them is a part of the error, and this part can be as large as a factor of 100. Such a rate is of little use. The part comes from wave functions on a grid in two directions at the crossing, with any number of atoms. It is often much too wide, for three atoms and for four, because the grid is coarse where the product has fallen far. It also changes with =seed=.
+- *A molecule that comes back to the crossing.* The paths seldom reach the time when it is back. What lies after them is a part of the error, and this part can be as large as a factor of 100. Such a rate is of little use. The part comes from waves on a grid in two directions at the crossing, with any number of atoms. A molecule with more directions comes back less often than in two, so the part is an upper end.
 - *Surfaces that are hard to learn.* This happens with four atoms when a group turns nearly freely. The row then has no rate, and =refusal= says that the surfaces do not settle. More =engine_calls= seldom help there.
 - *Surfaces that are far from every quadratic pair.* The paths start from such a pair, and only some of them may go where those of the molecule go. When fewer than one in a thousand of them would count, =refusal= says that no pair was found.
 - *A minimum that changes into its mirror image while the molecule waits.* The equal crossings are counted for a molecule that stays in its well, see [[*Equivalent crossings][there]].
@@ -1700,6 +1700,7 @@ A molecule whose product has sharp levels has no golden-rule rate in the strict 
 | =curve=    | What the spline through every other time changes.                                                         |
 | =points=   | What fewer points on each path change.                                                                   |
 | =returns=  | How much the times after the last paths can take away, or a molecule that comes back, whichever is larger. It is an upper end, because the phase is not known. |
+| =grid=     | What a coarser grid changes in the molecule that comes back. The step of the grid follows from the largest kinetic energy that the waves have on it. At least 0.002. |
 | =surfaces= | The larger change of $\ln k$ in the last two rounds of learning, or the deviation in $k_B T$ that a surface expects of its own energies where the paths go. At least 0.04. |
 
 A weak coupling is assumed as for every rate of this command, and nothing about it is in the error.
@@ -1720,6 +1721,7 @@ Three atoms take about 90 to 210 calls for the first temperature, and four atoms
 | =status=                | =approximate= or =refused=.                                                                          |
 | =ln_rate_error=         | [[*The error][The error above]].                                                                     |
 | =errors=                | Its parts.                                                                                           |
+| =noise=                 | What the random numbers alone make of =errors.paths=. It falls with the square root of the time that the paths take: a quarter of the time doubles it. |
 | =product_time_fraction= | Share of $\beta\hbar$ that the paths spend on the product.                                           |
 | =equivalent_crossings=  | Number of [[*Equivalent crossings][equal crossings]] for each well. The rate has it as a factor. Atoms of one element are only equal when the engine gives the same energies after they trade places, which takes four calls for each pair. |
 

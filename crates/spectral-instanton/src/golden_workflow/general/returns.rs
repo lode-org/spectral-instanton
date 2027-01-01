@@ -2,17 +2,16 @@
 //!
 //! The paths do not reach the times when a molecule comes back, and a quadratic pair does not
 //! show all of these returns. Here the
-//! correlation function is computed from levels on a grid in two directions: that of the two
+//! correlation function is computed from waves on a grid in two directions: that of the two
 //! forces against each other, and that into which they turn it. The other directions have the
 //! function of the quadratic pair. The parts have no reliable phase, so they are an error.
-
-use std::f64::consts::PI;
 
 use faer::{c64, Col, Mat, Side};
 
 use super::quadratic::{failed, Expansion, Frame, Quadratic, Surfaces};
 use super::reference::Reference;
 use super::ring::Shape;
+use super::waves::{correlation, Decay, Region, Until};
 use crate::error::SiError;
 
 /// Step of the time, over the width of the decay.
@@ -21,9 +20,10 @@ pub(super) const TIME_STEP: f64 = 0.12;
 pub(super) const WINDOW_END: f64 = 3.6;
 /// Most steps of the time.
 pub(super) const MOST_TIMES: usize = 1500;
-/// Most points of the grid.
-const MOST_POINTS: usize = 1400;
-const MOST_ON_LINE: usize = 800;
+/// Step of the grid over the longest one that holds the fastest wave. The one with wide steps
+/// shows what the grid changes.
+pub(super) const SPACING: f64 = 0.75;
+pub(super) const WIDE_SPACING: f64 = 0.95;
 /// Least part of the curvature that turns the forces, for a second direction.
 const TURNING: f64 = 3e-3;
 /// Largest part of an integral that can be taken away from it in an error.
@@ -40,28 +40,18 @@ pub(super) struct Later {
     pub size: f64,
 }
 
-/// A correlation function over its first value, at times that are `step` apart.
-struct Decay {
-    time: f64,
-    step: f64,
-    values: Vec<c64>,
-}
-
-/// The times after the first decay at the crossing `structure`.
+/// The times after the first decay at the crossing `structure`, on a grid with this spacing.
 pub(super) fn later(
     frame: &Frame,
     surfaces: &impl Surfaces,
     reference: &Reference,
     structure: &[f64],
     window: f64,
+    spacing: f64,
 ) -> Result<Later, SiError> {
     let cut = Cut::at(frame, surfaces, reference, structure, window)?;
     for second in [cut.second.as_ref(), None] {
-        let decay = match second {
-            Some(_) => cut.plane(),
-            None => cut.line(),
-        };
-        let Ok(mut decay) = decay else {
+        let Ok(mut decay) = cut.decay(second.is_some(), spacing) else {
             continue;
         };
         let across = across(reference, &cut.point, &cut.along, second, &decay)?;
@@ -72,7 +62,7 @@ pub(super) fn later(
         if let [Some(half), Some(one), Some(two)] = changes {
             return Ok(Later {
                 changes: [half, one, two],
-                size: size(&decay.values, decay.step, window),
+                size: size(&decay, window),
             });
         }
     }
@@ -190,11 +180,24 @@ impl Grid {
         let column = |j: usize| (0..rows).any(|i| holds(i * columns + j));
         [row(0), row(rows - 1), column(0), column(columns - 1)]
     }
-}
 
-fn steps([from, to]: [f64; 2], step: f64) -> Vec<f64> {
-    let count = ((to - from) / step - 1e-9).ceil() as usize + 1;
-    (0..count).map(|k| from + k as f64 * step).collect()
+    /// Ends of the smallest grid with all points that `holds` takes, and two steps more.
+    fn ends(&self, holds: impl Fn(usize) -> bool) -> [[f64; 2]; 2] {
+        let columns = self.z.len();
+        let mut ends = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
+        for k in (0..self.energies[0].len()).filter(|k| holds(*k)) {
+            for (end, at) in ends
+                .iter_mut()
+                .zip([self.x[k / columns], self.z[k % columns]])
+            {
+                *end = [end[0].min(at), end[1].max(at)];
+            }
+        }
+        let more = 2.0 * (self.x[1] - self.x[0]);
+        let [x, z] = ends;
+        let z_more = if columns > 1 { more } else { 0.0 };
+        [[x[0] - more, x[1] + more], [z[0] - z_more, z[1] + z_more]]
+    }
 }
 
 fn least(values: impl Iterator<Item = f64>) -> f64 {
@@ -254,7 +257,7 @@ impl<'a, S: Surfaces> Cut<'a, S> {
 
     /// A grid with wide steps that holds the reactant and the way of the product within the
     /// window.
-    fn coarse(&self) -> Coarse {
+    fn coarse(&self, second: bool) -> Coarse {
         let heat = 1.0 / self.beta;
         let hop = self.on_line(vec![0.0]).energies[0][0];
         let top = hop + 16.0 * heat + 0.008;
@@ -263,9 +266,10 @@ impl<'a, S: Surfaces> Cut<'a, S> {
             let side = |low: i32, high: i32| -> Vec<f64> {
                 (-low..=high).map(|k| f64::from(k) * step).collect()
             };
-            let z = match self.second {
-                Some(_) => side(reach[2], reach[3]),
-                None => vec![0.0],
+            let z = if second {
+                side(reach[2], reach[3])
+            } else {
+                vec![0.0]
             };
             (side(reach[0], reach[1]), z)
         };
@@ -274,7 +278,7 @@ impl<'a, S: Surfaces> Cut<'a, S> {
             let (x, z) = sides(reach);
             let grid = self.grid(x, z);
             let mut low = grid.holds_at_edges(|k| grid.energies[0][k] < top);
-            if self.second.is_none() {
+            if !second {
                 (low[2], low[3]) = (false, false);
             }
             if low == [false; 4] {
@@ -297,7 +301,7 @@ impl<'a, S: Surfaces> Cut<'a, S> {
     }
 
     fn low_places(&self) -> [Vec<f64>; 2] {
-        let coarse = self.coarse();
+        let coarse = self.coarse(self.second.is_some());
         let grid = &coarse.grid;
         let (rows, columns) = (grid.x.len(), grid.z.len());
         [0, 1].map(|state| {
@@ -328,338 +332,35 @@ impl<'a, S: Surfaces> Cut<'a, S> {
         })
     }
 
-    fn plane(&self) -> Result<Decay, SiError> {
-        let heat = 1.0 / self.beta;
-        let coarse = self.coarse();
-        let (hop, top, open) = (coarse.hop, coarse.top, coarse.open);
-        let grid = coarse.grid;
-        let ends = [&grid.x, &grid.z].map(|side| [side[0], side[side.len() - 1]]);
+    /// The function in the first direction, or in both.
+    fn decay(&self, second: bool, spacing: f64) -> Result<Decay, SiError> {
+        let coarse = self.coarse(second);
+        let grid = &coarse.grid;
         let [reactant, product] = &grid.energies;
-        let near = reactant.iter().zip(product).filter(|(r, _)| **r < top);
-        let low = least(near.map(|(r, p)| r.min(*p)));
-
-        let widest = PI / (2.0 * (hop + 9.0 * heat + 0.004 - low)).sqrt();
-        let mut step = 0.5 * widest;
-        let (grid, mut taken) = loop {
-            let grid = self.grid(steps(ends[0], step), steps(ends[1], step));
-            let [reactant, product] = &grid.energies;
-            let taken: Vec<bool> = reactant
-                .iter()
-                .zip(product)
-                .map(|(r, p)| *r < top || *p < open)
-                .collect();
-            let count = taken.iter().filter(|taken| **taken).count();
-            if count <= MOST_POINTS || step > widest {
-                break (grid, taken);
-            }
-            step *= (count as f64 / MOST_POINTS as f64).powf(0.25).max(1.02);
+        let of_reactant = |k: usize| reactant[k] < coarse.top;
+        let counts = |k: usize| of_reactant(k) || product[k] < coarse.open;
+        let all = 0..reactant.len();
+        let low = all
+            .filter(|k| counts(*k))
+            .map(|k| reactant[k].min(product[k]));
+        let region = Region {
+            energies: &|x, z| self.grid(x.to_vec(), z.to_vec()).energies,
+            own: grid.ends(of_reactant),
+            ends: grid.ends(counts),
+            hop: coarse.hop,
+            low: least(low),
+            top: coarse.top,
+            beta: self.beta,
+            start: self.start,
         };
-        let columns = grid.z.len();
-        let place = |k: usize| (grid.x[k / columns], grid.z[k % columns]);
-        let [reactant, product] = &grid.energies;
-        if taken.iter().filter(|taken| **taken).count() > MOST_POINTS {
-            // The reactant stays whole, and the product loses what is farthest away.
-            let away = |k: usize| {
-                let (x, z) = place(k);
-                if reactant[k] < top {
-                    0.0
-                } else {
-                    x * x + z * z
-                }
-            };
-            let mut order: Vec<usize> = (0..taken.len()).filter(|k| taken[*k]).collect();
-            order.sort_by(|a, b| away(*a).total_cmp(&away(*b)));
-            for k in &order[MOST_POINTS..] {
-                taken[*k] = false;
-            }
-        }
-
-        // The product goes on where a low point has a low neighbour that is not on the grid.
-        let goes_on = |i: i64, j: i64| {
-            let inside = (0..grid.x.len() as i64).contains(&i) && (0..columns as i64).contains(&j);
-            let k = (i * columns as i64 + j) as usize;
-            !inside || (product[k] < open && !taken[k])
+        let until = Until {
+            step: TIME_STEP,
+            most: MOST_TIMES,
+            window: self.window,
+            end: WINDOW_END,
         };
-        let points: Vec<usize> = (0..taken.len()).filter(|k| taken[*k]).collect();
-        let rim: Vec<(f64, f64)> = points
-            .iter()
-            .filter(|k| {
-                let (i, j) = ((**k / columns) as i64, (**k % columns) as i64);
-                let around = [(i - 1, j), (i + 1, j), (i, j - 1), (i, j + 1)];
-                product[**k] < hop + 5.0 * heat && around.iter().any(|(i, j)| goes_on(*i, *j))
-            })
-            .map(|k| place(*k))
-            .collect();
-        let extent = |of: &dyn Fn(usize) -> f64| {
-            let most = points.iter().map(|k| of(*k)).fold(f64::MIN, f64::max);
-            most - least(points.iter().map(|k| of(*k)))
-        };
-        let width = extent(&|k| place(k).0).max(extent(&|k| place(k).1));
-        let width = (5.0 * step).max(0.12 * width);
-        let loss: Vec<f64> = points
-            .iter()
-            .map(|k| {
-                let (x, z) = place(*k);
-                let apart = least(rim.iter().map(|(a, b)| (x - a).hypot(z - b)));
-                if reactant[*k] < hop + 3.0 * heat {
-                    0.0
-                } else {
-                    (1.0 - apart / width).max(0.0).powi(2)
-                }
-            })
-            .collect();
-        let speed = (2.0 * (hop - low).max(heat)).sqrt();
-        let loss: Vec<f64> = loss.iter().map(|part| 3.0 * speed / width * part).collect();
-        let motion = Mat::from_fn(points.len(), points.len(), |a, b| {
-            let (i, j) = (points[a] / columns, points[a] % columns);
-            let (k, l) = (points[b] / columns, points[b] % columns);
-            let along = if j == l { kinetic(i, k, step) } else { 0.0 };
-            along + if i == k { kinetic(j, l, step) } else { 0.0 }
-        });
-        let of = |energies: &[f64]| -> Vec<f64> { points.iter().map(|k| energies[*k]).collect() };
-        let levels = Levels::of(
-            &motion,
-            [of(reactant), of(product)],
-            &loss,
-            hop,
-            top + 20.0 * heat,
-            self.beta,
-        )?;
-        self.decay(&levels)
+        correlation(&region, spacing, until)
     }
-
-    fn line(&self) -> Result<Decay, SiError> {
-        const COUNT: usize = 899;
-        let heat = 1.0 / self.beta;
-        let hop = self.on_line(vec![0.0]).energies[0][0];
-        let top = hop + 32.0 * heat;
-        let step = 0.05 / (hop.max(0.0) + heat).sqrt();
-        let mut ends = [0.0; 2];
-        let mut own = [0.0; 2];
-        for (side, sign) in [-1.0, 1.0].into_iter().enumerate() {
-            let x = (1..=COUNT).map(|k| sign * k as f64 * step).collect();
-            let [reactant, product] = self.on_line(x).energies;
-            let above = |energies: &[f64], from: usize| {
-                let first = energies[from..].iter().position(|energy| *energy > top);
-                first.map_or(COUNT - 1, |k| from + k)
-            };
-            let stops = above(&reactant, 0);
-            let ends_at = above(&product, stops);
-            let low = least(product[..=ends_at].iter().copied());
-            let far = (2.0 * (hop + 5.0 * heat - low).max(heat)).sqrt() * WINDOW_END * 1.2;
-            let far = ((far / self.window / step) as usize + 1).max(stops);
-            ends[side] = (ends_at.min(far) + 1) as f64 * step;
-            own[side] = (stops + 1) as f64 * step;
-        }
-        let even = |ends: [f64; 2], count: usize| -> Vec<f64> {
-            let step = (ends[0] + ends[1]) / (count - 1) as f64;
-            (0..count).map(|k| k as f64 * step - ends[0]).collect()
-        };
-        let rough = self.on_line(even(ends, 600));
-        let low = least(rough.energies.iter().flatten().copied());
-        let step = 0.62 * PI / (2.0 * (hop + 12.0 * heat - low)).sqrt();
-        let count = ((ends[0] + ends[1]) / step) as usize + 1;
-        if count > MOST_ON_LINE {
-            let more = ends[0] - own[0] + ends[1] - own[1];
-            let room = MOST_ON_LINE as f64 * step - own[0] - own[1];
-            let share = (room / more.max(1e-9)).clamp(0.0, 1.0);
-            ends = [0, 1].map(|side| own[side] + share * (ends[side] - own[side]));
-        }
-        let count = count.clamp(120, MOST_ON_LINE);
-        let grid = self.on_line(even(ends, count));
-        let step = grid.x[1] - grid.x[0];
-        let [reactant, product] = grid.energies;
-        let edge = [product[0], product[count - 1]].map(|energy| energy < hop + 5.0 * heat);
-        let edge = edge.map(|open| f64::from(u8::from(open)));
-        let speed = (2.0 * (hop - least(product.iter().copied())).max(heat)).sqrt();
-        let width = 0.15 * count as f64 * step;
-        let loss: Vec<f64> = (0..count)
-            .map(|k| {
-                let at = k as f64 / (count - 1) as f64;
-                let part = (0.15 - at).max(0.0) * edge[0] + (at - 0.85).max(0.0) * edge[1];
-                if reactant[k] < hop + 3.0 * heat {
-                    0.0
-                } else {
-                    3.0 * speed / width * (part / 0.15).powi(2)
-                }
-            })
-            .collect();
-        let motion = Mat::from_fn(count, count, |i, j| kinetic(i, j, step));
-        let top = top + 20.0 * heat;
-        let levels = Levels::of(&motion, [reactant, product], &loss, hop, top, self.beta)?;
-        self.decay(&levels)
-    }
-
-    /// The function from its smallest value next to the start on.
-    fn decay(&self, levels: &Levels) -> Result<Decay, SiError> {
-        // The function at a complex time is never larger than at the real one. Overlaps below
-        // the rounding of the levels break that, and are left out until it holds.
-        for noise in [0.0, 1e-16, 1e-14, 1e-12, 1e-10, 1e-8] {
-            let shares = Mat::from_fn(levels.shares.nrows(), levels.shares.ncols(), |i, j| {
-                let share = levels.shares[(i, j)];
-                if share.norm() < noise {
-                    c64::new(0.0, 0.0)
-                } else {
-                    share
-                }
-            });
-            let value = |time: c64| levels.value(&shares, time, self.beta);
-            let log = |time: f64| value(c64::new(time, 0.0)).norm().max(1e-300).ln();
-            let time = smallest(log, self.start, 0.15 * self.beta);
-            let apart = 0.02 * self.beta;
-            let bend = log(time - apart) + log(time + apart) - 2.0 * log(time);
-            let width = (bend / (apart * apart)).max(1e-12).sqrt();
-            let step = TIME_STEP / width;
-            let end = 2.0 * WINDOW_END / self.window / step;
-            let count = end.min(MOST_TIMES as f64) as usize + 2;
-            let mut values: Vec<c64> = (0..count)
-                .map(|k| value(c64::new(time, k as f64 * step)))
-                .collect();
-            let first = values[0].re;
-            for value in &mut values {
-                *value /= first;
-            }
-            let largest = values.iter().map(|value| value.norm()).fold(0.0, f64::max);
-            if largest < 1.03 && values[0].im.abs() < 0.1 {
-                return Ok(Decay { time, step, values });
-            }
-        }
-        Err(failed("the correlation function on a grid"))
-    }
-}
-
-/// Kinetic energy between two points of an even grid, for the mass one.
-fn kinetic(i: usize, j: usize, step: f64) -> f64 {
-    let apart = i.abs_diff(j);
-    let part = if apart == 0 {
-        PI * PI / 3.0
-    } else {
-        let sign = if apart.is_multiple_of(2) { 2.0 } else { -2.0 };
-        sign / (apart * apart) as f64
-    };
-    part / (2.0 * step * step)
-}
-
-/// Levels of both states, and the squares of their overlaps.
-struct Levels {
-    reactant: Vec<f64>,
-    product: Vec<c64>,
-    shares: Mat<c64>,
-}
-
-impl Levels {
-    fn of(
-        motion: &Mat<f64>,
-        [reactant, product]: [Vec<f64>; 2],
-        loss: &[f64],
-        hop: f64,
-        top: f64,
-        beta: f64,
-    ) -> Result<Self, SiError> {
-        let count = motion.nrows();
-        let solved = |energies: &[f64]| {
-            let mut matrix = motion.clone();
-            for (k, energy) in energies.iter().enumerate() {
-                matrix[(k, k)] += energy.min(top);
-            }
-            let eigen = matrix.self_adjoint_eigen(Side::Lower);
-            eigen.map_err(|_| failed("the levels on a grid"))
-        };
-        let own = solved(&reactant)?;
-        let lowest = own.S()[0];
-        let kept = (0..count)
-            .take_while(|k| (own.S()[*k] - lowest) * beta < 40.0)
-            .count();
-        let own_states = own.U().subcols(0, kept);
-
-        let other = solved(&product)?;
-        let largest = loss.iter().copied().fold(0.0, f64::max);
-        // The states far above do not mix with those that count.
-        let enough = hop + 60.0 / beta + 6.0 * largest;
-        let low = (0..count)
-            .take_while(|k| other.S()[*k] < enough)
-            .count()
-            .max(1);
-        let states = other.U().subcols(0, low);
-        let overlaps = own_states.transpose() * states;
-        let highest = hop + 25.0 / beta;
-        let reactant = (0..kept).map(|k| own.S()[k]).collect();
-        if largest == 0.0 {
-            let low = (0..low).take_while(|k| other.S()[*k] < highest).count();
-            return Ok(Self {
-                reactant,
-                product: (0..low).map(|k| c64::new(other.S()[k], 0.0)).collect(),
-                shares: Mat::from_fn(kept, low, |i, j| {
-                    c64::new(overlaps[(i, j)] * overlaps[(i, j)], 0.0)
-                }),
-            });
-        }
-        let lossy = Mat::from_fn(count, low, |i, j| loss[i] * states[(i, j)]);
-        let lossy = states.transpose() * lossy;
-        let matrix = Mat::from_fn(low, low, |i, j| {
-            let level = if i == j { other.S()[i] } else { 0.0 };
-            c64::new(level, -lossy[(i, j)])
-        });
-        let eigen = matrix
-            .eigen()
-            .map_err(|_| failed("the levels on a grid with an open end"))?;
-        let kept_product: Vec<usize> = (0..low).filter(|k| eigen.S()[*k].re < highest).collect();
-        let modes = Mat::from_fn(low, kept_product.len(), |i, j| {
-            eigen.U()[(i, kept_product[j])]
-        });
-        let overlaps = Mat::from_fn(kept, low, |i, j| c64::new(overlaps[(i, j)], 0.0)) * &modes;
-        let sizes: Vec<c64> = modes
-            .col_iter()
-            .map(|mode| {
-                mode.iter()
-                    .fold(c64::new(0.0, 0.0), |sum, part| sum + part * part)
-            })
-            .collect();
-        Ok(Self {
-            reactant,
-            product: kept_product.iter().map(|k| eigen.S()[*k]).collect(),
-            shares: Mat::from_fn(kept, kept_product.len(), |i, j| {
-                overlaps[(i, j)] * overlaps[(i, j)] / sizes[j]
-            }),
-        })
-    }
-
-    fn value(&self, shares: &Mat<c64>, time: c64, beta: f64) -> c64 {
-        let lowest = self.reactant[0];
-        let left: Vec<c64> = self
-            .reactant
-            .iter()
-            .map(|level| ((time - beta) * (level - lowest)).exp())
-            .collect();
-        let mut sum = c64::new(0.0, 0.0);
-        for (level, column) in self.product.iter().zip(shares.col_iter()) {
-            let parts = column.iter().zip(&left).map(|(share, left)| share * left);
-            let part = parts.fold(c64::new(0.0, 0.0), |sum, part| sum + part);
-            sum += part * (-time * (level - lowest)).exp();
-        }
-        sum
-    }
-}
-
-/// Where a function that bends up is smallest, within `reach` of `start`.
-fn smallest(value: impl Fn(f64) -> f64, start: f64, reach: f64) -> f64 {
-    let points: Vec<f64> = (0..41)
-        .map(|k| start + reach * (f64::from(k) / 20.0 - 1.0))
-        .collect();
-    let values: Vec<f64> = points.iter().map(|time| value(*time)).collect();
-    let at = (0..41)
-        .min_by(|a, b| values[*a].total_cmp(&values[*b]))
-        .expect("there are points");
-    let (mut low, mut high) = (points[at.saturating_sub(1)], points[(at + 1).min(40)]);
-    for _ in 0..45 {
-        let (a, b) = (low + 0.382 * (high - low), low + 0.618 * (high - low));
-        if value(a) < value(b) {
-            high = b;
-        } else {
-            low = a;
-        }
-    }
-    0.5 * (low + high)
 }
 
 /// The last time of the first decay.
@@ -697,14 +398,17 @@ fn returned(decay: &Decay, window: f64) -> Option<f64> {
 }
 
 /// Half of what lies in `ln k` between later times that add in full and ones that take away in
-/// full. `values` are `step` apart.
-pub(super) fn size(values: &[c64], step: f64, window: f64) -> f64 {
-    let first = first_decay(values.iter().map(|value| value.norm()));
-    let values = windowed(values, step, window);
+/// full.
+fn size(decay: &Decay, window: f64) -> f64 {
+    let first = first_decay(decay.values.iter().map(|value| value.norm()));
+    let values = windowed(&decay.values, decay.step, window);
     let own = trapezoid(&values[..=first]);
     if own.is_nan() || own <= 0.0 {
         return 9.0;
     }
     let later: f64 = values[first + 1..].iter().map(|value| value.norm()).sum();
+    let end = (2.0 * WINDOW_END / window / decay.step) as usize;
+    let in_window = |k: usize| (-0.5 * (window * k as f64 * decay.step).powi(2)).exp();
+    let later = later + decay.left * (values.len()..end).map(in_window).sum::<f64>();
     (later / own).min(MOST_CHANGE).atanh()
 }

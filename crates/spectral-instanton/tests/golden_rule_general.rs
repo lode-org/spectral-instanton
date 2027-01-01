@@ -122,8 +122,8 @@ fn it_has_the_rate_of_the_instanton_for_few_calls() {
         let away = number(row, "ln_rate") - number(instanton, "ln_rate");
         let error = number(row, "ln_rate_error");
         assert!(away.abs() < error + 0.1, "{away} and {error}");
-        // The part for the returns is 0.7 to 1.9 with other seeds, and 2.65 at most.
-        assert!(error < 2.5, "{row:#}");
+        assert!(error < 2.0, "{row:#}");
+        assert!(number(row, "noise") <= row["errors"]["paths"].as_f64().unwrap() + 1e-12);
         let parts = row["errors"].as_object().unwrap().values();
         let sum: f64 = parts.map(|part| part.as_f64().unwrap()).sum();
         assert!((sum - error).abs() < 1e-12);

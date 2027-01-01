@@ -16,6 +16,7 @@ mod returns;
 mod ring;
 mod sampler;
 mod surface;
+mod waves;
 
 use std::time::Instant;
 
@@ -67,6 +68,8 @@ pub struct GeneralErrors {
     pub points: f64,
     /// Times after the paths and molecules that come back to the crossing.
     pub returns: f64,
+    /// The grid on which the molecule comes back.
+    pub grid: f64,
     /// The learned surfaces.
     pub surfaces: f64,
 }
@@ -83,6 +86,8 @@ pub struct GeneralRecord {
     /// Estimated error of `ln_rate` for 19 of 20 rates.
     pub ln_rate_error: Option<f64>,
     pub errors: Option<GeneralErrors>,
+    /// What the random numbers alone make of `errors.paths`. A quarter of the paths doubles it.
+    pub noise: Option<f64>,
     /// Share of `beta hbar` that the paths spend on the product.
     pub product_time_fraction: Option<f64>,
     /// Crossings of the same shape that the reactant reaches, over the wells that share one.
@@ -181,6 +186,7 @@ impl<'a> LearnedMolecule<'a> {
             ln_rate: None,
             ln_rate_error: None,
             errors: None,
+            noise: None,
             product_time_fraction: None,
             equivalent_crossings: None,
             engine_calls: self.learning.take_calls(),
@@ -195,6 +201,8 @@ impl<'a> LearnedMolecule<'a> {
                     degree,
                     beads,
                     returns,
+                    grid,
+                    noise,
                     ..
                 } = found.rate;
                 let error = found.rate.error + found.surfaces;
@@ -203,12 +211,14 @@ impl<'a> LearnedMolecule<'a> {
                 row.ln_rate = Some(found.log);
                 row.ln_rate_error = Some(error);
                 row.errors = Some(GeneralErrors {
-                    paths: found.rate.error - degree - beads - returns,
+                    paths: found.rate.error - degree - beads - returns - grid,
                     curve: degree,
                     points: beads,
                     returns,
+                    grid,
                     surfaces: found.surfaces,
                 });
+                row.noise = Some(noise);
                 row.product_time_fraction = found.rate.shares.first().copied();
                 row.equivalent_crossings = Some(found.ways);
                 let window = found.rate.needs_window.then(|| WINDOW_WARNING.to_string());

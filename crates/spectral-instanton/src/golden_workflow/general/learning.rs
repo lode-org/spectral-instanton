@@ -11,7 +11,7 @@ use faer::{c64, Col, ColRef, Mat, Side};
 use super::quadratic::{failed, Coordinate, Expansion, Frame, Surfaces};
 use super::rate::{none, WINDOW};
 use super::reference::{Effort, Pairs, Reference, Start};
-use super::returns::{later, low_places};
+use super::returns::{later, low_places, SPACING};
 use super::ring::Paths;
 use super::sampler::{seeded, Sampler, Share, Walkers};
 use super::surface::{rise, LearnedSurface};
@@ -223,8 +223,8 @@ impl<'a> Learning<'a> {
     fn call(&mut self, state: usize, place: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
         if self.calls >= self.most_calls {
             return Err(none(&format!(
-                "the surfaces are not settled after {} calls of the engine. The key engine_calls of \
-                 general_method allows more",
+                "the surfaces are not settled after {} calls of the engine, and a larger engine_calls \
+                 in general_method allows more",
                 self.most_calls
             )));
         }
@@ -709,7 +709,7 @@ impl<'a> Learning<'a> {
         }
         let last = moves.last().copied().unwrap_or(f64::INFINITY);
         Err(none(&format!(
-            "the learned surfaces do not settle. In the last of {MOST_ROUNDS} rounds, ln k still \
+            "the learned surfaces do not settle: in the last of {MOST_ROUNDS} rounds, ln k still \
              moves by {last:.2}"
         )))
     }
@@ -779,7 +779,7 @@ impl<'a> Learning<'a> {
         for _ in 0..RETURN_ROUNDS {
             let all = || references.iter().zip(&self.crossings);
             let sizes = all().map(|(pair, structure)| {
-                let found = later(&self.frame, &self.known, pair, structure, WINDOW);
+                let found = later(&self.frame, &self.known, pair, structure, WINDOW, SPACING);
                 found.map(|later| later.size)
             });
             let sizes = sizes.collect::<Result<Vec<f64>, _>>().ok();

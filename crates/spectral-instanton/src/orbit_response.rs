@@ -814,6 +814,7 @@ mod tests {
         let weights = curvature_weights(&orbit, &w, nq).expect("weights");
         assert_eq!(weights.len(), nq / 2 + 1);
         assert!(nodes_for_weights(&w, nq, 2, proton.beta).expect("nodes") <= nq);
+        let mut moved_by = 0;
         // Mass-weighted changes along the path, across it and between the two, each at
         // the ends, at the middle and evenly over the period.
         for change in [
@@ -843,7 +844,6 @@ mod tests {
                     .raw
                 };
                 let slope = 0.5 * (raw(1.0) - raw(-1.0));
-                assert!(change[1] != 0.0 || slope.abs() > 1e-6, "{slope:e}");
                 let traces: Vec<f64> = weights
                     .iter()
                     .enumerate()
@@ -859,11 +859,14 @@ mod tests {
                     .collect();
                 let got = -period_mean(&traces);
                 assert!(
-                    (got - slope).abs() <= 2e-3 * slope.abs().max(1e-6),
+                    (got - slope).abs() <= 1e-3 * slope.abs() + 1e-15,
                     "{change:?} {harmonic}: {got:e} against {slope:e}"
                 );
+                moved_by += usize::from(slope.abs() > 1e-7);
             }
         }
+        // The symmetry of the orbit in time takes the other four away.
+        assert_eq!(moved_by, 5);
     }
 
     #[test]

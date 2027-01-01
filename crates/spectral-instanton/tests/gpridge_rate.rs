@@ -285,6 +285,24 @@ fn the_dft_ladder_keeps_its_rates_when_a_temperature_is_refused() {
     assert!(!rows[3]["refusal"].as_str().unwrap().is_empty(), "{rows:?}");
 }
 
+/// A colder temperature comes after the warmer ones and buys its forces then. So it leaves
+/// their errors as they are.
+#[test]
+#[ignore = "needs GPR_CAPI"]
+fn the_dft_ladder_gives_a_temperature_the_error_that_it_has_alone() {
+    let errors = ["140", "140,20"].map(|temperatures| {
+        let name = format!("gpridge-ladder-own-{temperatures}");
+        let (rows, _) = ladder(&name, HYDROGEN, temperatures, "1e-5");
+        assert_holds_the_rate_below(&rows[0]);
+        rows[0]["ln_k_bar"].as_f64().expect("a bar")
+    });
+    let [alone, beside_a_colder_one] = errors;
+    assert!(
+        (alone / beside_a_colder_one - 1.0).abs() < 1e-3,
+        "{errors:?}"
+    );
+}
+
 /// The engine of these tests answers one connection, so the second sample cannot start.
 #[test]
 #[ignore = "needs GPR_CAPI"]

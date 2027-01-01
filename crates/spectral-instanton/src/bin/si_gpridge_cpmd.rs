@@ -2203,7 +2203,7 @@ fn run_dft_ta_h() -> Result<bool, SiError> {
 
                     let k = final_inst.k_count;
 
-                    let mut refinement_err_u = vec![refine_ts.err_u_sum];
+                    let mut refinement_err_u = vec![saddle_error];
                     let min_nq =
                         hill_grid(&final_inst.coeff, k, d, &masses, beta, action_tolerance())?
                             .max(prev_hill_nodes);

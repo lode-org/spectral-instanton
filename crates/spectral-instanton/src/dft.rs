@@ -1209,6 +1209,16 @@ pub struct OrbitCurvature {
 ///
 /// The error is the deviation, that noise, and what the learned curvature is beside the
 /// slope of the learned force over a step, as in [`learned_log_2sinh_error`].
+///
+/// # Errors
+///
+/// A curvature that is not known gives no error but a refusal:
+///
+/// - a place on the orbit, or a step beside it, that is outside what the surface knows;
+/// - a motion on which the learned surface does not depend, so that its deviation is zero
+///   and means nothing;
+/// - [`SiError::UnsettledCurvature`] when the deviation is still above the noise after as
+///   many pairs as the nodes of the determinant have axes.
 #[cfg(feature = "gpridge")]
 pub fn learn_curvature_along_orbit<O: Pes>(
     pes: &mut GpCurvaturePes<O>,
@@ -1234,6 +1244,7 @@ pub fn learn_curvature_along_orbit<O: Pes>(
     let mut nq = orbit.min_nq.max(8);
     let mut pairs: HashMap<(usize, usize), usize> = HashMap::new();
     let mut forces = 0;
+    let mut depends_on_every_motion = false;
     loop {
         pes.set_phase(Phase::Surrogate);
         let mut sample = |pes: &mut GpCurvaturePes<O>, nq: usize| {
@@ -1254,6 +1265,31 @@ pub fn learn_curvature_along_orbit<O: Pes>(
             pairs.clear();
             (w, path) = sample(pes, nq)?;
         }
+        if !depends_on_every_motion {
+            for (x, block) in path
+                .chunks_exact(d)
+                .zip(w.chunks_exact(d * d))
+                .take(nq / 2 + 1)
+            {
+                let hessian: Vec<f64> = (0..d * d)
+                    .map(|cell| {
+                        block[cell] * (orbit.masses[cell / d] * orbit.masses[cell % d]).sqrt()
+                    })
+                    .collect();
+                let (_, vectors) = linalg::eigh(&hessian, d)?;
+                for axis in 0..d {
+                    let along: Vec<f64> = (0..d * d)
+                        .map(|cell| vectors[cell / d * d + axis] * vectors[cell % d * d + axis])
+                        .collect();
+                    if pes.hessian_trace_variance(x, &along)? <= 0.0 {
+                        return Err(SiError::runtime(
+                            "the learned surface has no variance of the curvature along one direction beside the orbit: it does not depend on that motion, or the noise is too small for its arithmetic",
+                        ));
+                    }
+                }
+            }
+            depends_on_every_motion = true;
+        }
         let weights = curvature_weights(&hill_orbit, &w, nq)?;
         let mut deviations = Vec::with_capacity(weights.len());
         let mut noises = Vec::with_capacity(weights.len());
@@ -1272,9 +1308,8 @@ pub fn learn_curvature_along_orbit<O: Pes>(
         if !(deviation.is_finite() && allowed.is_finite()) {
             return Err(SiError::NonFiniteCurvature);
         }
-        // Every axis of every node once is more than the surface can need. What is
-        // still open then stays in the error.
-        if deviation <= action_tolerance() + allowed || forces >= 2 * d * weights.len() {
+        let limit = action_tolerance() + allowed;
+        if deviation <= limit {
             let mut besides = Vec::with_capacity(weights.len());
             for (t, x) in path.chunks_exact(d).take(weights.len()).enumerate() {
                 let mut beside = 0.0;
@@ -1302,6 +1337,14 @@ pub fn learn_curvature_along_orbit<O: Pes>(
                 noise: allowed,
                 beside,
                 forces,
+            });
+        }
+        // One pair for each axis of each node is more than a surface can need.
+        if forces >= 2 * d * weights.len() {
+            return Err(SiError::UnsettledCurvature {
+                worst_ratio: deviation / limit,
+                passes_run: forces / 2,
+                probes_added: forces,
             });
         }
         let widest = |values: &[f64]| {

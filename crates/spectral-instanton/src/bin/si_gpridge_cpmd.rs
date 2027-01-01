@@ -2203,31 +2203,7 @@ fn run_dft_ta_h() -> Result<bool, SiError> {
 
                     let k = final_inst.k_count;
 
-                    // Heuristic active variance probing at turning points [0, beta/2] and beta/4.
-                    let probe_times = [0.0, 0.25 * beta, 0.5 * beta];
-                    let probe_geoms = cosine_path(&final_inst.coeff, k, d, beta, &probe_times);
                     let mut refinement_err_u = vec![refine_ts.err_u_sum];
-                    for (idx, tau) in probe_times.iter().enumerate() {
-                        let node_x = &probe_geoms[idx * d..(idx + 1) * d];
-                        let refine_node = active_curvature_refine(
-                            &mut pes,
-                            node_x,
-                            &masses,
-                            delta_probe,
-                            gradient_noise,
-                            beta,
-                            None,
-                        )?;
-                        refinement_err_u.push(refine_node.err_u_sum);
-                        eprintln!(
-                    "Ta+H {temp} K tau={tau:.1} active probes: {} (settled={}, passes={}, ratio={:.3})",
-                    refine_node.probes_added,
-                    refine_node.settled,
-                    refine_node.passes_run,
-                    refine_node.worst_ratio
-                );
-                    }
-
                     let min_nq =
                         hill_grid(&final_inst.coeff, k, d, &masses, beta, action_tolerance())?
                             .max(prev_hill_nodes);

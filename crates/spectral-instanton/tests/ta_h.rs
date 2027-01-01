@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 
 #[cfg(feature = "gpridge")]
-use spectral_instanton::dft::active_curvature_refine;
+use spectral_instanton::dft::{active_curvature_refine, learn_curvature_along_orbit, OrbitCurvature};
 use spectral_instanton::dft::{
     verified_hill_ratio, CrystalFrame, CrystalLayout, HillVerifyOrbit, AMU_TO_AU, BOHR_PER_ANGSTROM,
 };
@@ -253,17 +253,67 @@ fn ta_h_active_curvature_refine_refuses_an_atom_without_neighbours() {
 }
 
 #[cfg(feature = "gpridge")]
+const TETRAHEDRON: [f64; 12] = [
+    -2.8, -2.8, -2.8, 2.8, 2.8, -2.8, 2.8, -2.8, 2.8, -2.8, 2.8, 2.8,
+];
+
+/// What is known along a path through that saddle, a little below its crossover.
+#[cfg(feature = "gpridge")]
+fn known_along_a_path(held: &[f64], noise: f64) -> Result<OrbitCurvature, SiError> {
+    let masses = [1822.8885; 3];
+    let beta = 1.1 * std::f64::consts::TAU / (0.04_f64 / masses[0]).sqrt();
+    let coeff = [0.0, 0.0, 0.0, 0.05, 0.0, 0.0];
+    learn_curvature_along_orbit(
+        &mut saddle_between(held),
+        &HillVerifyOrbit {
+            coeff: &coeff,
+            correction: &[0.0; 6],
+            k_count: 2,
+            beta,
+            masses: &masses,
+            min_nq: 8,
+            tol: 1e-4,
+            motion: ExternalMotion::None,
+        },
+        noise,
+        0.05,
+        &mut CallCounter::default(),
+    )
+}
+
+#[cfg(feature = "gpridge")]
+#[test]
+#[ignore = "needs GPR_CAPI"]
+fn ta_h_a_curvature_beside_the_orbit_that_is_not_known_is_a_refusal() {
+    let known = known_along_a_path(&TETRAHEDRON, 1e-4).expect("an error");
+    assert!(known.forces > 0, "{known:?}");
+    assert!(
+        known.deviation <= known.noise + 1e-4 && known.error >= known.deviation + known.noise,
+        "{known:?}"
+    );
+
+    let alone = known_along_a_path(&[], 1e-4).expect_err("nothing is known");
+    assert!(alone.to_string().contains("no variance"), "{alone}");
+}
+
+/// The process has noise of its own. No number of forces brings its deviation to nothing.
+#[cfg(feature = "gpridge")]
+#[test]
+#[ignore = "needs GPR_CAPI and ten minutes without optimization"]
+fn ta_h_a_curvature_beside_the_orbit_that_stays_open_is_a_refusal() {
+    let open = known_along_a_path(&TETRAHEDRON, 0.0).expect_err("never settled");
+    assert!(
+        matches!(open, SiError::UnsettledCurvature { probes_added, .. } if probes_added > 0),
+        "{open}"
+    );
+}
+
+#[cfg(feature = "gpridge")]
 #[test]
 #[ignore = "needs GPR_CAPI"]
 fn ta_h_active_curvature_refine_probes_with_the_variance_of_the_surface() {
     let x_ts = [0.0, 0.0, 0.0];
-    let held = [
-        [-2.8, -2.8, -2.8],
-        [2.8, 2.8, -2.8],
-        [2.8, -2.8, 2.8],
-        [-2.8, 2.8, 2.8],
-    ];
-    let mut pes = saddle_between(&held.concat());
+    let mut pes = saddle_between(&TETRAHEDRON);
     let masses = [1822.8885; 3];
     let beta = 1.0 / (KB_DEFAULT * 160.0);
     let outcome = active_curvature_refine(&mut pes, &x_ts, &masses, 0.05, 1e-5, beta, Some(1));

@@ -431,11 +431,13 @@ pub(super) struct WaveRate {
     /// is than that of particles that cross once in a vibration.
     passes: f64,
     once: f64,
+    /// By how much the rate changes when a level that is in several solutions counts in each of them.
+    shared: f64,
 }
 
 impl WaveRate {
     pub fn log_error(&self) -> f64 {
-        let error = self.step + self.end + self.top + self.passes + self.once;
+        let error = self.step + self.end + self.top + self.passes + self.once + self.shared;
         match error <= LEAST_ERROR {
             true => LEAST_ERROR,
             false => error,
@@ -455,13 +457,16 @@ pub struct OutgoingWavesRecord {
     pub ln_end_change: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_of_highest: Option<f64>,
-    /// With the coupling to all orders, two more parts: what is not known of levels that did not
-    /// settle or that empty within a vibration, and how far the sum over the levels is above the rate
-    /// of particles that cross once in a vibration.
+    /// With the coupling to all orders, three more parts: what is not known of levels that did not
+    /// settle, that were lost or that empty within a vibration, how far the sum over the levels is above
+    /// the rate of particles that cross once in a vibration, and how much the rate changes when a level
+    /// that is shared with the product counts in each solution that it is in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_of_unsettled: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ln_sum_over_once: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ln_shared_levels: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
 }
@@ -487,6 +492,7 @@ impl OutgoingWavesRecord {
         Self {
             share_of_unsettled: rate.map(|rate| rate.passes),
             ln_sum_over_once: rate.map(|rate| rate.once),
+            ln_shared_levels: rate.map(|rate| rate.shared),
             ..Self::new(found)
         }
     }
@@ -590,6 +596,7 @@ impl AllWidths {
                 .fold(0.0, f64::max),
             passes: 0.0,
             once: 0.0,
+            shared: 0.0,
         };
         let error = rate.log_error();
         // Also refuses one that is not a number.

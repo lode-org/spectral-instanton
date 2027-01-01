@@ -13,8 +13,12 @@
 //! the flux of `u_k` through the line, because the imaginary part of `z` would lose a rate below the
 //! rounding error of the energy.
 //!
+//! Two solutions can share one level of the reactant, and a level can be split into several ones. So
+//! every solution stays once it is known, also one of the product. What all of them leave of the levels
+//! without the coupling starts the search for the others, until nothing new is found.
+//!
 //! A level that empties within one vibration is none any more. It counts with one crossing in a
-//! vibration, and all of that is in the error.
+//! vibration, and all of that is in the error. So does a level that was not found, see [`lost_level`].
 
 use std::f64::consts::PI;
 
@@ -23,21 +27,16 @@ use rayon::prelude::*;
 use rgsafemath_core::{blue_norm2, exp_certified, expm1_certified, ln_certified};
 
 use super::{
-    back, no_rate, real_times, solve, Grid, ReactantLevels, SiError, Slice, WaveRate, Widths,
-    FINER, LAST,
+    back, no_rate, real_times, solve, Grid, ReactantLevels, SiError, Slice, WaveRate, FINER, LAST,
 };
 
-/// Passes after which the change of a level goes into the error as it is.
+/// Passes of a wave after which the change of its level goes into the error as it is.
 const MOST_PASSES: usize = 8;
 /// Change of a rate in a pass, over the rate, after which its level is done. A solution of the
 /// equations has its rate to this part of the largest one that a level can have.
 const DONE: f64 = 1e-4;
 /// Square of the part of a wave that the others do not have, below which it adds nothing to them.
 const NOTHING_NEW: f64 = 1e-10;
-/// Least part of a level of the reactant in a solution that counts as one. Two solutions that share a
-/// level have a half of it each, less what a strong coupling puts into the product.
-const LEAST_PART: f64 = 0.25;
-
 /// A level with the coupling.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Decaying {
@@ -49,9 +48,36 @@ pub(super) struct Decaying {
     pub change: f64,
     /// How far the flux is from `-2 Im z`, which is the same rate for a solution.
     apart: f64,
+    /// How much of a level it is. A level that was lost can have parts with several energies.
+    share: f64,
+    /// How much of all levels it is when a level that is in several solutions counts in each of them.
+    mixed: f64,
+    /// It was not found, so that it may also be elsewhere.
+    is_lost: bool,
 }
 
 impl Decaying {
+    /// A level that empties in each of the `crossings`. Nothing is known of its rate.
+    fn of_one_crossing(energy: f64, crossings: f64) -> Self {
+        Self {
+            energy,
+            rate: crossings,
+            change: crossings,
+            apart: 0.0,
+            share: 1.0,
+            mixed: 1.0,
+            is_lost: false,
+        }
+    }
+
+    /// This level, or one crossing where it empties within a vibration.
+    fn at_most(self, crossings: f64) -> Self {
+        match self.rate < crossings {
+            true => self,
+            false => Self::of_one_crossing(self.energy, crossings),
+        }
+    }
+
     fn is_done(&self) -> bool {
         self.change <= DONE * self.rate.abs()
     }
@@ -69,14 +95,7 @@ pub(in crate::golden_workflow) struct AllOrders {
 
 impl AllOrders {
     pub fn rate(&self, beta: f64) -> WaveRate {
-        let logs = self.runs.each_ref().map(|run| {
-            let widths = Widths {
-                levels: run.iter().map(|own| own.energy).collect(),
-                rates: run.iter().map(|own| own.rate).collect(),
-                next_orders: Vec::new(),
-            };
-            widths.rate(beta, LAST / self.hottest)
-        });
+        let logs = (self.runs.each_ref()).map(|run| mean(run, beta, LAST / self.hottest));
         let [main, step, end] = logs;
         let change = (step.0 - main.0) / (1.0 - FINER.powi(-4));
         let largest = |of: &dyn Fn(&[Decaying]) -> f64| {
@@ -90,8 +109,9 @@ impl AllOrders {
             end: (end.0 - main.0).abs(),
             top: main.1,
             next_order: 0.0,
-            passes: largest(&|run| part(run, beta, |own| own.change)),
+            passes: largest(&|run| not_known(run, beta)),
             once: largest(&|run| -ln_certified(1.0 - part(run, beta, |own| self.again(own)))),
+            shared: largest(&|run| between(run, beta)),
         }
     }
 
@@ -103,11 +123,68 @@ impl AllOrders {
     }
 }
 
+/// How much the `run` has of each level at this temperature, next to the lowest one.
+fn weights(run: &[Decaying], beta: f64) -> impl Iterator<Item = f64> + '_ {
+    let lowest = run[0].energy;
+    run.iter()
+        .map(move |own| own.share * exp_certified(-beta * (own.energy - lowest)))
+}
+
+/// `ln k`, and the part of it from the levels in the last `within` of the energy. A level in a well
+/// without a way to the product can come out with a rate below zero, whose size is in this part too.
+fn mean(run: &[Decaying], beta: f64, within: f64) -> (f64, f64) {
+    let highest = (run.iter().rev().find(|own| own.share > 0.0)).map_or(0.0, |own| own.energy);
+    let parts = weights(run, beta).zip(run);
+    let rate: f64 = parts.map(|(weight, own)| weight * own.rate).sum();
+    let high = part(run, beta, |own| {
+        match own.energy > highest - within || own.rate < 0.0 {
+            true => own.rate.abs(),
+            false => 0.0,
+        }
+    });
+    (ln_certified(rate / weights(run, beta).sum::<f64>()), high)
+}
+
+/// By how much `ln k` changes when a level that is in several solutions counts in each of them.
+///
+/// A level that is shared with one of the product empties with two rates, and the one with the larger
+/// part counts for it. Where both parts are almost equal this is a choice. With the squared shares
+/// `p_k`, `p_k^2` is the chance that the level goes into the solution `k` and is found as the level
+/// there. So its mean rate is that of all solutions with the weights `p_k^2` over their sum. At a weak
+/// coupling it is the rate of the level alone, and for two equal parts it is the mean of both.
+fn between(run: &[Decaying], beta: f64) -> f64 {
+    let mixed: Vec<Decaying> = (run.iter())
+        .map(|own| Decaying {
+            share: own.mixed,
+            ..*own
+        })
+        .collect();
+    (mean(&mixed, beta, 0.0).0 - mean(run, beta, 0.0).0).abs()
+}
+
+/// What is not known of `ln k`, from the changes of the rates and the levels that were lost.
+///
+/// The known levels have the flux `f` and the partition function `z`. The others add at most `a` and
+/// `b`. So the rate is between `f / (z + b)` and `(f + a) / z`, and next to `(f + a) / (z + b)` of the
+/// row this is the larger one of `ln((f + a) / f)` and `ln((z + b) / z)`.
+fn not_known(run: &[Decaying], beta: f64) -> f64 {
+    let lost = weights(run, beta).zip(run).filter(|(_, own)| own.is_lost);
+    let lost = lost.map(|own| own.0).sum::<f64>() / weights(run, beta).sum::<f64>();
+    let [flux, levels] =
+        [part(run, beta, |own| own.change), lost].map(|own| -ln_certified(1.0 - own));
+    match levels <= flux {
+        true => flux,
+        false => levels,
+    }
+}
+
 /// `of` the levels over their rate, in the thermal mean.
 fn part(run: &[Decaying], beta: f64, of: impl Fn(&Decaying) -> f64) -> f64 {
-    let weight = |own: &Decaying| exp_certified(-beta * (own.energy - run[0].energy));
-    let sum: f64 = run.iter().map(|own| weight(own) * of(own)).sum();
-    sum / run.iter().map(|own| weight(own) * own.rate).sum::<f64>()
+    let sum = |of: &dyn Fn(&Decaying) -> f64| -> f64 {
+        let parts = weights(run, beta).zip(run);
+        parts.map(|(weight, own)| weight * of(own)).sum()
+    };
+    sum(&of) / sum(&|own| own.rate)
 }
 
 /// Both states together on the slices of a grid.
@@ -122,6 +199,8 @@ pub(super) struct Both<'a> {
     /// The levels of the reactant without the coupling, with a column for each.
     levels: Mat<c64>,
     bare: Vec<f64>,
+    /// Of each of these levels the root of the mean square of the coupling over it.
+    couplings: Vec<f64>,
     /// Crossings of a vibration in a unit of time.
     crossings: f64,
 }
@@ -131,6 +210,10 @@ struct Start {
     energies: Vec<c64>,
     waves: Mat<c64>,
     found: Vec<Option<Decaying>>,
+    /// Passes that each wave has had.
+    passes: Vec<usize>,
+    /// Those that are levels of the reactant.
+    levels: Vec<usize>,
 }
 
 /// The waves of one pass, scaled to the size one.
@@ -188,11 +271,25 @@ impl<'a> Both<'a> {
             starts.push(starts[starts.len() - 1] + count);
         }
         let within = grid.within(levels.top);
-        let parts: Vec<Mat<f64>> = (within.clone().into_par_iter())
-            .map(|i| of_reactant(i).transpose() * grid.on_slice(i, levels))
+        let parts: Vec<(Mat<f64>, Mat<f64>)> = (within.clone().into_par_iter())
+            .map(|i| {
+                let own = grid.on_slice(i, levels);
+                let coupled = grid.couplings[i].as_ref() * &own;
+                (of_reactant(i).transpose() * &own, coupled)
+            })
             .collect();
+        let couplings = (0..levels.energies.len()).map(|n| {
+            let squares = parts.iter().map(|(own, coupled)| {
+                let [own, coupled] = [own, coupled].map(|part| part.col(n).squared_norm_l2());
+                [own, coupled]
+            });
+            let [own, coupled] =
+                squares.fold([0.0; 2], |sum, own| [sum[0] + own[0], sum[1] + own[1]]);
+            factor.abs() * (coupled / own).sqrt()
+        });
+        let couplings = couplings.collect();
         let mut waves = Mat::zeros(starts[starts.len() - 1], levels.energies.len());
-        for (i, part) in within.zip(&parts) {
+        for (i, (part, _)) in within.zip(&parts) {
             for n in 0..part.ncols() {
                 for k in 0..part.nrows() {
                     waves[(starts[i] + k, n)] = c64::new(part[(k, n)], 0.0);
@@ -206,24 +303,25 @@ impl<'a> Both<'a> {
             starts,
             levels: waves,
             bare: levels.energies.clone(),
+            couplings,
             crossings,
         })
     }
 
     /// As many levels as the reactant has without the coupling, by their energy.
     pub fn decaying(&self) -> Result<Vec<Decaying>, SiError> {
-        let mut start = Start {
-            energies: self.bare.iter().map(|own| c64::new(*own, 0.0)).collect(),
-            waves: self.levels.clone(),
-            found: vec![None; self.bare.len()],
-        };
-        for _ in 0..MOST_PASSES {
-            let is_left = |k: &usize| !start.found[*k].is_some_and(|own| own.is_done());
-            let left: Vec<usize> = (0..self.bare.len()).filter(is_left).collect();
-            let is_level = |k: &usize| self.is_level(start.energies[*k]);
-            let is_new = start.found.iter().all(Option::is_none);
-            if !is_new && !left.iter().any(is_level) {
-                break;
+        let mut start = self.without_known(&Start::none(self.levels.nrows()))?;
+        let mut known = 0;
+        loop {
+            let left = self.left(&start);
+            if left.is_empty() {
+                // What is not found beside a new solution may be found beside the next one.
+                let before = std::mem::replace(&mut known, self.known(&start).len());
+                if start.levels.len() == self.bare.len() || known == before {
+                    break;
+                }
+                start = self.without_known(&start)?;
+                continue;
             }
             let solved: Vec<(Vec<c64>, f64)> = (left.par_iter())
                 .map(|k| {
@@ -233,51 +331,107 @@ impl<'a> Both<'a> {
                 .collect::<Result<_, _>>()?;
             start = self.next(&start, left, &solved)?;
         }
-        let mut levels = self.with_dissolved(&start);
+        let mut levels = self.with_lost(&start);
         levels.sort_by(|a, b| a.energy.total_cmp(&b.energy));
         Ok(levels)
     }
 
-    /// Whether it lives longer than a vibration.
-    fn is_level(&self, energy: c64) -> bool {
-        -2.0 * energy.im < self.crossings
+    /// The waves that need another pass. A solution that is no level of the reactant needs none.
+    fn left(&self, start: &Start) -> Vec<usize> {
+        let is_left = |k: &usize| match start.found[*k] {
+            Some(own) if self.is_solution(&own) => !own.is_done() && start.levels.contains(k),
+            _ => true,
+        };
+        let all = 0..start.energies.len();
+        all.filter(|k| start.passes[*k] < MOST_PASSES && is_left(k))
+            .collect()
+    }
+
+    /// The solutions among the waves of the `start`.
+    fn known(&self, start: &Start) -> Vec<usize> {
+        let is_known = |k: &usize| start.found[*k].is_some_and(|own| self.is_solution(&own));
+        (0..start.energies.len()).filter(is_known).collect()
+    }
+
+    /// The solutions of the `start`, and for each level that is not among them a wave from what these
+    /// solutions leave of the levels without the coupling. A pass cannot go back from there to a
+    /// solution that is known.
+    fn without_known(&self, start: &Start) -> Result<Start, SiError> {
+        let m = self.bare.len();
+        let mut start = start.only(self.known(start));
+        let shares = self.products(&self.levels, &start.waves);
+        let rest = &self.levels - &start.waves * shares.transpose();
+        let energies = Mat::from_fn(m, m, |i, j| {
+            let known = start.energies.iter().enumerate();
+            let known: c64 = (known.map(|(k, z)| shares[(i, k)] * *z * shares[(j, k)])).sum();
+            match i == j {
+                true => self.bare[i] - known,
+                false => -known,
+            }
+        });
+        let combined = combine(&rest, &self.products(&rest, &rest), &energies)?;
+        let shares = self.products(&self.levels, &rest) * &combined.parts;
+        let lost = m - start.levels.len();
+        let kept = combined.most_in(&shares, (0..combined.energies.len()).collect(), lost);
+        let parts = Mat::from_fn(m, kept.len(), |j, k| combined.parts[(j, kept[k])]);
+        let (waves, first) = (&rest * &parts, start.waves.ncols());
+        start.waves = Mat::from_fn(waves.nrows(), first + kept.len(), |i, k| match k < first {
+            true => start.waves[(i, k)],
+            false => waves[(i, k - first)],
+        });
+        (start.energies).extend(kept.iter().map(|k| combined.energies[*k]));
+        start.found.resize(first + kept.len(), None);
+        start.passes.resize(first + kept.len(), 0);
+        Ok(start)
     }
 
     fn is_solution(&self, own: &Decaying) -> bool {
         own.apart <= DONE * self.crossings
     }
 
-    /// The levels that were found, and for the others those of the reactant without the coupling that
-    /// are least in them. What is still no solution after all passes is no level.
-    fn with_dissolved(&self, start: &Start) -> Vec<Decaying> {
-        let is_found = |k: &usize| {
-            let is_solution = start.found[*k].is_some_and(|own| self.is_solution(&own));
-            self.is_level(start.energies[*k]) && is_solution
-        };
+    /// The levels that were found, where one that empties within a vibration counts with one crossing,
+    /// and what the ones that were lost can add.
+    fn with_lost(&self, start: &Start) -> Vec<Decaying> {
         let shares = self.products(&self.levels, &start.waves);
-        let found = of_the_reactant(&shares, (0..self.bare.len()).filter(is_found).collect());
-        let mut pairs: Vec<(f64, usize, usize)> = (found.iter())
+        let mut pairs: Vec<(f64, usize, usize)> = (start.levels.iter())
             .flat_map(|k| (0..self.bare.len()).map(move |n| (n, *k)))
             .map(|(n, k)| (shares[(n, k)].norm(), n, k))
             .collect();
         pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut is_there = vec![false; self.bare.len()];
-        let mut is_used = vec![false; self.bare.len()];
+        let mut is_used = vec![false; start.energies.len()];
         for (_, n, k) in pairs {
             if !is_there[n] && !is_used[k] {
                 (is_there[n], is_used[k]) = (true, true);
             }
         }
-        let dissolved = self.bare.iter().zip(&is_there);
-        let dissolved = dissolved.filter(|(_, is_there)| !**is_there);
-        let dissolved = dissolved.map(|(energy, _)| Decaying {
-            energy: *energy,
-            rate: self.crossings,
-            change: self.crossings,
-            apart: 0.0,
+        let known = self.known(start);
+        let lost = (0..self.bare.len()).filter(|n| !is_there[*n]);
+        let lost = lost.flat_map(|n| {
+            let parts = known
+                .iter()
+                .filter_map(|k| Some((shares[(n, *k)], start.found[*k]?)));
+            lost_level(self.bare[n], self.couplings[n], self.crossings, parts)
         });
-        let found = found.iter().filter_map(|k| start.found[*k]);
-        found.chain(dissolved).collect()
+        // The solutions that are no level have no share, and count only where the levels are mixed.
+        let mut mixed = vec![0.0; start.energies.len()];
+        for n in (0..self.bare.len()).filter(|n| is_there[*n]) {
+            let squares = known
+                .iter()
+                .map(|k| (*k, shares[(n, *k)].norm_sqr().powi(2)));
+            let sum: f64 = squares.clone().map(|own| own.1).sum();
+            squares.for_each(|(k, own)| mixed[k] += own / sum);
+        }
+        let found = known.iter().filter_map(|k| {
+            let own = start.found[*k]?.at_most(self.crossings);
+            let share = f64::from(start.levels.contains(k));
+            Some(Decaying {
+                share,
+                mixed: mixed[*k],
+                ..own
+            })
+        });
+        found.chain(lost).collect()
     }
 
     /// `(a|b)` of all columns, without complex conjugation.
@@ -307,7 +461,7 @@ impl<'a> Both<'a> {
         left: Vec<usize>,
         solved: &[(Vec<c64>, f64)],
     ) -> Result<Start, SiError> {
-        let m = self.bare.len();
+        let m = start.energies.len();
         let size =
             |wave: &Vec<c64>| blue_norm2(&wave.iter().map(|own| own.norm()).collect::<Vec<_>>());
         let pass = Pass {
@@ -325,40 +479,36 @@ impl<'a> Both<'a> {
         let is_wave = |j: usize| j >= m || !pass.levels.contains(&j);
         let wave_of = mostly(&combined.likeness, is_wave);
         let found = |k: usize| wave_of[k].map(|j| (j, pass.found(start, &overlaps, j)));
-        let is_level = |k: &usize| self.is_level(combined.energies[*k]);
-        let is_known = |k: &usize| {
-            is_level(k) && found(*k).is_some_and(|(_, (_, own))| self.is_solution(&own))
-        };
-        // A level that was found keeps its place, and one that shares it with a level of the product
-        // takes no second one. The other places are for what is most in the reactant for its size. A
-        // combination that solves nothing can have a large share too, but it is larger still.
-        let all = 0..combined.energies.len();
-        let mut kept = of_the_reactant(&shares, all.clone().filter(is_known).collect());
-        let within = |k: usize| {
-            let own = shares.col(k).iter().map(|own| own.norm_sqr());
-            own.sum::<f64>() / combined.sizes[k]
-        };
-        let mut others: Vec<(bool, f64, usize)> = all
-            .filter(|k| !kept.contains(k))
-            .map(|k| (is_level(&k), within(k), k))
-            .collect();
-        others.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
-        let left = m.saturating_sub(kept.len());
-        kept.extend(others.iter().take(left).map(|own| own.2));
-        if kept.len() < m {
-            return Err(no_rate("the levels with the coupling are not independent"));
-        }
-        let parts = Mat::from_fn(waves.ncols(), m, |j, k| combined.parts[(j, kept[k])]);
+        // Every solution stays, also one of the product, because the others are found beside it. Next
+        // to them each level that is left has one place.
+        let (known, others): (Vec<usize>, Vec<usize>) = (0..combined.energies.len())
+            .partition(|k| found(*k).is_some_and(|(_, (_, own))| self.is_solution(&own)));
+        let levels = of_the_reactant(&shares, &known);
+        let lost = self.bare.len() - levels.len();
+        let first = known.len();
+        let levels = (0..first).filter(|k| levels.contains(&known[*k])).collect();
+        let mut kept = known;
+        kept.extend(combined.most_in(&shares, others, lost));
+        let parts = Mat::from_fn(waves.ncols(), kept.len(), |j, k| {
+            combined.parts[(j, kept[k])]
+        });
+        let oldest = pass.levels.iter().map(|k| start.passes[*k]).max();
         let mut next = Start {
             energies: kept.iter().map(|k| combined.energies[*k]).collect(),
             waves: &waves * &parts,
-            found: vec![None; m],
+            found: vec![None; kept.len()],
+            passes: vec![oldest.unwrap_or(0) + 1; kept.len()],
+            levels,
         };
         for (k, own) in kept.iter().enumerate() {
             let Some((nearest, (energy, found))) = found(*own) else {
                 continue;
             };
             next.found[k] = Some(found);
+            next.passes[k] = match nearest.checked_sub(m) {
+                Some(own) => start.passes[pass.levels[own]] + 1,
+                None => start.passes[nearest],
+            };
             if found.is_done() {
                 let scale = c64::new(1.0, 0.0) / overlaps[(nearest, nearest)].sqrt();
                 let own = waves.col(nearest).iter();
@@ -474,6 +624,48 @@ impl<'a> Both<'a> {
     }
 }
 
+impl Start {
+    /// No wave, for waves with `places`.
+    fn none(places: usize) -> Self {
+        Self {
+            energies: Vec::new(),
+            waves: Mat::zeros(places, 0),
+            found: Vec::new(),
+            passes: Vec::new(),
+            levels: Vec::new(),
+        }
+    }
+
+    /// The waves at `places` without the others.
+    fn only(&self, places: Vec<usize>) -> Self {
+        let is_level = |k: &usize| self.levels.contains(&places[*k]);
+        Self {
+            energies: places.iter().map(|k| self.energies[*k]).collect(),
+            waves: Mat::from_fn(self.waves.nrows(), places.len(), |i, k| {
+                self.waves[(i, places[k])]
+            }),
+            found: places.iter().map(|k| self.found[*k]).collect(),
+            passes: places.iter().map(|k| self.passes[*k]).collect(),
+            levels: (0..places.len()).filter(is_level).collect(),
+        }
+    }
+}
+
+impl Combined {
+    /// At most `count` of the solutions `of` these, those with the largest part in the reactant, from
+    /// their `shares` of its levels. A combination that solves nothing can have a large share too, but
+    /// it is larger still.
+    fn most_in(&self, shares: &Mat<c64>, mut of: Vec<usize>, count: usize) -> Vec<usize> {
+        let within = |k: usize| {
+            let own = shares.col(k).iter().map(|own| own.norm_sqr());
+            own.sum::<f64>() / self.sizes[k]
+        };
+        of.sort_by(|a, b| within(*b).total_cmp(&within(*a)));
+        of.truncate(count);
+        of
+    }
+}
+
 impl Pass {
     /// `(psi|H|psi)` between the waves of the `start` and then those of this pass. It uses
     /// `H psi_k = z_k psi_k` among the first ones, and `H u_k = z_k u_k - psi_k`.
@@ -508,39 +700,94 @@ impl Pass {
             rate,
             change: (rate - before.unwrap_or(0.0)).abs(),
             apart: (rate + 2.0 * energy.im).abs(),
+            share: 1.0,
+            mixed: 1.0,
+            is_lost: false,
         };
         (energy, level)
     }
 }
 
-/// Those of the solutions `found` that are levels of the reactant, from their `shares` of the ones
-/// without the coupling. A level of a well in the product has almost no share. Of two solutions that
-/// share one level, the one with more of it counts.
-fn of_the_reactant(shares: &Mat<c64>, found: Vec<usize>) -> Vec<usize> {
-    let squares = |own: &[c64]| own.iter().map(|own| own.norm_sqr()).sum::<f64>();
-    let mut left: Vec<(usize, Vec<c64>)> = (found.into_iter())
-        .map(|k| (k, shares.col(k).iter().copied().collect()))
-        .collect();
-    let mut levels = Vec::new();
-    loop {
-        let most = (0..left.len()).max_by(|a, b| {
-            let [a, b] = [a, b].map(|own| squares(&left[*own].1));
-            a.total_cmp(&b)
+/// What a level that was lost can add to the rate, and all of it is error. It has the energy `bare`
+/// without the coupling and the shares of the `parts` in the solutions that are known.
+///
+/// The squared shares of a level sum up to one over all solutions, so the part of it in a known one
+/// has the energy and the rate of this one. The rest empties at most in each of the `crossings`.
+/// With the coupling `V` the level `phi` has `(H - bare) phi = V phi`. This has the size `coupling`, so
+/// `H` has a level at most that far from `bare`, and the rest counts at the lowest one that is possible.
+/// Two equal levels of both states do move by all of it. This is no proof, as a small part of the
+/// rest can still be in a lower solution.
+fn lost_level(
+    bare: f64,
+    coupling: f64,
+    crossings: f64,
+    parts: impl Iterator<Item = (c64, Decaying)>,
+) -> Vec<Decaying> {
+    let mut rest = c64::new(1.0, 0.0);
+    let mut all = Vec::new();
+    for (share, own) in parts {
+        let part = share * share;
+        rest -= part;
+        let own = own.at_most(crossings);
+        all.push(Decaying {
+            change: own.rate.abs(),
+            share: part.norm(),
+            mixed: part.norm(),
+            is_lost: true,
+            ..own
         });
-        let Some(most) = most.filter(|own| squares(&left[*own].1) >= LEAST_PART) else {
-            return levels;
-        };
+    }
+    all.push(Decaying {
+        share: rest.norm(),
+        mixed: rest.norm(),
+        is_lost: true,
+        ..Decaying::of_one_crossing(bare - coupling, crossings)
+    });
+    all
+}
+
+/// Those of the solutions `known` that are levels of the reactant, from their `shares` of the ones
+/// without the coupling. Of several solutions that share one level, the one with most of it counts.
+///
+/// The squared shares of a level sum up to one over all solutions. What the known ones leave of it is
+/// the most that an unknown one can have. A known solution with less than that may be one of the
+/// product, and the level is not found.
+fn of_the_reactant(shares: &Mat<c64>, known: &[usize]) -> Vec<usize> {
+    let squares = |own: &[c64]| own.iter().map(|own| own.norm_sqr()).sum::<f64>();
+    let product = |a: &[c64], b: &[c64]| -> c64 {
+        let parts = a.iter().zip(b);
+        parts.map(|(a, b)| a.conj() * b).sum()
+    };
+    let all: Vec<Vec<c64>> = (known.iter())
+        .map(|k| shares.col(*k).iter().copied().collect())
+        .collect();
+    let left_of = |level: &[c64]| {
+        let parts = all.iter().map(|own| {
+            let other: c64 = own.iter().zip(level).map(|(own, level)| own * level).sum();
+            product(level, own) * other
+        });
+        (squares(level) - parts.sum::<c64>()).norm() / squares(level)
+    };
+    let mut left: Vec<(usize, Vec<c64>)> = known.iter().copied().zip(all.clone()).collect();
+    let mut levels = Vec::new();
+    while let Some(most) = (0..left.len()).max_by(|a, b| {
+        let [a, b] = [a, b].map(|own| squares(&left[*own].1));
+        a.total_cmp(&b)
+    }) {
         let (level, counted) = left.swap_remove(most);
         let size = squares(&counted);
+        // Also where the size is no number.
+        let is_found = size > NOTHING_NEW && size >= left_of(&counted);
+        if !is_found || levels.len() == shares.nrows() {
+            continue;
+        }
         for (_, other) in &mut left {
-            let common: c64 = (counted.iter().zip(&*other))
-                .map(|(own, other)| own.conj() * other)
-                .sum();
-            let common = common / size;
+            let common = product(&counted, other) / size;
             (other.iter_mut().zip(&counted)).for_each(|(other, own)| *other -= common * own);
         }
         levels.push(level);
     }
+    levels
 }
 
 /// The solutions among the `waves` with these `overlaps` and `(psi|H|psi)`.
@@ -658,6 +905,9 @@ mod tests {
                 rate,
                 change,
                 apart: 0.0,
+                share: 1.0,
+                mixed: 1.0,
+                is_lost: false,
             };
             levels.into_iter().map(level).collect()
         });
@@ -689,26 +939,100 @@ mod tests {
         let away = (0.06_f64 / 0.02).ln();
         assert!(rate.log_error() > away && rate.passes > 0.8, "{rate:?}");
     }
+
+    /// A level in two solutions with equal parts counts with the rate of one, and the error holds the
+    /// mean of both. A solution that has hardly anything of the level changes nothing.
+    #[test]
+    fn a_level_in_two_solutions_has_both_rates_in_its_error() {
+        let level = |rate: f64, share: f64, mixed: f64| Decaying {
+            share,
+            mixed,
+            ..Decaying::of_one_crossing(0.0, rate)
+        };
+        let equal = [level(0.01, 1.0, 0.5), level(0.03, 0.0, 0.5)];
+        assert!((between(&equal, 1.0) - 2.0_f64.ln()).abs() < 1e-12);
+        let alone = [level(0.01, 1.0, 1.0 - 1e-9), level(0.03, 0.0, 1e-9)];
+        assert!(between(&alone, 1.0) < 1e-8);
+    }
+
+    fn levels_in(shares: [[c64; 4]; 2]) -> Vec<usize> {
+        of_the_reactant(&Mat::from_fn(2, 4, |n, k| shares[n][k]), &[0, 1, 2, 3])
+    }
+
     /// The first solution is a level, the next two share one, and the last one is of the product.
     #[test]
     fn a_level_counts_once_and_one_of_the_product_does_not() {
         let [whole, half] = [c64::new(0.95, 0.0), c64::new(0.7, 0.0)];
+        let [small, none] = [c64::new(0.1, 0.0), c64::new(0.0, 0.0)];
+        let other_half = c64::new(0.67, 0.1);
         let shares = [
-            [
-                whole,
-                c64::new(0.1, 0.0),
-                c64::new(0.0, 0.1),
-                c64::new(0.1, 0.0),
-            ],
-            [
-                c64::new(0.0, 0.0),
-                half,
-                half * c64::new(0.0, 0.9),
-                c64::new(0.0, 0.2),
-            ],
+            [whole, small, small * 0.5, small],
+            [none, half, other_half, small * 2.0],
         ];
-        let shares = Mat::from_fn(2, 4, |n, k| shares[n][k]);
-        assert_eq!(of_the_reactant(&shares, vec![0, 1, 2, 3]), [0, 1]);
+        assert_eq!(levels_in(shares), [0, 1]);
+    }
+
+    /// The second level is in a solution that is not known, as the known ones have little of it. In
+    /// five equal parts, of which one is not known, it is a level.
+    #[test]
+    fn a_solution_of_the_product_does_not_stand_for_a_level_that_was_not_found() {
+        let [whole, small, none] = [0.99, 0.2, 0.0].map(|own| c64::new(own, 0.0));
+        let part = c64::new(0.2_f64.sqrt(), 0.0);
+        let lost = [[whole, none, none, none], [none, small, small, small]];
+        assert_eq!(levels_in(lost), [0]);
+        let split = [[none; 4], [part, part, part, part * 1.01]];
+        assert_eq!(levels_in(split), [3]);
+    }
+
+    /// Two levels of the reactant and one of the product that repel each other, by all of the coupling
+    /// where they are equal. Whichever solution is lost, the error holds the rate with all of them.
+    #[test]
+    fn the_error_holds_the_rate_with_the_level_that_was_lost() {
+        let (bare, width, crossings) = ([0.01, 0.02], 1e-4, 1e-3);
+        let of_product = [
+            (0.02, 0.005),
+            (0.021, 0.005),
+            (0.019, 0.001),
+            (0.03, 0.01),
+            (0.001, 1e-4),
+        ];
+        for (product, coupling) in of_product {
+            let half = 0.5 * (product - bare[1]);
+            let turn = 0.5 * f64::atan2(coupling, half);
+            let level = |energy: f64, in_product: f64| Decaying {
+                energy,
+                rate: width * in_product * in_product,
+                change: 0.0,
+                apart: 0.0,
+                share: 1.0,
+                mixed: 1.0,
+                is_lost: false,
+            };
+            let middle = bare[1] + half;
+            let split = f64::hypot(half, coupling);
+            let solutions = [
+                (turn.cos(), level(middle - split, turn.sin())),
+                (turn.sin(), level(middle + split, turn.cos())),
+            ];
+            let first = level(bare[0], 1e-3);
+            // The one with most of the level is the reactant's. Both can be where they have it in half.
+            let most = solutions.iter().filter(|(share, _)| share * share > 0.49);
+            let exact: Vec<[Decaying; 2]> = most.map(|(_, own)| [first, *own]).collect();
+            let lowest = bare[1] - coupling - 1e-15;
+            assert!(exact.iter().all(|own| own[1].energy >= lowest));
+            for beta in [300.0, 1000.0, 3000.0] {
+                for known in [&solutions[..0], &solutions[..1], &solutions[1..]] {
+                    let parts = (known.iter()).map(|(share, own)| (c64::new(*share, 0.0), *own));
+                    let lost = lost_level(bare[1], coupling, crossings, parts);
+                    let run = [vec![first], lost].concat();
+                    let away = mean(&run, beta, 0.0).0;
+                    let error = not_known(&run, beta);
+                    for exact in exact.iter().map(|own| mean(own, beta, 0.0).0) {
+                        assert!((away - exact).abs() <= error, "{product} {beta} {exact}");
+                    }
+                }
+            }
+        }
     }
 
     /// The first solution is the first wave, and a combination that solves nothing is like none.

@@ -4046,6 +4046,140 @@ mod tests {
         assert!(var.is_finite() && var >= 0.0, "trace variance {var}");
     }
 
+    struct Saddle;
+
+    impl Pes for Saddle {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            let slopes = |x: &[f64]| [-0.04 * x[0], 0.08 * x[1], 0.1 * x[2]];
+            let energy = |x: &[f64]| slopes(x).iter().zip(x).map(|(g, c)| 0.5 * g * c).sum();
+            PesDeriv {
+                energy: xs.chunks_exact(3).map(energy).collect(),
+                gradient: Some(xs.chunks_exact(3).flat_map(slopes).collect()),
+                hessian: None,
+            }
+        }
+    }
+
+    unsafe extern "C" fn every_variance_rounds_to_zero(
+        _: *mut c_void,
+        _: *const c_void,
+        _: *const f64,
+        _: usize,
+        _: c_int,
+        _: c_int,
+        _: *const f64,
+        _: usize,
+        out: *mut f64,
+        points: usize,
+        _: *mut c_void,
+    ) -> c_int {
+        unsafe { std::slice::from_raw_parts_mut(out, points) }.fill(0.0);
+        GPR_SUCCESS
+    }
+
+    /// What is known along a path through the saddle of one atom between the atoms `held`,
+    /// when gpridge gives each variance of a curvature as zero.
+    fn known_without_variance(
+        held: &[f64],
+        gradient_noise: f64,
+    ) -> Result<crate::dft::OrbitCurvature, SiError> {
+        let atoms = 1 + held.len() / 3;
+        let spec = GpAtomsSpec {
+            atom_types: vec![0; atoms],
+            atomic_nrs: vec![1; atoms],
+            fixed_tail: held.to_vec(),
+        };
+        let mut pes = GpCurvaturePes::without_saddle_hessian(
+            Saddle,
+            &library(),
+            &[0.0; 3],
+            0.0,
+            &spec,
+            HillPolicy::Gp,
+            |cfg| {
+                cfg.sigma2 = 1e-10;
+                cfg.jitter_sigma2 = 1e-12;
+            },
+        )
+        .expect("a process");
+        pes.capi.model_hessian_trace_variance_checked = Some(every_variance_rounds_to_zero);
+        // Pulls along the distances to the held atoms, which add up to zero.
+        let around = held.to_vec();
+        pes.set_full_gradient_hook(move |oracle, x| {
+            let mut full = oracle.evaluate(x, 1, 3, 1).gradient.expect("a gradient");
+            let norm = around.iter().map(|h| h * h).sum::<f64>() / 3.0;
+            for h in around.chunks_exact(3) {
+                let pull = -(0..3).map(|a| full[a] * h[a]).sum::<f64>() / norm;
+                full.extend((0..3).map(|a| pull * (h[a] - x[a])));
+            }
+            Ok(full)
+        });
+        let beside = [
+            [0.1, 0.0, 0.0],
+            [0.0, 0.05, 0.0],
+            [0.0, 0.0, 0.05],
+            [0.0; 3],
+        ];
+        let places: Vec<f64> = [1.0, -1.0]
+            .iter()
+            .flat_map(|side| beside.as_flattened().iter().map(move |c| side * c))
+            .take(7 * 3)
+            .collect();
+        pes.acquire(&places, 7)?;
+        let masses = [1822.8885; 3];
+        crate::dft::learn_curvature_along_orbit(
+            &mut pes,
+            &crate::dft::HillVerifyOrbit {
+                coeff: &[0.0, 0.0, 0.0, 0.05, 0.0, 0.0],
+                correction: &[0.0; 6],
+                k_count: 2,
+                beta: 1.1 * std::f64::consts::TAU / (0.04_f64 / masses[0]).sqrt(),
+                masses: &masses,
+                min_nq: 8,
+                tol: 1e-4,
+                motion: crate::spectral::ExternalMotion::None,
+            },
+            gradient_noise,
+            0.05,
+            &mut crate::CallCounter::default(),
+        )
+    }
+
+    const TETRAHEDRON: [f64; 12] = [
+        -2.8, -2.8, -2.8, 2.8, 2.8, -2.8, 2.8, -2.8, 2.8, -2.8, 2.8, 2.8,
+    ];
+
+    /// gpridge gives a variance below its own rounding as zero. That curvature is known, and
+    /// the forces that it comes from still have their noise.
+    #[test]
+    #[ignore = "needs GPR_CAPI"]
+    fn a_curvature_with_a_variance_below_the_rounding_has_the_noise_of_the_forces() {
+        let known = known_without_variance(&TETRAHEDRON, 1e-4).expect("an error");
+        assert_eq!((known.deviation, known.forces), (0.0, 0), "{known:?}");
+        assert!(
+            known.noise > 0.0 && known.error >= known.noise + known.beside,
+            "{known:?}"
+        );
+        let louder = known_without_variance(&TETRAHEDRON, 2e-4).expect("an error");
+        assert!(
+            (louder.noise / known.noise - 2.0).abs() < 1e-9,
+            "{louder:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs GPR_CAPI"]
+    fn a_surface_without_one_of_the_motions_is_a_refusal_at_a_variance_of_zero() {
+        // An atom alone: the surface has no distance that could change.
+        for noise in [1e-4, 1e-8] {
+            let alone = known_without_variance(&[], noise).expect_err("nothing is known");
+            assert!(alone.to_string().contains("no variance"), "{alone}");
+        }
+        // Without a noise there is nothing that the error could have instead.
+        let silent = known_without_variance(&TETRAHEDRON, 0.0).expect_err("no noise given");
+        assert!(silent.to_string().contains("no variance"), "{silent}");
+    }
+
     #[test]
     fn an_expansion_with_a_gradient_is_consistent() {
         let x0 = dimer(1.2, 0.02);

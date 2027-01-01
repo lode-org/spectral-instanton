@@ -1216,7 +1216,9 @@ pub struct OrbitCurvature {
 ///
 /// - a place on the orbit, or a step beside it, that is outside what the surface knows;
 /// - a motion on which the learned surface does not depend, so that its deviation is zero
-///   and means nothing;
+///   and means nothing. gpridge also gives zero for a variance below its own rounding. That
+///   is a well-known curvature and no refusal, if the curvature is above `gradient_noise /
+///   step`. The noise of that motion is in the error all the same;
 /// - [`SiError::UnsettledCurvature`] when the deviation is still above the noise after as
 ///   many pairs as the nodes of the determinant have axes.
 #[cfg(feature = "gpridge")]
@@ -1276,14 +1278,15 @@ pub fn learn_curvature_along_orbit<O: Pes>(
                         block[cell] * (orbit.masses[cell / d] * orbit.masses[cell % d]).sqrt()
                     })
                     .collect();
-                let (_, vectors) = linalg::eigh(&hessian, d)?;
-                for axis in 0..d {
+                let (curvatures, vectors) = linalg::eigh(&hessian, d)?;
+                for (axis, curvature) in curvatures.iter().enumerate() {
                     let along: Vec<f64> = (0..d * d)
                         .map(|cell| vectors[cell / d * d + axis] * vectors[cell % d * d + axis])
                         .collect();
-                    if pes.hessian_trace_variance(x, &along)? <= 0.0 {
+                    let rounded_away = pes.hessian_trace_variance(x, &along)? <= 0.0;
+                    if rounded_away && (noise <= 0.0 || curvature.abs() <= noise) {
                         return Err(SiError::runtime(
-                            "the learned surface has no variance of the curvature along one direction beside the orbit: it does not depend on that motion, or the noise is too small for its arithmetic",
+                            "the learned surface has no variance of the curvature along one direction beside the orbit, and no curvature above the noise of the forces: it does not depend on that motion, or the noise is too small for its arithmetic",
                         ));
                     }
                 }

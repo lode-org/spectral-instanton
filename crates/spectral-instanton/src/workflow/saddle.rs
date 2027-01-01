@@ -66,7 +66,7 @@ const NO_ROTATION: f64 = 0.75;
 const AS_THE_CURVATURE: f64 = 0.5;
 
 /// Distance in bohr of an atom from the line from which on no error of the forces is asked
-/// about. The atoms of water are this far from a line at 178 degrees, and an error of 1e-4
+/// about. The atoms of water are this far from a line at 170 degrees, and an error of 1e-4
 /// hartree/bohr moves those of a soft bend, 1e-3 hartree/bohr², as far.
 const FAR_OFF: f64 = 10.0 * BENT_DISTANCE;
 /// Smallest curvature of a bend, in hartree/bohr², with which an error of the forces that

@@ -6,7 +6,7 @@
 //! rgpot engine has settings for the noise of its forces.
 
 use super::{HvpSource, PesConfig, RateRecord, WorkflowConfig, WorkflowReport};
-use crate::cold::BEND_LEFT_OPEN;
+use crate::cold::ACROSS_THE_LINE;
 use crate::error::{DETERMINANT_STALLED, PRODUCT_NOISE};
 use crate::forcegate::WRONG_STATE;
 use crate::SiError;
@@ -34,6 +34,8 @@ const CONVERGE_BY: &str = ". If the engine solves a self-consistent field, make 
 const CONVERGE_FOR_THE_BAR: &str = ". If the engine solves a self-consistent field, a lower \
                                     limit of it gives a smaller bar, but may still not reach \
                                     the accuracy that was asked for";
+const FINER_GRID: &str = ". If it integrates on a grid, as density functionals do, a finer grid \
+                          can help";
 const LARGER_STEP: &str = ". A larger hvp_step_bohr divides the noise by the step";
 const SHORTER_STEP: &str = ". Set a shorter hvp_step_bohr";
 
@@ -77,9 +79,10 @@ impl Remedies {
         let bar_only = of(&[THE_DETERMINANT_NEEDS]);
         let advice = [
             (
-                self.engine && (determinant || of(&[TOO_NOISY, BEND_LEFT_OPEN])),
+                self.engine && (determinant || of(&[TOO_NOISY, ACROSS_THE_LINE])),
                 CONVERGE,
             ),
+            (self.engine && of(&[ACROSS_THE_LINE]), FINER_GRID),
             (self.engine && jumps && !bar_only, CONVERGE_BY),
             (self.engine && jumps && bar_only, CONVERGE_FOR_THE_BAR),
             (self.engine && of(&[WRONG_STATE]), START_AGAIN),
@@ -173,7 +176,7 @@ mod tests {
         let noisy = format!("{PRODUCT_NOISE}level=4");
         let stalled = format!("{DETERMINANT_STALLED}level=4");
         let hidden = format!("{TOO_NOISY} to find the saddle");
-        let bent = format!("the orbit is bent, but {BEND_LEFT_OPEN}");
+        let bent = format!("an error {ACROSS_THE_LINE} leaves open how far");
         let accuracy = format!("an error {JUMPING_ERROR}. The accuracy needs less");
         let determinant = format!("an error {JUMPING_ERROR}. {THE_DETERMINANT_NEEDS} less");
         let step = format!("the displacements {STEP_TOO_LONG}");
@@ -181,7 +184,7 @@ mod tests {
             (&noisy, &[CONVERGE], &[CONVERGE, LARGER_STEP]),
             (&stalled, &[CONVERGE], &[CONVERGE, LARGER_STEP]),
             (&hidden, &[CONVERGE], &[CONVERGE]),
-            (&bent, &[CONVERGE], &[CONVERGE]),
+            (&bent, &[CONVERGE, FINER_GRID], &[CONVERGE, FINER_GRID]),
             (&accuracy, &[CONVERGE_BY], &[CONVERGE_BY]),
             (
                 &determinant,

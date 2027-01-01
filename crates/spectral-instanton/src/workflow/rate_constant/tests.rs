@@ -1,3 +1,4 @@
+use super::super::saddle::tests::Bending;
 use super::super::{
     run_generic_monitored, OutputFormat, ProductError, RateRecord, ResonanceSummary,
     SurfaceSnapshot,
@@ -967,42 +968,74 @@ struct AlmostLinear {
 }
 
 impl AlmostLinear {
-    fn force(&self, moved: &[f64]) -> Vec<f64> {
-        let across = [1.0, -2.0, 1.0];
-        let mut force = vec![0.0; 9];
-        for axis in 0..3 {
-            let bend: f64 = (0..3).map(|a| across[a] * moved[3 * a + axis]).sum();
-            let curvature = if axis == 2 { -0.02 } else { 0.01 };
-            for a in 0..3 {
-                force[3 * a + axis] += curvature * bend * across[a];
-            }
-        }
+    /// The bend by its second difference `b` across the line has the energy
+    /// `k (b² - b₀²)² / 8 b₀²`, so no force acts on it on the line. A linear molecule has
+    /// `k b² / 2`.
+    const BEND: f64 = 0.01;
+
+    fn bend_of(x: &[f64]) -> [f64; 3] {
+        [0, 1, 2].map(|axis| x[axis] - 2.0 * x[3 + axis] + x[6 + axis])
+    }
+
+    /// The square of `b₀`, or nothing for a linear molecule.
+    fn bent_by(&self) -> Option<f64> {
+        let bend = Self::bend_of(&self.saddle);
+        let square = bend[0] * bend[0] + bend[1] * bend[1];
+        (square > 1.0e-10).then_some(square)
+    }
+
+    /// The force of a geometry, or its change by `v`.
+    fn slopes(&self, x: &[f64], v: Option<&[f64]>) -> Vec<f64> {
+        let (at, by) = (Self::bend_of(x), v.map(Self::bend_of));
+        let moved: Vec<f64> = match v {
+            Some(v) => v.to_vec(),
+            None => x.iter().zip(&self.saddle).map(|(x, s)| x - s).collect(),
+        };
+        let (square, along) = (at[0] * at[0] + at[1] * at[1], Self::bend_of(&moved)[2]);
+        let across = |axis: usize| {
+            let Some(rest) = self.bent_by() else {
+                return Self::BEND * by.map_or(at[axis], |by| by[axis]);
+            };
+            let stiffness = 0.5 * Self::BEND / rest;
+            by.map_or(stiffness * (square - rest) * at[axis], |by| {
+                let change = 2.0 * (at[0] * by[0] + at[1] * by[1]);
+                stiffness * ((square - rest) * by[axis] + change * at[axis])
+            })
+        };
+        let pull = [across(0), across(1), -0.02 * along];
+        let mut force: Vec<f64> = ([1.0, -2.0, 1.0].iter())
+            .flat_map(|share| pull.map(|pull| share * pull))
+            .collect();
         let stretch = 0.2 * (moved[8] - moved[2]);
         force[8] += stretch;
         force[2] -= stretch;
         force
     }
+
+    fn energy(&self, x: &[f64]) -> f64 {
+        let moved: Vec<f64> = x.iter().zip(&self.saddle).map(|(x, s)| x - s).collect();
+        let at = Self::bend_of(x);
+        let square = at[0] * at[0] + at[1] * at[1];
+        let across = match self.bent_by() {
+            Some(rest) => 0.125 * Self::BEND / rest * (square - rest).powi(2),
+            None => 0.5 * Self::BEND * square,
+        };
+        across - 0.01 * Self::bend_of(&moved)[2].powi(2) + 0.1 * (moved[8] - moved[2]).powi(2)
+    }
 }
 
 impl Pes for AlmostLinear {
     fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, _: u8) -> PesDeriv {
-        let mut energy = Vec::new();
-        let mut gradient = Vec::new();
-        for x in xs.chunks(n_dof) {
-            let moved: Vec<f64> = x.iter().zip(&self.saddle).map(|(x, s)| x - s).collect();
-            let force = self.force(&moved);
-            energy.push(0.5 * force.iter().zip(&moved).map(|(f, x)| f * x).sum::<f64>());
-            gradient.extend(force);
-        }
+        let geometries = || xs.chunks(n_dof);
         PesDeriv {
-            energy,
-            gradient: Some(gradient),
+            energy: geometries().map(|x| self.energy(x)).collect(),
+            gradient: Some(geometries().flat_map(|x| self.slopes(x, None)).collect()),
             hessian: None,
         }
     }
 
-    fn product(&mut self, _: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-        Ok(self.force(v))
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        Ok(self.slopes(x, Some(v)))
     }
 }
 
@@ -1383,5 +1416,35 @@ mod cbe {
         assert!((reaction.barrier_kcal_mol - 15.01).abs() < 0.01);
         assert_eq!(reaction.symmetry_factor, 4.0);
         assert_eq!(reaction.left_out.len(), 3);
+    }
+}
+
+/// A reactant keeps the two rotations of a linear molecule where the engine has the same
+/// error at every geometry, and a bent one tells how far that moves its bend.
+#[test]
+fn a_constant_error_keeps_the_shape_of_a_reactant() {
+    for (off_axis, push) in [
+        (None, 0.0),
+        (None, 1.0e-7),
+        (None, 1.0e-6),
+        (None, 1.0e-5),
+        (Some(1.0e-2), 0.0),
+        (Some(1.0e-2), 1.0e-6),
+        (Some(1.0e-2), 1.0e-5),
+    ] {
+        let mut surface = Bending::new(Target::Minimum, 0.016, off_axis, 0.0).pushed(push);
+        let start = Bending::start(off_axis.map_or(0.0, |off| 3.0 * off / 1.75) + 1.0e-3);
+        let mut calls = Calls::default();
+        let mut part = Part::new(&mut surface, &start, &[0, 1, 2], &mut calls);
+        let body = relax(&mut part, &start, &[20.0 * 1822.888; 9]).expect("a minimum");
+        assert_eq!(body.linear, off_axis.is_none(), "{off_axis:?} {push:e}");
+        assert_eq!(body.curvatures.len(), if body.linear { 4 } else { 3 });
+        let open = body.across_the_line(1.0e3);
+        assert_eq!(open.is_some(), off_axis.is_some() && push > 0.0, "{push:e}");
+        let far = MolecularLine::through(&body.x).expect("line").off_axis;
+        if let (Some(off_axis), Some((error, _))) = (off_axis, open) {
+            let apart = (far / off_axis).ln().abs();
+            assert!(apart <= error && error < 1.0, "{push:e}: {apart} {error}");
+        }
     }
 }

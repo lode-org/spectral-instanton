@@ -216,6 +216,9 @@ fn require_stored_rate(rate: &ColdRate) -> Result<(), SiError> {
     }
     require_stored_opt(rate.energy_bar)?;
     require_finite_stored(rate.from_saddle)?;
+    for size in rate.error_of_the_bend.map_or([0.0; 2], <[f64; 2]>::from) {
+        require_finite_stored(size)?;
+    }
     for noise in [rate.force_noise, rate.measured_noise]
         .into_iter()
         .flatten()
@@ -1105,6 +1108,7 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         phase,
         log_rot,
         linear: None,
+        error_of_the_bend: None,
         log_2sinh,
         b_int,
         meeting: None,
@@ -1354,6 +1358,7 @@ mod tests {
             && bits_opt(left.meeting, right.meeting)
             && left.product_change == right.product_change
             && left.energy_bar == right.energy_bar
+            && left.error_of_the_bend == right.error_of_the_bend
             && left.force_noise == right.force_noise
             && left.measured_noise == right.measured_noise
             && bits(left.orbit_bar, right.orbit_bar)
@@ -1471,6 +1476,7 @@ mod tests {
             phase: 0.25,
             log_rot: -0.75,
             linear: Some(true),
+            error_of_the_bend: None,
             log_2sinh: 0.5,
             b_int: 1.75,
             meeting: Some(0.75),
@@ -2178,6 +2184,10 @@ mod tests {
                 from_saddle: f64::NAN,
                 ..sample_rate(Vec::new())
             },
+            ColdRate {
+                error_of_the_bend: Some((1.0, f64::NAN)),
+                ..sample_rate(Vec::new())
+            },
         ];
         for (field, rate) in spoiled.into_iter().enumerate() {
             fs::write(&path, b"keep").map_err(|err| SiError::runtime(format!("write: {err}")))?;
@@ -2454,8 +2464,9 @@ mod tests {
             Err(SiError::Checkpoint(CheckpointRefusal::Corrupt)) => {}
             other => return Err(SiError::runtime(format!("overflow returned {other:?}"))),
         }
+        let more = payload.len() as u64;
         let mut exceeds = payload;
-        exceeds[trace].copy_from_slice(&1u64.to_le_bytes());
+        exceeds[trace].copy_from_slice(&more.to_le_bytes());
         fs::write(&path, seal(&exceeds))
             .map_err(|err| SiError::runtime(format!("write: {err}")))?;
         match read_cold_ladder_checkpoint(

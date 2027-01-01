@@ -229,17 +229,19 @@ pub(super) fn softest_vibration(curvatures: &[f64]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-/// How far noise in the forces on the path of an orbit moves its atoms along the
+/// How far errors of the forces on the path of an orbit move its atoms along the
 /// softest vibration, such as away from the line of a linear molecule. Without
-/// noise that is rounding.
+/// them that is rounding.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Aside {
-    /// Distance of an atom from its place without noise, in bohr.
+    /// Distance of an atom from its place without them, in bohr.
     pub distance: f64,
     /// The mass-weighted curvature that holds the atoms on it.
     pub bend: f64,
     /// Largest moment about the line that comes from it.
     pub moment: f64,
+    /// Typical size of a component of the error, in hartree/bohr.
+    pub force: f64,
 }
 
 impl Aside {
@@ -257,7 +259,33 @@ impl Aside {
             distance: moved / lightest.sqrt(),
             bend,
             moment: (NOISE_MARGIN * moved).powi(2),
+            force: path_noise(gradient, masses.len())? / (masses.len() as f64).sqrt(),
         })
+    }
+
+    /// Takes the forces `across` the line of a path that lies on it for the error where they
+    /// are larger, and says whether. An error that is the same at every geometry is smooth
+    /// along the path, and [`path_noise`] does not see it.
+    pub(super) fn take(&mut self, across: &[f64], masses: &[f64]) -> bool {
+        let nodes = (across.len() / masses.len()) as f64;
+        let typical = |forces: &[f64]| (dot(forces, forces) / nodes).sqrt();
+        let moved = typical(&mass_scaled(across, masses)) / self.bend;
+        let lightest = masses.iter().copied().fold(f64::INFINITY, f64::min);
+        let distance = moved / lightest.sqrt();
+        if distance.partial_cmp(&self.distance) != Some(std::cmp::Ordering::Greater) {
+            return false;
+        }
+        // Two of the three components of every atom point away from the line.
+        self.force = typical(across) / (masses.len() as f64 * 2.0 / 3.0).sqrt();
+        self.distance = distance;
+        self.moment = (NOISE_MARGIN * moved).powi(2);
+        true
+    }
+
+    /// Whether a straight orbit about to bend can have the moment `found`, however large the
+    /// error of the forces is.
+    pub(super) fn is_visible(found: f64, saddle: f64, masses: &[f64]) -> bool {
+        found <= VISIBLE_BEND * end_of_a_soft_bend(saddle, masses)
     }
 
     /// The moment that noise makes where the orbit is about to bend. Its curvature
@@ -295,6 +323,10 @@ impl Aside {
 /// Largest [`Aside::error_of_a_bend`] of a rate, as large as that by the noise of the
 /// products where a row has no other rate.
 pub(super) const LARGEST_BEND_ERROR: f64 = 3.0;
+
+/// Largest moment about its line at which an orbit counts as almost straight, in units of the
+/// one at which the softness of its bend ends. The atoms are then a quarter of the way there.
+const VISIBLE_BEND: f64 = 1.0 / 16.0;
 
 /// The moment at which the softness of a bend ends: `saddle` for a bent one, and that of
 /// 1 bohr beside a straight one.

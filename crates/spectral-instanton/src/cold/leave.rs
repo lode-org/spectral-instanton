@@ -165,14 +165,18 @@ impl From<&Orbit> for NearOrbit {
 /// Whether the refusal of an orbit search leaves open that an orbit of index one
 /// exists: the search ended on a path with further negative modes, did not come
 /// to the temperature, fell back to the saddle, or stopped on a path that is all
-/// but straight.
+/// but straight or could be by an error of the forces.
 pub(crate) fn may_have_missed(error: &SiError) -> bool {
     match error {
         SiError::Index {
             expected: 1, found, ..
         } => *found > 1,
         SiError::ColdContinuation(_) | SiError::Continuation(_) => true,
-        SiError::Runtime(reason) => reason == DEPENDENT_GENERATORS || reason == chirp::PATH_AT_REST,
+        SiError::Runtime(reason) => {
+            reason == DEPENDENT_GENERATORS
+                || reason == chirp::PATH_AT_REST
+                || reason.starts_with(super::HIDDEN_BEND)
+        }
         _ => false,
     }
 }

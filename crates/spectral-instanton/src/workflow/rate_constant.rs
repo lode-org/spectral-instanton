@@ -22,11 +22,11 @@ use serde::{Deserialize, Serialize};
 use super::further_hill;
 use super::crossover::{self, Estimate};
 use super::reactant_level::Level;
-use super::saddle::{newton_step, shape, strain, Left, Target, NOISE_FACTOR};
+use super::saddle::{bend_change, newton_step, shape, strain, Left, Seen, Target, NOISE_FACTOR};
 use super::symmetry::Path as Places;
 use super::{
-    effective_temperature, read_con, read_xyz, resolve_path, torsion, Formula, Geometry,
-    RateRecord, WorkflowCommand, WorkflowConfig, WorkflowReport,
+    across_the_line, target, effective_temperature, read_con, read_xyz, resolve_path, torsion,
+    Formula, Geometry, RateRecord, WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
 use crate::cartesian::canonical_minimum;
 use crate::cbe::{saddle_log_2sinh, saddle_modes};
@@ -501,15 +501,24 @@ pub(super) fn attach<P: Pes>(
             .map(|(name, body)| (name.as_str(), &body.x))
             .collect();
         let almost_linear = line::warning(&places);
-        Ok((reaction.summary, rows, almost_linear))
+        let warnings: Vec<Vec<String>> = (report.results.iter())
+            .map(|row| {
+                let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+                (names.iter().zip(&reaction.reactants))
+                    .filter_map(|(name, body)| {
+                        across_the_line(name, body.across_the_line(beta)?, target(config))
+                    })
+                    .chain(almost_linear.clone())
+                    .collect()
+            })
+            .collect();
+        Ok((reaction.summary, rows, warnings))
     });
     let (reaction, refusal) = match constants {
-        Ok((summary, rows, almost_linear)) => {
-            for (row, constants) in report.results.iter_mut().zip(rows) {
+        Ok((summary, rows, warnings)) => {
+            for ((row, constants), warnings) in report.results.iter_mut().zip(rows).zip(warnings) {
                 row.rate_constant = constants;
-                if let Some(text) = &almost_linear {
-                    row.warn(text);
-                }
+                warnings.iter().for_each(|text| row.warn(text));
             }
             (Some(summary), None)
         }
@@ -523,6 +532,7 @@ pub(super) fn attach<P: Pes>(
 }
 
 /// One geometry with its harmonic vibrations.
+#[derive(Clone)]
 struct Body {
     /// Bohr.
     x: Vec<f64>,
@@ -540,6 +550,10 @@ struct Body {
     /// Error of the logarithm of the rotation about the long axis, where noise of
     /// the forces hides how far the atoms are from one line.
     turn: f64,
+    /// See [`Seen::bend`].
+    bend: f64,
+    /// See [`Seen::error`].
+    across: f64,
 }
 
 impl Body {
@@ -553,6 +567,12 @@ impl Body {
 
     fn radius(&self) -> f64 {
         radius(&self.x, centre(&self.x, &self.masses))
+    }
+
+    /// See [`Left::across_the_line`].
+    fn across_the_line(&self, beta: f64) -> Option<(f64, f64)> {
+        let error = NOISE_FACTOR * self.turn + bend_change(beta, self.turn, self.bend);
+        (self.turn > 0.0).then_some((error, self.across))
     }
 
     /// `½ gᵀ|H|⁻¹g` for another gradient at the same geometry.
@@ -588,7 +608,7 @@ impl Body {
     /// rotation within `turn`.
     fn vibration_bar(&self, beta: f64) -> Result<f64, SiError> {
         let error = self.curvature_error.unwrap_or(0.0);
-        let mut bar = NOISE_FACTOR * self.turn;
+        let mut bar = self.across_the_line(beta).map_or(0.0, |open| open.0);
         for curvature in self.curvatures.iter().filter(|value| **value > 0.0) {
             let frequency = (curvature - error).sqrt();
             if frequency.is_nan() || frequency <= 0.0 {
@@ -1476,7 +1496,11 @@ fn harmonic<P: Pes>(
 ) -> Result<(Body, Vec<f64>), SiError> {
     let linear = spectral::molecule_is_linear(x, masses)?;
     let modes = saddle_modes(part, x, masses, ExternalMotion::Molecule { linear })?;
-    let gradient = part.point(x)?.1;
+    let mut gradient = part.point(x)?.1;
+    if linear {
+        // Atoms on one line feel no force away from it, so that part is an error.
+        MolecularLine::through(x)?.align(&mut gradient);
+    }
     let (step, offset) = newton_step(&modes, &gradient, masses);
     Ok((
         Body {
@@ -1488,9 +1512,24 @@ fn harmonic<P: Pes>(
             offset,
             curvature_error: modes.enclosure,
             turn: 0.0,
+            bend: 0.0,
+            across: 0.0,
         },
         step,
     ))
+}
+
+/// The minimum at `body`, next to a line, by what [`shape`] saw there.
+fn as_seen<P: Pes>(part: &mut Part<'_, P>, body: &Body, seen: Seen) -> Result<Body, SiError> {
+    Ok(match seen.shape {
+        Shape::Bent { error: turn } => Body {
+            turn,
+            bend: seen.bend,
+            across: seen.error,
+            ..body.clone()
+        },
+        _ => harmonic(part, &seen.on_line, &body.masses)?.0,
+    })
 }
 
 /// A reactant whose centre of mass stays at one place, because the other one
@@ -1545,6 +1584,8 @@ fn relax<P: Pes + Send>(
             offset: 0.0,
             curvature_error: Some(0.0),
             turn: 0.0,
+            bend: 0.0,
+            across: 0.0,
         });
     }
     let mut held = Held {
@@ -1577,21 +1618,21 @@ fn relax<P: Pes + Send>(
         }
         // Rounding or the noise of the forces ends the descent.
         if let Some(found) = best.as_ref().filter(|best| body.offset >= best.offset) {
-            let seen = shape(Target::Minimum, part, &found.x, masses, &[last, step])?;
-            if let Some(seen) = seen {
-                best = match seen.shape {
-                    Shape::Bent { error: turn } => best.map(|body| Body { turn, ..body }),
-                    _ => Some(harmonic(part, &seen.on_line, masses)?.0),
-                };
+            if let Some(seen) = shape(Target::Minimum, part, &found.x, masses, &[last, step])? {
+                best = Some(as_seen(part, found, seen)?);
             }
             break;
         }
         let done = body.offset <= MINIMUM_OFFSET;
         linear = body.linear;
-        best = Some(body);
         if done {
+            best = Some(match shape(Target::Minimum, part, &x, masses, &[])? {
+                Some(seen) => as_seen(part, &body, seen)?,
+                None => body,
+            });
             break;
         }
+        best = Some(body);
         for (value, moved) in x.iter_mut().zip(&step) {
             *value += moved;
         }

@@ -113,7 +113,12 @@ pub(super) fn searched_shift<P: Pes>(
     match linear {
         // The search below bends the path, so its shape is not fixed.
         Some(true) => put_on_its_line(&mut coeff, masses, beta, k_count, map)?,
-        Some(false) => rotor.shape = Some(KnownShape::Bent { error: 0.0 }),
+        Some(false) => {
+            rotor.shape = Some(KnownShape::Bent {
+                error: 0.0,
+                force: 0.0,
+            })
+        }
         None => {}
     }
     let mut machine = machine(pes, system, &found.saddle, rotor.into(), found.omega_b);
@@ -592,6 +597,10 @@ mod tests {
         noise: f64,
         /// Which draw of that error.
         seed: u32,
+        /// Size of an error across the line that is the same at every geometry.
+        push: f64,
+        /// Whether the surface has no finite force where the atoms are on one line.
+        lost_on_a_line: bool,
     }
 
     const PAIRS: [(usize, usize); 3] = [(0, 1), (1, 2), (0, 2)];
@@ -601,12 +610,16 @@ mod tests {
             first: 0.02,
             second: -0.046,
             noise: 0.0,
+            push: 0.0,
+            lost_on_a_line: false,
             seed: 1,
         };
         const STRAIGHTENS: Self = Self {
             first: -0.01,
             second: 0.05,
             noise: 0.0,
+            push: 0.0,
+            lost_on_a_line: false,
             seed: 1,
         };
 
@@ -784,6 +797,13 @@ mod tests {
                 .map(|x| {
                     let mut at = self.at(x, &[0.0; 9]);
                     add_noise(x, &mut at.1, self.noise, self.seed);
+                    for (atom, share) in [0.5, -1.0, 0.5].into_iter().enumerate() {
+                        at.1[3 * atom] += share * self.push;
+                    }
+                    let aside = MolecularLine::through(x).map_or(0.0, |line| line.off_axis);
+                    if self.lost_on_a_line && aside < 1e-12 {
+                        at.1.fill(f64::NAN);
+                    }
                     at
                 })
                 .collect();
@@ -947,6 +967,8 @@ mod tests {
             first: -1.0e-4,
             second: -0.01,
             noise,
+            push: 0.0,
+            lost_on_a_line: false,
             seed: 1,
         };
         let clean = slightly(0.0).rate(1.6, ColdRotors::Any)?.0.log_kappa;
@@ -1031,6 +1053,66 @@ mod tests {
         Ok(())
     }
 
+    /// An error that is the same at every geometry bends a straight orbit, and a longer
+    /// average does not see it. On the line of the orbit it is all that acts across.
+    #[test]
+    fn a_constant_error_does_not_bend_a_straight_orbit() -> Result<(), SiError> {
+        for (surface, ratio) in [
+            (Row::BENDS, 1.2),
+            (Row::BENDS, 1.7),
+            (Row::STRAIGHTENS, 1.5),
+        ] {
+            let clean = surface.rate(ratio, ColdRotors::Any)?.0;
+            for push in [1.0e-7, 1.0e-6, 1.0e-5] {
+                let rate = Row { push, ..surface }.rate(ratio, ColdRotors::Any)?.0;
+                let apart = (rate.log_kappa - clean.log_kappa).abs();
+                assert_eq!(rate.linear, Some(true), "{ratio} {push:e}");
+                assert!(apart <= clean.bar, "{ratio} {push:e}: {apart:e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The line of the orbit is asked for the error that acts across it. Forces that are
+    /// not finite there do not say that there is none.
+    #[test]
+    fn a_line_without_finite_forces_does_not_hide_an_error() {
+        for push in [1.0e-6, 1.0e-5] {
+            let lost_on_a_line = true;
+            let lost = Row {
+                push,
+                lost_on_a_line,
+                ..Row::STRAIGHTENS
+            };
+            let found = lost.rate(1.5, ColdRotors::Any);
+            let found = found.map(|(rate, _)| (rate.linear, rate.log_kappa, rate.bar));
+            assert!(
+                matches!(found, Err(SiError::NonFinite { .. })),
+                "{push:e}: {found:?}"
+            );
+        }
+    }
+
+    /// This orbit is bent in truth, and the error moves its bend.
+    #[test]
+    fn a_constant_error_does_not_straighten_a_bent_orbit() -> Result<(), SiError> {
+        for ratio in [1.9, 3.0] {
+            let clean = Row::BENDS.rate(ratio, ColdRotors::Any)?.0.log_kappa;
+            for push in [1.0e-6, 1.0e-5, 1.0e-4] {
+                let pushed = Row { push, ..Row::BENDS };
+                let rate = pushed.rate(ratio, ColdRotors::Any)?.0;
+                assert_eq!(rate.linear, Some(false), "{ratio} {push:e}");
+                let apart = (rate.log_kappa - clean).abs();
+                assert!(
+                    apart <= rate.bar,
+                    "{ratio} {push:e}: {apart:e} {:e}",
+                    rate.bar
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The harmonic rate of the straight orbit goes to infinity where it bends. With its
     /// shift it lies on the curve through the rates on both sides, far from there.
     #[test]
@@ -1068,6 +1150,8 @@ mod tests {
             first: 0.3,
             second: 0.0,
             noise: 0.0,
+            push: 0.0,
+            lost_on_a_line: false,
             seed: 1,
         };
         let (_, shift, _, calls) = stiff.soft_bend(1.2)?;

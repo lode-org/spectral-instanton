@@ -4,7 +4,8 @@
  *   spring I J K R          K / 2 (r - R)^2 with the distance r of I and J
  *   morse I J D A R         D (1 - exp(-A (r - R)))^2
  *   pull I J G R            G (r - R)
- *   bend I J L A B C        A d^2 + B d^3 + C d^4 with d = r(I, J) - r(I, L) */
+ *   bend I J L A B C        A d^2 + B d^3 + C d^4 with d = r(I, J) - r(I, L)
+ *   cosine I J L G K C      G d + K / 2 d^2 with the cosine C + d of the angle at J */
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -46,6 +47,8 @@ static int read_term(const char *line, term *out)
         out->kind = 'p';
     } else if (sscanf(line, "bend %d %d %d %lf %lf %lf", a, a + 1, a + 2, v, v + 1, v + 2) == 6) {
         out->kind = 'b';
+    } else if (sscanf(line, "cosine %d %d %d %lf %lf %lf", a, a + 1, a + 2, v, v + 1, v + 2) == 6) {
+        out->kind = 'c';
     } else {
         return 0;
     }
@@ -102,6 +105,22 @@ static void push(const double *x, int i, int j, double slope, double *forces)
     }
 }
 
+/* Adds the forces of the angle at `j` whose energy has this slope along its cosine. */
+static void turn(const double *x, int i, int j, int l, double cosine, double slope, double *forces)
+{
+    double sides[2] = {distance(x, i, j), distance(x, l, j)};
+    double scale = slope * hartree / (bohr * bohr);
+    for (int k = 0; k < 3; k++) {
+        double one = (x[3 * i + k] - x[3 * j + k]) / sides[0];
+        double other = (x[3 * l + k] - x[3 * j + k]) / sides[1];
+        double first = scale * (other - cosine * one) / sides[0];
+        double last = scale * (one - cosine * other) / sides[1];
+        forces[3 * i + k] -= first;
+        forces[3 * l + k] -= last;
+        forces[3 * j + k] += first + last;
+    }
+}
+
 int rgpot_engine_force(engine *made, long atoms, const double *x, const int *numbers,
                        double *forces, double *energy, double *variance, const double *box,
                        void *transform, void *user)
@@ -127,6 +146,14 @@ int rgpot_engine_force(engine *made, long atoms, const double *x, const int *num
             sum += v[0] * d * d + v[1] * d * d * d + v[2] * d * d * d * d;
             push(x, a[0], a[1], slope, forces);
             push(x, a[0], a[2], -slope, forces);
+        } else if (one->kind == 'c') {
+            double across = distance(x, a[0], a[2]);
+            double other = distance(x, a[1], a[2]);
+            double cosine =
+                (length * length + other * other - across * across) / (2.0 * length * other);
+            double d = cosine - v[2];
+            sum += (v[0] + 0.5 * v[1] * d) * d;
+            turn(x, a[0], a[1], a[2], cosine, v[0] + v[1] * d, forces);
         } else if (one->kind == 's') {
             sum += 0.5 * v[0] * (length - v[1]) * (length - v[1]);
             push(x, a[0], a[1], v[0] * (length - v[1]), forces);

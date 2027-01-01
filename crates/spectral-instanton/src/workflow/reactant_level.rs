@@ -139,9 +139,16 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
     };
     for row in rows {
         let ratio = row.uniform.as_ref().map(|own| own.temperature_ratio);
-        if row.recommended.is_none() || ratio.is_some_and(|ratio| ratio >= 1.0) {
+        let Some(best) = &row.recommended else {
+            continue;
+        };
+        if ratio.is_some_and(|ratio| ratio >= 1.0) {
             continue;
         }
+        let missed = match best.bar {
+            Some(_) => "and the bar does not contain that",
+            None => "and nothing here says by how much",
+        };
         let check = row.resonance.as_ref();
         let refusal = check.and_then(|check| check.refusal.clone());
         // Where it was refused the row says so itself.
@@ -150,8 +157,8 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
             if let Some(refusal) = refusal.filter(|_| !curved) {
                 row.warn(&format!(
                     "how strongly the path over the barrier is curved was not looked at. Where it \
-                     is, this rate can be too low, and the bar does not contain that. The rate \
-                     over the states of the bend was refused: {refusal}"
+                     is, this rate can be too low, {missed}. The rate over the states \
+                     of the bend was refused: {refusal}"
                 ));
             }
             continue;
@@ -160,15 +167,17 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
             format!("The path to both sides was refused: {refusal}")
         });
         let curvature = if curved {
-            ""
+            String::new()
         } else {
-            "How strongly the path is curved was not looked at either. Where it is, this rate can \
-             be too low, and the bar does not contain that. "
+            format!(
+                "How strongly the path is curved was not looked at either. Where it is, this rate \
+                 can be too low, {missed}. "
+            )
         };
         row.warn(&format!(
             "the lowest level on both sides of the barrier was not looked at. Where {than}, this \
-             rate has energies at which nothing can react and is too high, and the bar does not \
-             contain that. {curvature}{how}"
+             rate has energies at which nothing can react and is too high, {missed}. \
+             {curvature}{how}"
         ));
     }
 }
@@ -867,6 +876,10 @@ fn apply(
         };
     }
     let part = energies.rest.threshold;
+    let held = match best.bar {
+        Some(_) => "which the bar contains",
+        None => "and this rate has no bar for it",
+    };
     if summary.from_path {
         if energies.shift.abs() >= VISIBLE {
             warn(
@@ -875,7 +888,7 @@ fn apply(
                     "part of this rate came from energies below the lowest level of the higher \
                      side of the barrier, where nothing can react. They are left out, which moves \
                      ln kappa by {:.2}. The wave at that level can raise or lower it by up to \
-                     {part:.2}, which the bar contains",
+                     {part:.2}, {held}",
                     energies.shift
                 ),
             );
@@ -900,7 +913,7 @@ fn apply(
         )),
         (true, false) => Some(format!(
             "{below}. A level of a well close to it can still raise or lower ln kappa by up to \
-             {part:.2}, which the bar contains"
+             {part:.2}, {held}"
         )),
         (false, false) if wide => Some(format!(
             "much of this rate comes from energies close to the lowest level of the reactants. The \

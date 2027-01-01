@@ -11,7 +11,8 @@
 //! temperature of the rate. When the product bends down it can go behind a singularity of
 //! `C(s)`, where `S` has a negative eigenvalue, and is then a path over the top of that barrier.
 //! In the inverted regime, and where no path comes from a high temperature, the instanton is the
-//! path in the interval in which the trace converges. The action has no other zero there.
+//! path in the interval in which the trace converges. The action has no other zero there. It can
+//! belong to another crossing of the surfaces than the one at the origin.
 
 use faer::c64;
 use rgsafemath_core::exact_dot_f64;
@@ -67,10 +68,18 @@ impl Correlation {
     /// product at a high temperature, where the path is the one of two lines.
     pub fn path(&self, share: f64) -> Result<QuadraticPath, SiError> {
         let normal = (0.0..=1.0).contains(&share);
-        if let Some(point) = normal.then(|| self.follow(share)).flatten() {
-            return Ok(self.whole(point.share * self.beta, point.hop, true));
+        let followed = normal.then(|| self.coldest_path(share)).flatten();
+        match followed.filter(|(beta, _)| *beta == self.beta) {
+            Some((_, path)) => Ok(path),
+            None => self.convergent_path(),
         }
-        self.convergent_path()
+    }
+
+    /// The path from the crossing at the origin at a high temperature, and the inverse of the
+    /// lowest temperature that it reaches. This is the one of the rate unless the path ends before.
+    pub fn coldest_path(&self, share: f64) -> Option<(f64, QuadraticPath)> {
+        let (beta, point) = self.follow(share)?;
+        Some((beta, self.whole(point.share * beta, point.hop, true)))
     }
 
     /// A time on the product at which the trace converges.
@@ -137,10 +146,10 @@ impl Correlation {
         )))
     }
 
-    /// The path from the crossing at a high temperature, at the temperature of the rate. `None`
-    /// when the origin is not next to the lowest crossing around it, or when the path merges with
-    /// another one on the way.
-    fn follow(&self, share: f64) -> Option<Point> {
+    /// The path from the crossing at a high temperature with the inverse temperature up to which
+    /// it goes: that of the rate, or the one where it merges with another path. `None` when the
+    /// origin is not next to the lowest crossing around it.
+    fn follow(&self, share: f64) -> Option<(f64, Point)> {
         let frequencies = self.states.iter().flat_map(|state| &state.frequencies);
         let fastest = frequencies.map(|w| w.re + w.im).fold(0.0, f64::max);
         let n = self.states[0].slopes.len();
@@ -183,7 +192,7 @@ impl Correlation {
             let Some(found) = found else {
                 step = 0.5 * here;
                 if step < STEPS[2] {
-                    return None;
+                    break;
                 }
                 continue;
             };
@@ -196,7 +205,7 @@ impl Correlation {
             beta = next;
             step = (1.6 * here).min(STEPS[1]);
         }
-        Some(last)
+        Some((beta, last))
     }
 
     /// Whether the turning point of a path was at infinity between two temperatures. Along a

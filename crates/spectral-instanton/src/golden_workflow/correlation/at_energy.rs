@@ -182,7 +182,9 @@ impl Correlation {
         turning: Option<Turning<'_>>,
     ) -> Result<Vec<Average>, &'static str> {
         let nowhere = "their trace diverges on the way of the path";
-        let line = self.line(s).ok_or(nowhere)?;
+        // Behind a singularity of the trace the integral belongs to another path.
+        let elsewhere = || self.smallest_line(self.inside()?);
+        let line = self.line(s).or_else(elsewhere).ok_or(nowhere)?;
         let log = self.log_start(line).ok_or(nowhere)? + self.beta * energy;
         let mut sums = Err(nowhere);
         for count in (1..=WIDTHS.len()).rev() {

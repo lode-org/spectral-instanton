@@ -30,6 +30,8 @@ const SETTLED: f64 = 1e-6;
 /// Largest difference of the energies of the two states along the path of a step, over the thermal
 /// energy.
 const STATIONARY: f64 = 0.1;
+/// Part of the whole time from its ends where the search has only found the end.
+const END: f64 = 1e-4;
 /// Starts for the negative time of an inverted step, over `beta`, and the step of the differences
 /// by it, over itself.
 const INVERTED_STARTS: [f64; 5] = [0.05, 0.2, 0.01, 0.6, 1.2];
@@ -271,6 +273,9 @@ fn inverted(states: [&Principal; 2], beta: f64) -> Option<QuadraticStep> {
                     return None;
                 }
                 let step = (-slope / curvature).clamp(-0.5 * past, past);
+                if past < END * beta {
+                    return None;
+                }
                 if step.abs() < SETTLED * past.max(beta) {
                     return Some(QuadraticStep {
                         log: here + 0.5 * ln_certified(2.0 * PI / curvature),
@@ -348,21 +353,8 @@ pub(crate) fn at_crossing(
         product,
         ..
     } = &principal;
-    // Without a time where the path is stationary, the search can stop close to one of the ends,
-    // where the curvature is only noise.
-    let with_path = |states: [&Principal; 2]| {
-        let value = |time: f64| log_trace(&[(states[0], beta - time), (states[1], time)]);
-        let stationary = |time: f64| {
-            let h = STEP * time.min(beta - time);
-            (value(time + h).zip(value(time - h)))
-                .is_some_and(|(after, before)| beta * (after - before).abs() < STATIONARY * 2.0 * h)
-        };
-        let mut found = between(states, beta, None);
-        let (log, time) = found.find(|(_, time)| stationary(*time))?;
-        Some(QuadraticStep { log, time })
-    };
-    let first = with_path([reactant, bridge]);
-    let second = with_path([bridge, product]).or_else(|| inverted([bridge, product], beta));
+    let first = with_path([reactant, bridge], beta);
+    let second = with_path([bridge, product], beta).or_else(|| inverted([bridge, product], beta));
     let direct = between([reactant, product], beta, product_time).next();
     let factor = direct.and_then(|direct| {
         let mut found = over_bridge_times(&mut principal, beta, gap, NODES, direct).ok()?;
@@ -373,6 +365,35 @@ pub(crate) fn at_crossing(
         factor,
         steps: [first, second],
     })
+}
+
+/// Without a time where the path is stationary, the search can stop close to one of the ends, where
+/// the curvature is only noise.
+fn with_path(states: [&Principal; 2], beta: f64) -> Option<QuadraticStep> {
+    let value = |time: f64| log_trace(&[(states[0], beta - time), (states[1], time)]);
+    let stationary = |time: f64| {
+        let from_end = time.min(beta - time);
+        let h = STEP * from_end;
+        from_end > END * beta
+            && (value(time + h).zip(value(time - h)))
+                .is_some_and(|(after, before)| beta * (after - before).abs() < STATIONARY * 2.0 * h)
+    };
+    let mut found = between(states, beta, None);
+    let (log, time) = found.find(|(_, time)| stationary(*time))?;
+    Some(QuadraticStep { log, time })
+}
+
+/// The step between two surfaces that are quadratic around its own hop, inverted or not.
+pub(crate) fn step_between(states: [&Local; 2], beta: f64) -> Option<QuadraticStep> {
+    let [first, second] = states.map(|state| Principal::new(state).ok());
+    let states = [&first?, &second?];
+    with_path(states, beta).or_else(|| inverted(states, beta))
+}
+
+/// The inverted step between two surfaces that are quadratic around its own hop.
+pub(crate) fn inverted_between(states: [&Local; 2], beta: f64) -> Option<QuadraticStep> {
+    let [first, second] = states.map(|state| Principal::new(state).ok());
+    inverted([&first?, &second?], beta)
 }
 
 /// Where the paths between two surfaces change the state.
@@ -550,6 +571,29 @@ mod tests {
             let found = at_crossing([&reactant, &bridge(above), &reactant], BETA, None).unwrap();
             assert_eq!(found.steps[0].is_some(), met);
         }
+    }
+
+    #[test]
+    fn the_end_of_the_times_is_no_path() {
+        let one = |energy: f64, slope: f64, curvature: f64| Local {
+            energy,
+            gradient: vec![slope],
+            hessian: vec![curvature],
+        };
+        // The search over the times stops at 1199.989 with a rate that is 200 times too low, and the
+        // path of this step is past their end.
+        let states = [
+            one(0.0, -5.703_427e-4, 3.599_975e-5),
+            one(1.866_940e-3, -8.875_983e-4, 5.607_680e-5),
+        ];
+        let step = step_between(states.each_ref(), BETA).unwrap();
+        assert!((step.time - 1228.5).abs() < 0.5, "{step:?}");
+        // Here it stops at 0.086, and there is no path past the end either.
+        let states = [
+            one(0.0, 4.102_902e-5, 1.183_380e-5),
+            one(3.406_461e-3, 6.768_630e-4, -2.916_336e-6),
+        ];
+        assert!(step_between(states.each_ref(), BETA).is_none());
     }
 
     #[test]

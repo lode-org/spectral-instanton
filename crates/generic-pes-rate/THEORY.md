@@ -97,7 +97,9 @@ The refinement is an index-1 Newton step on the bead action.
 The phase direction and the translations are projected out of the step.
 The negative curvature stays in the Hessian, so the search does not fall
 into a minimum of the action.
-The linear solve is the cyclic block factorization.
+The step is taken in the coordinates `sqrt(m) x`, where the spring between
+two beads is the same for every mass.
+The linear solve is the cyclic block factorization of `rgsaddle`.
 It has no coordinate cap at 1024.
 
 ## Measure
@@ -234,6 +236,33 @@ formula.
 A diagonal entry the block factorization would replace by ±1 is refused.
 That replacement changes later Schur complements, so it is not reported
 as an exact inertia.
+
+A ring without a time motion, that of a reactant, has to be free of zeros
+altogether.
+The elimination does not see one: its last block is then rounding and is
+compared with its own size.
+So the eigenvalues below `+2w` and below `−2w` are counted first, and the ring
+is refused if the counts differ.
+`w` is how far the elimination can displace an eigenvalue:
+
+`w = 7 (n + 2) ε ‖M‖`, `‖M‖ ≤ max_i ‖D_i‖ + 2 s`
+
+with `n` coordinates, the spring `s = (P/β)²`, the rounding unit
+`ε = 2.2e-16` and `‖D_i‖` the largest row sum of a diagonal block.
+If no bead has a negative curvature, `D_i ≥ 2 s`, every block
+`F_i = D_i − s² F_(i−1)⁻¹` lies between `s` and `D_i`, and nothing grows
+along the ring.
+The seven are three for a block (its eigenvalues, its inverse, the
+difference), two for the closing block and two for the matrix itself (the
+masses and the change of the basis).
+An eigenvalue up to `w` is refused for certain, and one above `3 w` is not
+refused.
+Two assumptions are in it: that the eigenvalues of a block are off by no more
+than `(n + 2) ε ‖D_i‖`, which is the usual rule and not proven for the
+eigensolver, and that no bead has a negative curvature.
+In 2300 random rings of 1 to 30 coordinates and 8 to 2048 beads the
+displacement was at most `0.017 w`.
+
 The time quasimode carries a residual `r = ‖(M − ρ I) v‖`.
 Block inertia of `M − σ I` and `M + σ I` counts eigenvalues in
 `[-σ, σ)`.
@@ -257,7 +286,7 @@ On the 2048-bead Eckart ring that count is 1.
 The spectral crate uses it for coefficient steps and for lowering a
 double well.
 A minimum step follows the negative curvature off the instanton.
-This crate leaves `rgmin` unused on the bead saddle.
+For the bead saddle this crate takes only vector products from `rgmin`.
 
 The bead saddle needs a full Cartesian Hessian on every bead.
 For 762 degrees of freedom that block is `762` by `762`.
@@ -271,8 +300,8 @@ The structured scalar-chain spectrum and that dense spectrum differ by
 The block score's kept logarithm agrees with the structured product to
 `2e-9`, with one kept negative and four modes removed.
 The same shape at 64 beads, through
-`refine_index1` and `rate_from_well`, finished in about `840` s with a
-high-water mark of `2.61` GB.
+`refine_index1` and `rate_from_well`, finished in about `300` s with a
+high-water mark of `2.80` GB.
 That public path allocated no dense ring, removed four modes, and kept
 one negative eigenvalue.
 It is not a molecular rate.

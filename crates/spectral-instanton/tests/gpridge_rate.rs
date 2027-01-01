@@ -1,0 +1,172 @@
+//! Programs that call a gpridge library, on surfaces that cost nothing.
+#![cfg(all(feature = "gpridge", feature = "con", unix))]
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Value};
+
+fn library() -> PathBuf {
+    std::env::var_os("GPR_CAPI")
+        .expect("GPR_CAPI names the gpridge library")
+        .into()
+}
+
+fn directory(name: &str) -> PathBuf {
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(&directory).expect("create the directory");
+    directory
+}
+
+/// ln κ and the bar of two hydrogen atoms at 230 K with a barrier along their bond.
+fn bond_rate(place: &Path, name: &str, surface: &str) -> (f64, f64) {
+    let config = place.join(format!("{name}.toml"));
+    std::fs::write(
+        &config,
+        format!(
+            "temperatures = [230]\ntarget = 1e-2\n[system]\nname = \"bond\"\n\
+             geometry = \"bond.xyz\"\nmasses_amu = [1.00794, 1.00794]\nmolecule = true\n{surface}"
+        ),
+    )
+    .expect("write the configuration");
+    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .arg("rate")
+        .arg(&config)
+        .output()
+        .expect("run spectral-instanton");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{name}: {error}: {errors}"));
+    let row = &report["results"][0];
+    let number = |value: &Value| value.as_f64().unwrap_or_else(|| panic!("{name}: {row}"));
+    (
+        number(&row["ln_kappa"]),
+        number(&row["stopping_bar"]["total"]),
+    )
+}
+
+#[test]
+#[ignore = "needs GPR_CAPI"]
+fn a_learned_curvature_gives_the_rate_of_the_surface() {
+    let place = directory("gpridge-bond");
+    let engine = place.join("bond.so");
+    let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(&engine)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgpot_polynomial_bond.c"))
+        .arg("-lm")
+        .status()
+        .expect("run the C compiler");
+    assert!(built.success());
+    let (bond, half_curvature) = (4.0, -0.016_35);
+    std::fs::write(
+        place.join("bond.txt"),
+        format!("{bond} 50 0.016 0 {half_curvature} 0 0.0041769140625 0 0 0 0"),
+    )
+    .expect("write the surface");
+    std::fs::write(
+        place.join("bond.xyz"),
+        format!("2\n\nH 0 0 0\nH 0 0 {}\n", bond * 0.529_177_210_903),
+    )
+    .expect("write the saddle");
+    let mut hessian = [0.0; 36];
+    for (row, column, sign) in [(2, 2, 1.0), (2, 5, -1.0), (5, 2, -1.0), (5, 5, 1.0)] {
+        hessian[6 * row + column] = sign * 2.0 * half_curvature;
+    }
+    let bytes: Vec<u8> = hessian.iter().flat_map(|h: &f64| h.to_le_bytes()).collect();
+    std::fs::write(place.join("saddle.bin"), bytes).expect("write the Hessian");
+
+    let engine = "kind = \"rgpot\"\nengine = \"bond.so\"\nconfig = \"bond.txt\"\n";
+    let (exact, bar) = bond_rate(&place, "exact", &format!("[pes]\n{engine}"));
+    let learned = format!(
+        "[pes]\nkind = \"gpridge\"\ncapi = {:?}\nsaddle_hessian = \"saddle.bin\"\n\
+         hill_true = true\n[pes.oracle]\n{engine}",
+        library()
+    );
+    let (rate, own) = bond_rate(&place, "learned", &learned);
+    assert!((rate - exact).abs() <= bar + own, "{rate} and {exact}");
+}
+
+/// A tantalum atom at `x` between four that are held, in a cell of 9 angstrom.
+fn cell(place: &Path, name: &str, x: f64) -> PathBuf {
+    let file = place.join(name);
+    std::fs::write(
+        &file,
+        format!(
+            "{name}\nspectral-instanton\n9.0 9.0 9.0\n90.0 90.0 90.0\n\n\n2\n4 1\n\
+             180.94788 180.94788\nTa\nCoordinates of Component 1\n1.5 1.6 1.4 1 0\n\
+             4.6 4.5 1.5 1 1\n4.5 1.4 4.6 1 2\n1.4 4.6 4.5 1 3\n\
+             Ta\nCoordinates of Component 2\n{x} 3.0 3.0 0 4\n"
+        ),
+    )
+    .expect("write the cell");
+    file
+}
+
+/// Answer every request with the force of a double well along x.
+fn serve(listener: UnixListener) {
+    const HALF: f64 = 0.6;
+    const HEIGHT: f64 = 0.16;
+    const STIFF: f64 = 6.0;
+    let (mut stream, _) = listener.accept().expect("the program connects");
+    let requests = BufReader::new(stream.try_clone().expect("the other half of the socket"));
+    for request in requests.lines().map_while(Result::ok) {
+        let request: Value = serde_json::from_str(&request).expect("a request");
+        if request["positions_a"].is_null() {
+            return;
+        }
+        let [x, y, z] = [12, 13, 14].map(|i| request["positions_a"][i].as_f64().unwrap() - 3.0);
+        let s = x / HALF;
+        let energy = HEIGHT * (s * s - 1.0).powi(2) + 0.5 * STIFF * (y * y + z * z);
+        let along = -4.0 * HEIGHT * s * (s * s - 1.0) / HALF;
+        let mut forces = [0.0; 15];
+        forces[12..].copy_from_slice(&[along, -STIFF * y, -STIFF * z]);
+        let answer = json!({"energy_ev": energy, "forces_ev_a": forces, "wall_s": 0.0});
+        writeln!(stream, "{answer}").expect("answer");
+    }
+}
+
+#[test]
+#[ignore = "needs GPR_CAPI"]
+fn the_dft_ladder_prints_the_version_of_the_library() {
+    let place = directory("gpridge-ladder");
+    let socket = place.join("worker.sock");
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).expect("bind the socket");
+    std::thread::spawn(move || serve(listener));
+    let output = Command::new(env!("CARGO_BIN_EXE_si-gpridge-cpmd"))
+        .args(["--dft", "--samples", "1", "--temperatures", "10000"])
+        .args(["--gradient-noise", "1e-6"])
+        .arg("--capi")
+        .arg(library())
+        .arg("--dft-sock")
+        .arg(&socket)
+        .arg("--reactant")
+        .arg(cell(&place, "reactant.con", 2.4))
+        .arg("--saddle")
+        .arg(cell(&place, "saddle.con", 3.0))
+        .arg("--product")
+        .arg(cell(&place, "product.con", 3.6))
+        .arg("--out")
+        .arg(&place)
+        .output()
+        .expect("run si-gpridge-cpmd");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    let rows: Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {errors}"));
+
+    let (mut major, mut minor) = (0, 0);
+    unsafe {
+        let library = libloading::Library::new(library()).expect("the library");
+        let version: libloading::Symbol<unsafe extern "C" fn(*mut i32, *mut i32)> =
+            library.get(b"gpr_abi_version\0").expect("its version");
+        version(&mut major, &mut minor);
+    }
+    assert_eq!(
+        rows[0]["gpridge_abi"],
+        json!(format!("{major}.{minor}")),
+        "{rows}"
+    );
+}

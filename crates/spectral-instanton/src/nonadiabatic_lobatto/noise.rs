@@ -83,6 +83,44 @@ impl LobattoGoldenRate {
         noise: &mut dyn FnMut(usize) -> Vec<f64>,
         shares: &mut Shares,
     ) -> Result<f64, SiError> {
+        let (mesh, z) = (&self.orbit.mesh, &self.orbit.dofs);
+        let sampled = self
+            .hessians
+            .as_ref()
+            .and_then(|taken| taken.sampled.as_ref());
+        let Some(sampled) = sampled else {
+            return self.change_by_hessians(&mut |alpha, _| noise(alpha));
+        };
+        let sampled = sampled.only_noise(noise);
+        self.change_at_nodes(&mut |alpha, nodes, _| {
+            let place = |&(element, xi): &(usize, f64)| (alpha, element, xi.to_bits());
+            if !nodes.iter().all(|node| shares.contains_key(&place(node))) {
+                let found = sampled.shares(mesh, z, alpha, nodes)?;
+                shares.extend(nodes.iter().map(place).zip(found));
+            }
+            let one = |node: &(usize, f64)| sampled.with_shares(alpha, &shares[&place(node)]);
+            Ok(nodes.iter().map(one).collect())
+        })
+    }
+
+    /// Change of `ln(k Z_R)` when `change` is added to the Hessian on the reactant, `0`, or the
+    /// product at each geometry of the path, which stays. The solve needs
+    /// [`LobattoGoldenOptions::keep_hessians`](super::LobattoGoldenOptions::keep_hessians).
+    pub(crate) fn change_by_hessians(
+        &self,
+        change: &mut dyn FnMut(usize, &[f64]) -> Vec<f64>,
+    ) -> Result<f64, SiError> {
+        let d = self.orbit.masses.len();
+        self.change_at_nodes(&mut |alpha, _, points| {
+            Ok(points.chunks_exact(d).map(|x| change(alpha, x)).collect())
+        })
+    }
+
+    /// The same with the changes at some nodes of one surface, whose geometries come with them.
+    fn change_at_nodes(
+        &self,
+        changes: &mut dyn FnMut(usize, &[(usize, f64)], &[f64]) -> Result<Vec<Vec<f64>>, SiError>,
+    ) -> Result<f64, SiError> {
         let orbit = &self.orbit;
         let taken = (self.hessians.as_ref())
             .ok_or_else(|| SiError::value("the Hessians of this path were not kept"))?;
@@ -90,23 +128,9 @@ impl LobattoGoldenRate {
         let d = masses.len();
         // The solve leaves nothing of the noise in the rigid motions of a free molecule.
         let still = vec![0.0; d];
-        let sampled = taken.sampled.as_ref();
-        let sampled = sampled.map(|sampled| sampled.only_noise(noise));
-        let mut noisy = |alpha: usize, nodes: &[(usize, f64)], hessians: &[Vec<f64>]| {
+        let mut changed = |alpha: usize, nodes: &[(usize, f64)], hessians: &[Vec<f64>]| {
             let points = path_points(mesh, z, alpha, nodes)?;
-            let changes: Vec<_> = match &sampled {
-                Some(sampled) => {
-                    let place = |&(element, xi): &(usize, f64)| (alpha, element, xi.to_bits());
-                    if !nodes.iter().all(|node| shares.contains_key(&place(node))) {
-                        let found = sampled.shares(mesh, z, alpha, nodes)?;
-                        shares.extend(nodes.iter().map(place).zip(found));
-                    }
-                    let one =
-                        |node: &(usize, f64)| sampled.with_shares(alpha, &shares[&place(node)]);
-                    nodes.iter().map(one).collect()
-                }
-                None => nodes.iter().map(|_| noise(alpha)).collect(),
-            };
+            let changes = changes(alpha, nodes, &points)?;
             let one = |((x, hessian), mut change): ((&[f64], &Vec<f64>), Vec<f64>)| {
                 if taken.free {
                     change = ward_project_hessian(x, &still, masses, &change)?;
@@ -118,8 +142,8 @@ impl LobattoGoldenRate {
             known.map(one).collect::<Result<Vec<_>, SiError>>()
         };
         let along = [
-            noisy(0, &mesh.nodes(0), &taken.path[0])?,
-            noisy(1, &mesh.nodes(1), &taken.path[1])?,
+            changed(0, &mesh.nodes(0), &taken.path[0])?,
+            changed(1, &mesh.nodes(1), &taken.path[1])?,
         ];
         let time = path_time_curvature(
             masses,
@@ -151,7 +175,7 @@ impl LobattoGoldenRate {
                             .ok_or_else(|| SiError::value("a swept node has no stored Hessian"))?;
                         known.push(hessian.clone());
                     }
-                    noisy(alpha, nodes, &known)?
+                    changed(alpha, nodes, &known)?
                 };
                 match part {
                     SurfacePart::Whole => Ok(hessians),

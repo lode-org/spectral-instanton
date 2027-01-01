@@ -4,7 +4,7 @@
 * Before you start
 Prerequisites for the two analytic examples (Eckart and proton):
 
-- Linux on x86-64, and a Rust toolchain through rustup. The crate pins Rust 1.89.0 in =rust-toolchain.toml=; rustup installs it on first use.
+- Linux on x86-64, and a Rust toolchain through rustup. The crate pins Rust 1.91.1 in =rust-toolchain.toml=; rustup installs it on first use.
 - A system LAPACK and BLAS (=liblapack-dev libblas-dev= on Debian or Ubuntu), a C compiler, CMake, and =git=.
 - Network access on the first build, for the dependencies from crates.io.
 
@@ -343,8 +343,18 @@ This engine does not reach =strictness = "certified"=. A larger =hvp_step_bohr= 
 
 Any rgpot engine that implements the registered generic engine ABI can replace xtb by changing only =pes.engine= and =pes.config=.
 
+* Optional: a rate from few forces and Hessians
+*Needs:* the C library of [[https://github.com/TheochemUI/gpridge][gpridge]] 2.0.0 to 2.2.0, and the H + CH4 surface of the section above. Set =surrogate.library= in the configuration to the path of the gpridge library. It is loaded when the run starts, so the crate needs no feature.
+
+#+begin_src sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/h-ch4-cbe-surrogate.toml
+#+end_src
+
+The orbit and its determinant are solved on a Gaussian process that learns forces and Hessians, for surfaces where each of them is expensive. This run asks for 27 forces and 10 Hessians. =target= is the largest accepted error of =ln κ=. The row is =uncertain= and the run ends with exit status 3, because the error of the formula is not in it. [[file:config.org][The configuration page]] describes both settings.
+
 * Optional: gpridge curvature
-*Needs:* the crate built with =--features gpridge=, and the gpridge C API shared library (=libgpr_optim.so=), which is a separate project and is not built or fetched by this repository.
+*Needs:* the crate built with =--features gpridge=, and the gpridge C API shared library (=libgpridge.so=) of version 1.0.0 to 2.2.0, which is a separate project and is not built or fetched by this repository.
 
 #+begin_src sh
 cargo build --release --bin spectral-instanton --features gpridge

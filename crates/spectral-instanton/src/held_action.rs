@@ -1,8 +1,8 @@
-//! Whether the action of rings held at a bend or an angle belongs to its slope.
+//! Whether the action of rings held at a bend, at an angle or along a soft direction
+//! belongs to its slope.
 //!
-//! The forces alone hold a ring at a bend or an angle, and the force of the
-//! constraint is the slope of the action. The action itself takes the energies. A
-//! step of the energy between two rings that leaves the forces as they are moves
+//! The forces alone hold a ring there, and the force of the constraint is the slope
+//! of the action. The action itself takes the energies. A step of the energy between two rings that leaves the forces as they are moves
 //! the action and not the slope, so the integral of the slope shows it.
 
 use rgsafemath_core::log_sum_exp_certified;
@@ -22,9 +22,9 @@ const LARGEST_SWING: f64 = 5.0;
 /// In the reason of a refused integral whose energies do not belong to its forces.
 /// The rate that is left does not hold what the soft mode does.
 pub(crate) const MISFIT: &str =
-    "between the orbit and the same orbit bent or turned do not fit its gradients";
+    "between the orbit and the same orbit bent, turned or moved do not fit its gradients";
 
-/// A ring held at a bend or an angle.
+/// A ring held at a bend, at an angle or at a place along a direction.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Place {
     pub(crate) at: f64,

@@ -9,37 +9,39 @@ readme = "README.md"
 repository = "https://github.com/lode-org/spectral-instanton"
 keywords = ["instanton", "tunnelling", "rate-theory", "chemistry", "spectral"]
 categories = ["science", "mathematics", "command-line-utilities"]
-rust-version = "1.89"
+rust-version = "1.91.1"
 # Distributed through its repository.
 publish = false
 
 [dependencies]
 dlpk = { version = "0.1.5", features = ["ndarray"] }
-eindir-core = { version = "0.6.0", features = ["capi"] }
-gauss-jacobi-quad = { version = "0.6.0", default-features = false, features = ["spectral"] }
+eindir-core = { version = "0.8.1", features = ["capi"] }
+gauss-jacobi-quad = { version = "0.6.5", default-features = false, features = ["spectral"] }
 # Dense and sparse complex LU, QR, SVD and symmetric eigensolves; the same
 # faer line rgsaddle builds on. Sequential inside: parallelism is over energies.
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 lapack = "0.19"
 libc = "0.2"
 libm = "=0.2.16"
-rgsafemath-core = { version = "0.12", features = ["ndarray"] }
+rgsafemath-core = { version = "0.20.6", features = ["ndarray"] }
 libloading = "0.8"
 rayon = "1.12.0"
 # rgsaddle asks for the same two versions. The C ABI of each may be linked once.
-linkcell = { version = "0.8.7", default-features = false }
-minimage = { version = "0.3.5", default-features = false, features = ["capi"] }
-# CON spec v4. readcon-db 0.4 has the same requirement, so a program that links
-# both keeps one copy.
-readcon-core = { version = "0.27.3", default-features = false }
-# IEEE 1788.1 binary64 intervals with exact directed rounding; 0.2 needs rustc 1.89.
+linkcell = { version = "0.10.0", default-features = false }
+minimage = { version = "0.4.0", default-features = false, features = ["capi"] }
+# CON spec v4.
+readcon-core = { version = "0.28.0", default-features = false }
+# IEEE 1788.1 binary64 intervals with exact directed rounding.
 maryada = "=0.2.1"
 ndarray = "0.17"
-rgmin = { version = "2", default-features = false }
-rgsaddle = { version = "3.3", default-features = false, features = ["faer"] }
-# Fixed-energy line instanton, which rgsaddle does not carry.
-rginstanton = { version = "0.9", default-features = false }
-rgpot-core = { version = "3.8.0", default-features = false, features = ["engine"] }
+rgmin = { version = "2.4", default-features = false }
+rgsaddle = { version = "4", default-features = false, features = ["faer"] }
+# Fixed-energy line instanton, which rgsaddle does not carry. Release 0.9 brings
+# its own rgsaddle 3, rgsafemath-core 0.12, eindir-core 0.6, linkcell 0.8 and
+# minimage 0.3. Give it only plain numbers, arrays and its own re-exported types.
+rginstanton = { version = "0.9.1", default-features = false }
+# Release 4.1 keeps a linkcell 0.9 of its own, which no type here comes from.
+rgpot-core = { version = "4.1.1", default-features = false, features = ["engine"] }
 rustfft = "6.2"
 twofloat = "0.8.4"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -54,7 +56,7 @@ pyo3 = { version = "0.30.1", features = ["extension-module"], optional = true }
 # LGPL-3.0-or-later through GMP and MPFR. The `default = []` build uses
 # the `f64` path. `certify_mpfr` links `rug`.
 rug = { version = "1.30.0", default-features = false, features = ["float"], optional = true }
-rgconf = { version = ">=0.6.0, <0.9.0", optional = true }
+rgconf = { version = "0.10.0", optional = true }
 
 [build-dependencies]
 capnpc = { version = "0.20", optional = true }

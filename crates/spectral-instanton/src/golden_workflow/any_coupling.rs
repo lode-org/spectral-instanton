@@ -796,16 +796,20 @@ impl WeakLimit {
         let instanton = rates.reduce(ln_sum);
         let sum = record.state_sum.as_ref();
         let sum = sum.filter(|sum| sum.refusal.is_none());
-        let levels = record.level_mean.as_ref();
-        let method = match (levels, sum) {
-            (Some(_), _) => "levels",
+        let of_bond = record.level_mean.as_ref();
+        let straight = record.straight_levels.as_ref();
+        let straight = straight.filter(|levels| levels.refusal.is_none());
+        let method = match (of_bond.is_some() || straight.is_some(), sum) {
+            (true, _) => "levels",
             (_, Some(_)) => "state-sum",
             _ => "instanton",
         };
         let printed = record.ln_rate.map(|log| log + ln_certified(AU_TIME_S));
         let Some((instanton, printed)) = instanton.zip(printed) else {
             let of_sum = sum.and_then(|sum| sum.instanton.as_ref()?.refusal.clone());
-            let of_levels = levels.and_then(|levels| levels.instanton_refusal.clone());
+            let of_bond = of_bond.and_then(|levels| levels.instanton_refusal.clone());
+            let of_levels =
+                of_bond.or_else(|| straight.and_then(|levels| levels.instanton_refusal.clone()));
             let refusal = of_levels.or(of_sum).unwrap_or_else(|| {
                 refused(&SiError::value(
                     "the golden rule is from an integral over real time",
@@ -1327,6 +1331,9 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
     input_range::require_warm(&config.temperatures, &model)?;
     let mut results = Vec::new();
     let places = Places::default();
+    if let Model::Molecule(molecule) = &model {
+        molecule.expect_rows_at(&config.temperatures);
+    }
     for &temperature in &config.temperatures {
         let beta = 1.0 / (KB_HARTREE * temperature);
         results.extend(match &model {

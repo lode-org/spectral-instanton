@@ -1,7 +1,7 @@
-#+TITLE: Dunham–Kemble Goswami Factor
+#+TITLE: Dunham--Kemble Goswami Factor
 #+OPTIONS: toc:nil num:nil
 
-Near and above the crossover temperature \(T_c\), standard steepest-descent ring-polymer instanton theory diverges because the unstable fluctuation mode passes through zero as the periodic orbit collapses onto the saddle. =spectral-instanton= resolves this regime through a uniform Dunham--Kemble energy integral built from a Chebyshev--Lobatto family of periodic orbits (=dunham_family= and =DunhamFamily::factor=), paired with a clean modular separation between domain physics and numerical integration:
+Near and above the crossover temperature \(T_c\), steepest-descent instanton theory diverges as the unstable mode passes through zero and the orbit collapses onto the saddle. =spectral-instanton= resolves this regime through a uniform Dunham--Kemble energy integral built from a Chebyshev--Lobatto family of periodic orbits (=dunham_family= and =DunhamFamily::factor=), paired with a clean modular separation between domain physics and numerical integration:
 
 - *Domain physics (=spectral_instanton::goswami_factor=)*: assembles the longitudinal orbit moments \(W_0(E)\), \(F(E) = \oint (\mathrm{d}V/\mathrm{d}s)^2\,\mathrm{d}\tau\), and \(H(E) = \oint V_{ss}\,\mathrm{d}\tau\), differentiates the second WKB period \(W_2(E) = \tfrac{1}{24}\,\mathrm{d}H/\mathrm{d}E\), and applies the zero-parameter conformal/drift Padé-\([1/1]\) resummation
 
@@ -12,7 +12,7 @@ W_2^{\mathrm{dyn}}(E) = \frac{W_2(E)}{1 + \max\bigl(0,\, W_{2,\ddagger} - W_2(E)
 - *General quadrature and MCMC (=rgmin::laplace_quad=)*: evaluates the Boltzmann-weighted flux integral around its Laplace mode via 1D Split-Laplace quadrature (placing an automatic seam at \(E = V_\ddagger\)), multivariate Student-\(t\) PSIS-Laplace with Zhang--Stephens \(\hat{k}\), and Neal doubling slice MCMC with Meng--Wong optimal bridge sampling.
 
 * Properties of \(W_2^{\mathrm{dyn}}(E)\)
-1. *Exact through \(O(\hbar^2)\)*: because \(W_{2,\ddagger} - W_2(E) = O(\hbar)\), the denominator only alters \(W_2\) at \(O(\hbar^3)\).
+1. *Exact through \(O(\hbar^2)\)*: with \(W_{2,\ddagger} - W_2(E) = O(\hbar)\), the denominator alters \(W_2\) only at \(O(\hbar^3)\).
 2. *Zero distortion on parabolic and Eckart barriers*: \(W_2(E)\) is constant (\(0\) on a parabola, \(-\pi^2 / (8\alpha)\) on a symmetric Eckart barrier), so \(W_2^{\mathrm{dyn}}(E) \equiv W_2(E)\) identically at every energy.
 3. *Eliminates deep-tunnelling Gaussian overshoot*: on rapidly decaying Gaussian barriers where raw \(W_2(E)\) drifts negative below \(W_{2,\ddagger}\), the conformal/drift Padé denominator cuts deep-tunnelling (\(\rho = 3\)) overshoot by *20.2\(\times\)* at \(\alpha = 12\) (=+11.72%= to =-0.58%=) and *10.9\(\times\)* at \(\alpha = 6\) (=+50.00%= to =+4.57%=).
 

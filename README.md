@@ -151,8 +151,8 @@ Tests that need the H + CH4 surface are marked ignored unless the crate is
 built with `--features cbe-surface`, which needs `python3` and `gfortran`.
 One test (`tests/golden_rule.rs`) runs a reference script and needs
 `python3` with `mpmath`, `numpy` and `scipy`. The tests of the
-`generic-pes-rate` command run a small `python3` program. What the tests
-assume about the BLAS and the C library is listed under
+`generic-pes-rate` command run a small `python3` program. Requirements
+on the BLAS and the C library are listed under
 [limitations](docs/orgmode/limitations.org).
 
 ## Citing

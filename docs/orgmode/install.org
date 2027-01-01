@@ -36,7 +36,7 @@ cargo build --release
 
 The executable is =target/release/generic-pes-rate= under that directory. Its =README.md= shows an input file and a surface computed by another program.
 
-There is no workspace manifest; each crate has its own =Cargo.lock= and its own =target= directory. Checkouts can share a target directory only for =spectral-instanton=, one build at a time, with Cargo started inside the checkout that it builds; otherwise the executable there can be that of another checkout.
+There is no workspace manifest; each crate has its own =Cargo.lock= and its own =target= directory. Checkouts can share a target directory only for =spectral-instanton=, one build at a time, with Cargo started inside the checkout being built; otherwise the executable there can be that of another checkout.
 
 * Test
 #+begin_src sh

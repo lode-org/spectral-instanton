@@ -8913,7 +8913,13 @@ fn forces_across_the_line<P: Pes>(
     let gradient = (pes.try_evaluate(&path, nodes, d, 1)?.gradient)
         .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
     counter.add(nodes, 1);
-    Ok(line.across(&gradient))
+    let across = line.across(&gradient);
+    if !across.iter().all(|force| force.is_finite()) {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("force across the line of the orbit"),
+        });
+    }
+    Ok(across)
 }
 
 /// The straight orbit next to `orbit`. The bonds of a bent path are longer than what

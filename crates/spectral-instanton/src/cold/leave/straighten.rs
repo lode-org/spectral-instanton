@@ -421,6 +421,8 @@ mod tests {
         seed: u32,
         /// Size of an error across the line that is the same at every geometry.
         push: f64,
+        /// Whether the surface has no finite force where the atoms are on one line.
+        lost_on_a_line: bool,
     }
 
     const PAIRS: [(usize, usize); 3] = [(0, 1), (1, 2), (0, 2)];
@@ -431,6 +433,7 @@ mod tests {
             second: -0.046,
             noise: 0.0,
             push: 0.0,
+            lost_on_a_line: false,
             seed: 1,
         };
         const STRAIGHTENS: Self = Self {
@@ -438,6 +441,7 @@ mod tests {
             second: 0.05,
             noise: 0.0,
             push: 0.0,
+            lost_on_a_line: false,
             seed: 1,
         };
 
@@ -561,6 +565,10 @@ mod tests {
                     add_noise(x, &mut at.1, self.noise, self.seed);
                     for (atom, share) in [0.5, -1.0, 0.5].into_iter().enumerate() {
                         at.1[3 * atom] += share * self.push;
+                    }
+                    let aside = MolecularLine::through(x).map_or(0.0, |line| line.off_axis);
+                    if self.lost_on_a_line && aside < 1e-12 {
+                        at.1.fill(f64::NAN);
                     }
                     at
                 })
@@ -719,6 +727,7 @@ mod tests {
             second: -0.01,
             noise,
             push: 0.0,
+            lost_on_a_line: false,
             seed: 1,
         };
         let clean = slightly(0.0).rate(1.6, ColdRotors::Any)?.0.log_kappa;
@@ -821,6 +830,22 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// The line of the orbit is asked for the error that acts across it. Forces that are
+    /// not finite there do not say that there is none.
+    #[test]
+    fn a_line_without_finite_forces_does_not_hide_an_error() {
+        for push in [1.0e-6, 1.0e-5] {
+            let lost_on_a_line = true;
+            let lost = Row { push, lost_on_a_line, ..Row::STRAIGHTENS };
+            let found = lost.rate(1.5, ColdRotors::Any);
+            let found = found.map(|(rate, _)| (rate.linear, rate.log_kappa, rate.bar));
+            assert!(
+                matches!(found, Err(SiError::NonFinite { .. })),
+                "{push:e}: {found:?}"
+            );
+        }
     }
 
     /// This orbit is bent in truth, and the error moves its bend.

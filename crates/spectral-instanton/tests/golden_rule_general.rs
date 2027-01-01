@@ -111,25 +111,25 @@ fn number(row: &Value, field: &str) -> f64 {
 
 const GENERAL: &str = "general_method = {}\ntemperatures = [500.0, 400.0]";
 
+/// The molecule has two equal crossings, and the walkers of one can reach the other, so the rate must
+/// not count them twice. The exact values are from waves of the product in the three inner
+/// directions, with the same window of energies and a classical rotation.
 #[test]
-fn it_has_the_rate_of_the_instanton_for_few_calls() {
+fn it_has_the_exact_rate_over_two_crossings_for_few_calls() {
     let found = rows(&command("rate", EQUAL, 0.0, GENERAL, "json"));
-    let instanton = "temperatures = [500.0, 400.0]";
-    let instanton = rows(&command("instanton", EQUAL, 0.0, instanton, "json"));
     assert_eq!(found.len(), 2);
-    for (row, instanton) in found.iter().zip(&instanton) {
+    for (row, exact) in found.iter().zip([15.43, 14.73]) {
         assert_eq!(row["status"], "approximate", "{row:#}");
-        let away = number(row, "ln_rate") - number(instanton, "ln_rate");
+        let away = number(row, "ln_rate") - exact;
         let error = number(row, "ln_rate_error");
-        assert!(away.abs() < error + 0.1, "{away} and {error}");
-        assert!(error < 2.0, "{row:#}");
+        assert!(away.abs() < error, "{away} and {error}");
+        assert!(away.abs() < 0.3, "{away}");
+        assert!(error < 1.0, "{row:#}");
         assert!(number(row, "noise") <= row["errors"]["paths"].as_f64().unwrap() + 1e-12);
         let parts = row["errors"].as_object().unwrap().values();
         let sum: f64 = parts.map(|part| part.as_f64().unwrap()).sum();
         assert!((sum - error).abs() < 1e-12);
         assert_eq!(number(row, "equivalent_crossings"), 2.0);
-        let share = number(row, "product_time_fraction");
-        assert!((share - number(instanton, "product_time_fraction")).abs() < 0.1);
         assert!(number(row, "engine_calls") < 300.0, "{row:#}");
     }
     assert!(number(&found[1], "engine_calls") < number(&found[0], "engine_calls"));

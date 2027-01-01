@@ -487,6 +487,7 @@ impl<'a> Learning<'a> {
             surfaces: &self.known,
             frame: &self.frame,
             structures: if pair { &self.crossings } else { &self.wells },
+            images: &[],
             pair,
             beta,
             known: None,
@@ -536,7 +537,7 @@ impl<'a> Learning<'a> {
         let mut signs = seeded(&[self.seed, round, 3]);
         let (known, frame) = (&self.known, &self.frame);
         let mut keep = |state: usize, places: Vec<f64>| candidates[state].extend(places);
-        let shares = Share::of(&self.crossings);
+        let shares = Share::of(&self.crossings, &[]);
         for (k, (pair, share)) in pairs.crossings.iter().zip(&shares).enumerate() {
             let sampler = Sampler {
                 surfaces: known,
@@ -580,7 +581,7 @@ impl<'a> Learning<'a> {
                 }
             }
         }
-        let shares = Share::of(&self.wells);
+        let shares = Share::of(&self.wells, &[]);
         for (k, (well, share)) in pairs.wells.iter().zip(&shares).enumerate() {
             let sampler = Sampler {
                 surfaces: known,
@@ -1073,6 +1074,7 @@ mod tests {
                 frame,
                 wells,
                 crossings,
+                images: &[],
                 beta: BETA,
                 window: WINDOW,
                 known: &settled.pairs,
@@ -1083,6 +1085,7 @@ mod tests {
                 frame,
                 wells,
                 crossings,
+                images: &[],
                 beta: BETA,
                 window: WINDOW,
                 known: &[],

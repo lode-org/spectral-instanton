@@ -232,16 +232,17 @@ impl<'a> LearnedMolecule<'a> {
     fn rate(&mut self, beta: f64) -> Result<Counted, SiError> {
         let settled = self.learning.settle(beta)?;
         let learning = &self.learning;
+        let (ways, images, doubts) = self.ways()?;
         let problem = Problem {
             surfaces: learning.surfaces(),
             frame: &learning.frame,
             wells: &learning.wells,
             crossings: &learning.crossings,
+            images: &images,
             beta,
             window: WINDOW,
             known: &settled.pairs,
         };
-        let (ways, doubts) = self.ways()?;
         let rate = problem.rate(self.seed)?;
         let coupling = self.coupling.unwrap_or(learning.coupling);
         Ok(Counted {
@@ -253,9 +254,9 @@ impl<'a> LearnedMolecule<'a> {
         })
     }
 
-    /// Crossings of the shape of this one for each well, and what is open about their count. The
-    /// paths start at one crossing and in one well.
-    fn ways(&self) -> Result<(f64, Vec<String>), SiError> {
+    /// Crossings of the shape of this one for each well, the places of the others, and what is
+    /// open about their count. The paths start at one crossing and in one well.
+    fn ways(&self) -> Result<(f64, Vec<Vec<f64>>, Vec<String>), SiError> {
         let learning = &self.learning;
         let at = |state: usize, place: &[f64]| {
             let point = learning.frame.coordinates(place);
@@ -304,7 +305,7 @@ impl<'a> LearnedMolecule<'a> {
                     .to_string(),
             );
         }
-        Ok((found.ways(kind), doubts))
+        Ok((found.ways(kind), found.images, doubts))
     }
 }
 

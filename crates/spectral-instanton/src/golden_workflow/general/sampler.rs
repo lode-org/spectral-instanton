@@ -39,7 +39,11 @@ pub(super) struct Share {
     which: usize,
 }
 
-/// Squares of the distances between the atoms.
+/// Length in bohr that brings the volume between four atoms to the unit of a square.
+const OVER_VOLUME: f64 = 1.0;
+
+/// Squares of the distances between the atoms, and for four atoms the volume between them, which
+/// has the other sign in the mirror image.
 fn squares<T: Coordinate>(place: &[T]) -> Vec<T> {
     let atoms = place.len() / 3;
     let mut out = Vec::with_capacity(atoms * (atoms - 1) / 2);
@@ -50,16 +54,28 @@ fn squares<T: Coordinate>(place: &[T]) -> Vec<T> {
             out.push(x + y + z);
         }
     }
+    if atoms == 4 {
+        let [a, b, c] =
+            [1, 2, 3].map(|i| [0, 1, 2].map(|k| place[3 * i + k] + place[k].times(-1.0)));
+        let minor = |i: usize, j: usize| b[i] * c[j] + (b[j] * c[i]).times(-1.0);
+        let volume = a[0] * minor(1, 2) + a[1] * minor(2, 0) + a[2] * minor(0, 1);
+        out.push(volume.times(1.0 / OVER_VOLUME));
+    }
     out
 }
 
 impl Share {
-    /// One share for each of `structures`, places of atoms in bohr. None for a single one.
-    pub fn of(structures: &[Vec<f64>]) -> Vec<Option<Self>> {
-        if structures.len() < 2 {
+    /// One share for each of `structures`, places of atoms in bohr. Paths next to one of `others`
+    /// belong to none of them. None for a single structure without others.
+    pub fn of(structures: &[Vec<f64>], others: &[Vec<f64>]) -> Vec<Option<Self>> {
+        if structures.len() + others.len() < 2 {
             return vec![None; structures.len()];
         }
-        let places: Vec<Vec<f64>> = structures.iter().map(|place| squares(place)).collect();
+        let places: Vec<Vec<f64>> = structures
+            .iter()
+            .chain(others)
+            .map(|place| squares(place))
+            .collect();
         let mut nearest = f64::INFINITY;
         for (k, a) in places.iter().enumerate() {
             for b in &places[..k] {
@@ -67,7 +83,7 @@ impl Share {
                 nearest = nearest.min(apart);
             }
         }
-        (0..places.len())
+        (0..structures.len())
             .map(|which| {
                 Some(Self {
                     places: places.clone(),
@@ -436,6 +452,8 @@ fn rows(numbers: &[f64], length: usize, chosen: &[usize]) -> Vec<f64> {
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::super::quadratic::Quadratic;
     use super::super::ring::tests::{pair, UNSTABLE};
     use super::*;
@@ -462,6 +480,25 @@ mod tests {
         fn complex_couplings(&self, _: &[c64]) -> Option<Vec<c64>> {
             None
         }
+    }
+
+    /// A bent frame of four atoms and its mirror image have the same distances.
+    #[test]
+    fn a_path_belongs_to_one_of_two_mirror_images() {
+        let place = |height: f64| {
+            let base = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0];
+            [&base[..], &[-1.0, -1.0, height]].concat()
+        };
+        let [above, below] = [1.0, -1.0].map(place);
+        let alone = Share::of(from_ref(&above), &[]);
+        assert!(alone[0].is_none());
+        let shares = Share::of(from_ref(&above), from_ref(&below));
+        let [Some(own)] = &shares[..] else {
+            panic!("one share for one structure");
+        };
+        assert!(own.at(&above).re > 0.99);
+        assert!(own.at(&below).re < 0.01);
+        assert!((own.at(&place(0.0)).re - 0.5).abs() < 1e-12);
     }
 
     /// Paths of another pair, brought to a pair with a known correlation function.

@@ -261,6 +261,8 @@ pub struct EquivalentCrossings {
 #[derive(Clone, Debug)]
 pub struct Crossings {
     pub kinds: Vec<EquivalentCrossings>,
+    /// The other crossing points that are counted.
+    pub images: Vec<Vec<f64>>,
     /// Distance of the crossing point from the nearest image that counts as the same one although
     /// [`rearrangements`] does not take it for it. Between these two limits it is open whether
     /// there are two.
@@ -542,8 +544,11 @@ pub fn equivalent_crossings(
     let certain = kept.iter().filter(|(_, energy)| *energy < DOUBTFUL_WELL);
     let energy = images.iter().map(|(_, energy, _)| *energy);
     let energy = energy.fold(0.0, f64::max);
+    let other = |image: &Vec<f64>| distance(image, crossing) >= 2.0 * SAME_PLACE;
+    let others = images.into_iter().map(|(image, ..)| image).filter(other);
     Ok(Crossings {
         kinds: found,
+        images: others.collect(),
         undecided_image,
         undecided_minimum: (energy >= DOUBTFUL_WELL).then_some(energy),
         links: links_between(&kept, well),

@@ -95,6 +95,8 @@ pub(super) struct Start<'a, S> {
     pub frame: &'a Frame,
     /// Places of the atoms: crossings for a pair, minima for the reactant alone.
     pub structures: &'a [Vec<f64>],
+    /// Structures like these whose paths do not count.
+    pub images: &'a [Vec<f64>],
     pub pair: bool,
     pub beta: f64,
     /// References of the same structures from before.
@@ -160,7 +162,7 @@ impl<S: Surfaces> Start<'_, S> {
 
     /// One reference for each structure, fitted to where its own paths go.
     pub fn references(&self, effort: Effort, seed: u64) -> Result<Vec<Reference>, SiError> {
-        let shares = Share::of(self.structures);
+        let shares = Share::of(self.structures, self.images);
         let mut out = Vec::with_capacity(self.structures.len());
         for (k, (structure, share)) in self.structures.iter().zip(&shares).enumerate() {
             let seed = seeded(&[seed, k as u64]).bits();

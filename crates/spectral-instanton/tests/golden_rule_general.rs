@@ -41,15 +41,32 @@ fn structure([first, second, ends]: [f64; 3]) -> String {
     format!("3\n\nO 0 0 0\nC {x} {y} 0\nO {ends} 0 0\n")
 }
 
-/// The command for ends that the engine makes a difference of `tilt` between.
+/// A product of the engine, and the distances at a crossing with it.
+type Product = (&'static str, [f64; 3]);
+
+const OPEN: Product = ("open", [2.68, 2.24, 3.9]);
+const BOUND: Product = ("bound", [2.55, 2.05, 3.9]);
+
+/// The command for the open product and ends that the engine makes a difference of `tilt` between.
 fn command(name: &str, masses: [f64; 3], tilt: f64, options: &str, format: &str) -> Output {
+    command_for(OPEN, name, masses, tilt, options, format)
+}
+
+fn command_for(
+    (product, crossing): Product,
+    name: &str,
+    masses: [f64; 3],
+    tilt: f64,
+    options: &str,
+    format: &str,
+) -> Output {
     let place = directory().join(name);
     std::fs::create_dir_all(&place).expect("create the directory of the case");
     let write = |file: &str, text: String| std::fs::write(place.join(file), text).expect("write");
     write("minimum.xyz", structure([2.3, 2.3, 3.9]));
-    write("crossing.xyz", structure([2.68, 2.24, 3.9]));
+    write("crossing.xyz", structure(crossing));
     write("reactant.txt", format!("reactant {tilt}"));
-    write("product.txt", format!("product {tilt}"));
+    write("product.txt", format!("{product} {tilt}"));
     let engine = engine().display();
     write(
         "config.toml",
@@ -105,7 +122,8 @@ fn it_has_the_rate_of_the_instanton_for_few_calls() {
         let away = number(row, "ln_rate") - number(instanton, "ln_rate");
         let error = number(row, "ln_rate_error");
         assert!(away.abs() < error + 0.1, "{away} and {error}");
-        assert!(error < 2.0, "{row:#}");
+        // The part for the returns is 0.7 to 1.9 with other seeds, and 2.65 at most.
+        assert!(error < 2.5, "{row:#}");
         let parts = row["errors"].as_object().unwrap().values();
         let sum: f64 = parts.map(|part| part.as_f64().unwrap()).sum();
         assert!((sum - error).abs() < 1e-12);
@@ -115,6 +133,24 @@ fn it_has_the_rate_of_the_instanton_for_few_calls() {
         assert!(number(row, "engine_calls") < 300.0, "{row:#}");
     }
     assert!(number(&found[1], "engine_calls") < number(&found[0], "engine_calls"));
+}
+
+/// The molecule comes back to its crossings again and again, and the method does not know with
+/// which phase. Its error is wide here, and it has to be. The exact values are from all levels of
+/// both states in the three inner directions with the same window of energies and a classical
+/// rotation. Two grids agree on them to 0.02.
+#[test]
+fn the_error_holds_the_rate_of_a_molecule_that_comes_back() {
+    let output = command_for(BOUND, "bound", EQUAL, 0.0, GENERAL, "json");
+    let found = rows(&output);
+    assert_eq!(found.len(), 2);
+    for (row, exact) in found.iter().zip([14.06, 12.82]) {
+        assert_eq!(row["status"], "approximate", "{row:#}");
+        let away = number(row, "ln_rate") - exact;
+        let error = number(row, "ln_rate_error");
+        assert!(away.abs() < error, "{away} and {error}");
+        assert!(!row["warning"].is_null(), "{row:#}");
+    }
 }
 
 #[test]

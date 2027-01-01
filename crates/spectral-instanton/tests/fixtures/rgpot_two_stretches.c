@@ -1,9 +1,10 @@
 /* An rgpot engine for the states of a molecule A-B-A. The reactant has two equal Morse bonds and a
  * harmonic distance between the ends. The product is lower where one bond is longer than the
- * other, so it crosses the reactant once on each side. It has no force between the ends and
- * pushes both bonds, so the molecule falls apart there. The configuration is text: `reactant` or
- * `product`, then the energy in hartree/bohr by which both states make a difference between the
- * two ends. */
+ * other, so it crosses the reactant once on each side. One of two products is `open`: it has no
+ * force between the ends and pushes both bonds, so the molecule falls apart there. The `bound`
+ * one holds the ends as the reactant does, and the molecule comes back to the crossings. The
+ * configuration is text: `reactant`, `open` or `bound`, then the energy in hartree/bohr by which
+ * all states make a difference between the two ends. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,14 +19,15 @@ static const double range = 1.1;
 static const double rest = 2.3;
 static const double between = 3.9;
 static const double bend = 0.1;
-static const double above = 0.08;
-static const double fall = 0.3;
 static const double steep = 0.9;
-static const double push = 0.1;
 
 typedef struct {
     int product;
     double tilt;
+    double above;
+    double fall;
+    double push;
+    double stiff;
 } engine;
 
 int rgpot_engine_abi_version(void)
@@ -45,7 +47,17 @@ engine *rgpot_engine_create(const void *config, size_t size, char *error, size_t
     }
     memcpy(text, config, size);
     sscanf(text, "%15s %lf", state, &made->tilt);
-    made->product = strcmp(state, "product") == 0;
+    made->product = strcmp(state, "reactant") != 0;
+    made->stiff = bend;
+    if (strcmp(state, "open") == 0) {
+        made->above = 0.08;
+        made->fall = 0.3;
+        made->push = 0.1;
+        made->stiff = 0.0;
+    } else if (strcmp(state, "bound") == 0) {
+        made->above = 0.04;
+        made->fall = 0.2;
+    }
     return made;
 }
 
@@ -80,19 +92,19 @@ int rgpot_engine_force(engine *made, long atoms, const double *x, const int *num
         r[k] = sqrt(square);
     }
     double value = morse(r[0], &slope[0]) + morse(r[1], &slope[1]);
-    double stiff = made->product ? 0.0 : bend;
-    value += 0.5 * stiff * (r[2] - between) * (r[2] - between);
-    slope[2] = stiff * (r[2] - between);
+    value += 0.5 * made->stiff * (r[2] - between) * (r[2] - between);
+    slope[2] = made->stiff * (r[2] - between);
     double unequal = r[0] - r[1];
     value += made->tilt * unequal;
     slope[0] += made->tilt;
     slope[1] -= made->tilt;
     if (made->product) {
         double left = exp(-steep * unequal * unequal);
-        double pull = -2.0 * fall * steep * unequal * left;
-        value += above - fall * (1.0 - left) - push * (r[0] + r[1] - 2.0 * rest);
-        slope[0] += pull - push;
-        slope[1] -= pull + push;
+        double pull = -2.0 * made->fall * steep * unequal * left;
+        value += made->above - made->fall * (1.0 - left);
+        value -= made->push * (r[0] + r[1] - 2.0 * rest);
+        slope[0] += pull - made->push;
+        slope[1] -= pull + made->push;
     }
     *energy = value * hartree;
     memset(forces, 0, 9 * sizeof *forces);

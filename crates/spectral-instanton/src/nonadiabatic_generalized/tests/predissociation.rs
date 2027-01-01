@@ -10,7 +10,7 @@ pub(super) const HYDROGEN: f64 = 1.00782503;
 pub(super) const DEUTERIUM: f64 = 2.01410178;
 pub(super) const TRITIUM: f64 = 3.0160492;
 
-fn curves() -> (BoundCurve, RepulsiveCurve) {
+pub(super) fn curves() -> (BoundCurve, RepulsiveCurve) {
     (
         BoundCurve {
             depth: 8675.0 * WAVENUMBER,

@@ -45,10 +45,10 @@
 use std::f64::consts::{LN_2, PI};
 
 use ndarray::Array2;
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 use serde::Serialize;
 
-use super::on_line::{log_change_along_path, log_change_of_pair};
+use super::on_line::{log_change_along_path, log_change_of_pair, Pair};
 use super::wide_bend::Bend;
 use super::INVERSE_CM;
 use crate::error::SiError;
@@ -75,7 +75,10 @@ const CLASSICAL: f64 = 0.5;
 /// The same for a straight crossing point, whose fourth order has an error of its own.
 const SEAM_ERROR: f64 = 0.1;
 /// Relative difference of the two curvatures of a straight molecule a little off its line.
-const SAME: f64 = 0.01;
+const SAME: f64 = 0.03;
+/// Relative step of a curvature for the slope of a factor. The partition function has rounding
+/// and the end of its basis, which a smaller step would bring out.
+const SMALL: f64 = 1e-3;
 /// Relative size of the last levels and momenta in the partition function.
 const LAST: f64 = 1e-10;
 /// Change of the logarithm of the partition function with a larger basis.
@@ -89,6 +92,8 @@ const FEW_QUANTA: f64 = 12.0;
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct AlmostStraight {
     /// Energy of the straight molecule above the structure, in `cm^-1`.
+    ///
+    /// Not a number where the integral over the bend ends before the line.
     pub barrier_cm1: f64,
     /// Logarithm of the partition function of the bend and the turn about the axis, over that of
     /// a harmonic bend and a rigid rotation.
@@ -114,6 +119,9 @@ struct Correction {
 pub struct NearLine {
     pub reactant: Option<AlmostStraight>,
     pub crossing: Option<AlmostStraight>,
+    /// Whether the factors are from the energies along the whole bend, see
+    /// [`bend_integral`](super::bend_integral), and not from the second derivatives.
+    pub over_all_angles: bool,
     #[serde(skip)]
     error: f64,
     /// Whether the error is the factor of one structure, which the rate does not have because the
@@ -124,6 +132,9 @@ pub struct NearLine {
     /// rate has no factor for them.
     #[serde(skip)]
     wide: [Option<Bend>; 2],
+    /// Whether the harmonic bends are too wide where the rate has the integral over them.
+    #[serde(skip)]
+    soft: [bool; 2],
 }
 
 impl NearLine {
@@ -166,6 +177,27 @@ impl NearLine {
             },
             None => Self::default(),
         })
+    }
+
+    /// With the integrals over the bends of both structures.
+    pub(super) fn over_all_angles([reactant, crossing]: [AlmostStraight; 2]) -> Self {
+        Self {
+            reactant: Some(reactant),
+            crossing: Some(crossing),
+            over_all_angles: true,
+            error: blue_norm2(&[reactant.ln_error, crossing.ln_error]),
+            ..Self::default()
+        }
+    }
+
+    /// With what the times of a path change at the crossing, and what this leaves open.
+    pub(super) fn moved_by_path(mut self, [change, open]: [f64; 2]) -> Self {
+        if let Some(crossing) = &mut self.crossing {
+            crossing.ln_factor += change;
+            crossing.ln_error += open;
+            self.error += open;
+        }
+        self
     }
 
     fn of_both(
@@ -216,6 +248,7 @@ impl NearLine {
             crossing: None,
             error: self.reactant.map_or(0.0, |own| own.ln_error),
             wide: [self.wide[0], None],
+            soft: [self.soft[0], false],
             ..self
         }
     }
@@ -225,6 +258,7 @@ impl NearLine {
     pub(super) fn with_bends(self, bends: [Option<Bend>; 2]) -> Self {
         let [reactant, crossing] = bends.map(|bend| bend.filter(Bend::is_wide));
         Self {
+            soft: [&reactant, &crossing].map(|bend| self.over_all_angles && bend.is_some()),
             wide: [
                 reactant.filter(|_| self.reactant.is_none()),
                 crossing.filter(|_| self.crossing.is_none()),
@@ -235,6 +269,11 @@ impl NearLine {
 
     pub(super) fn has_wide_bend(&self) -> bool {
         self.wide.iter().any(Option::is_some)
+    }
+
+    /// The same with those that have an integral.
+    pub(super) fn has_soft_bend(&self) -> bool {
+        self.has_wide_bend() || self.soft.contains(&true)
     }
 
     /// Refuses a harmonic bend that is wider than the sphere.
@@ -283,6 +322,14 @@ impl NearLine {
             return bends.collect::<Vec<_>>().join("; ");
         }
         let by = exp_certified(self.error);
+        if self.over_all_angles {
+            return format!(
+                "the rate has the integral over the bend, which gives the factor {:.2}, with \
+                 harmonic bonds. Their next order can make it wrong by a factor of {by:.1}, or the \
+                 quantum of the bend",
+                exp_certified(self.ln_factor())
+            );
+        }
         if self.left_out {
             return format!(
                 "the reactant or the crossing point is almost straight, and the energy of the \
@@ -407,28 +454,38 @@ fn along(hessian: &Array2<f64>, direction: &[f64]) -> f64 {
     exact_dot_f64(&force, direction)
 }
 
-/// The distances of the atoms from the long axis and the same turned about it by a right angle,
-/// in mass-weighted coordinates, with the two smallest moments of inertia.
-fn off_axis(x: &[f64], masses: &[f64]) -> Result<([Vec<f64>; 2], [f64; 2]), SiError> {
+/// The atoms from their centre of mass, in mass-weighted coordinates.
+fn from_centre(x: &[f64], masses: &[f64]) -> Vec<[f64; 3]> {
     let mass: Vec<f64> = masses.iter().step_by(3).copied().collect();
     let total = exact_sum_f64(&mass);
     let centre = [0, 1, 2].map(|k| {
         let values: Vec<f64> = x.iter().skip(k).step_by(3).copied().collect();
         exact_dot_f64(&values, &mass) / total
     });
-    let atoms: Vec<[f64; 3]> = (x.chunks_exact(3).zip(&mass))
+    (x.chunks_exact(3).zip(&mass))
         .map(|(atom, mass)| [0, 1, 2].map(|k| mass.sqrt() * (atom[k] - centre[k])))
-        .collect();
+        .collect()
+}
+
+/// Row-major sum of the squares of these places.
+fn spread_of(atoms: &[[f64; 3]]) -> Vec<f64> {
     let mut spread = vec![0.0; 9];
-    for atom in &atoms {
+    for atom in atoms {
         for k in 0..3 {
             for l in 0..3 {
                 spread[3 * k + l] += atom[k] * atom[l];
             }
         }
     }
+    spread
+}
+
+/// The distances of the atoms from the long axis and the same turned about it by a right angle,
+/// in mass-weighted coordinates, with the two smallest moments of inertia.
+fn off_axis(x: &[f64], masses: &[f64]) -> Result<([Vec<f64>; 2], [f64; 2]), SiError> {
+    let atoms = from_centre(x, masses);
     // The molecule is longest along the last direction, which has the smallest moment.
-    let (spreads, axes) = linalg::eigh(&spread, 3)?;
+    let (spreads, axes) = linalg::eigh(&spread_of(&atoms), 3)?;
     let axis = [axes[2], axes[5], axes[8]];
     let mut off = [Vec::with_capacity(x.len()), Vec::with_capacity(x.len())];
     for atom in &atoms {
@@ -456,6 +513,17 @@ pub(super) fn moment_about_axis(
     }
     let (_, [smallest, _]) = off_axis(x, masses)?;
     Ok(Some(smallest))
+}
+
+/// Moments of inertia in mass-weighted units, the one about the long axis first. It is zero for a
+/// straight molecule.
+pub(super) fn principal_moments(x: &[f64], masses: &[f64]) -> Result<[f64; 3], SiError> {
+    let spreads = linalg::eigvalsh_values(&spread_of(&from_centre(x, masses)), 3)?;
+    Ok([
+        spreads[0] + spreads[1],
+        spreads[0] + spreads[2],
+        spreads[1] + spreads[2],
+    ])
 }
 
 /// Logarithm of the partition function of the turn about an axis with this moment of inertia.
@@ -561,17 +629,72 @@ impl BendPlane {
         }))
     }
 
+    /// What [`NearLine::ln_factor`] has from the second derivatives here. The rest is geometry.
+    fn curvatures(&self) -> Vec<f64> {
+        match self {
+            Self::Straight { softest, seam, .. } => {
+                let of_seam = seam.map(|seam| [seam.quartic, seam.share]);
+                [*softest]
+                    .into_iter()
+                    .chain(of_seam.into_iter().flatten())
+                    .collect()
+            }
+            Self::Bent { along, across, .. } => vec![*along, *across],
+        }
+    }
+
+    /// Small changes of [`Self::curvatures`].
+    fn steps(&self) -> Vec<f64> {
+        match self {
+            Self::Straight { softest, seam, .. } => {
+                let of_seam = seam.map(|seam| [seam.quartic.abs().max(f64::MIN_POSITIVE), 1.0]);
+                let sizes = [*softest].into_iter().chain(of_seam.into_iter().flatten());
+                sizes.map(|size| SMALL * size).collect()
+            }
+            // At a minimum there is no curvature across.
+            Self::Bent { along, .. } => vec![SMALL * along; 2],
+        }
+    }
+
+    /// With `step` added to one of [`Self::curvatures`].
+    fn changed(mut self, k: usize, step: f64) -> Self {
+        match (&mut self, k) {
+            (Self::Straight { softest, .. }, 0) => *softest += step,
+            (Self::Straight { seam, .. }, _) => {
+                if let Some(seam) = seam {
+                    *[&mut seam.quartic, &mut seam.share][k - 1] += step;
+                }
+            }
+            (Self::Bent { along, across, .. }, _) => *[along, across][k] += step,
+        }
+        self
+    }
+
+    /// Frequency of the harmonic bend.
+    pub(super) fn quantum(&self) -> f64 {
+        match self {
+            Self::Straight { softest, .. } => softest.sqrt(),
+            Self::Bent { along, .. } => along.sqrt(),
+        }
+    }
+
     pub fn is_straight(&self) -> bool {
         matches!(self, Self::Straight { .. })
     }
 
-    /// The two curvatures of a straight molecule a little off its line. A molecule that is bent,
-    /// however little, has next to none for the turn about its axis.
-    pub fn off_line(&self) -> Option<[f64; 2]> {
+    /// The two bends of a straight molecule a little off its line. A molecule that is bent,
+    /// however little, has next to no curvature for the turn about its axis.
+    pub fn off_line(&self) -> Option<Pair> {
         match self {
-            Self::Bent { along, across, .. } if (along - across).abs() <= SAME * along => {
-                Some([*along, *across])
-            }
+            Self::Bent {
+                square,
+                along,
+                across,
+                ..
+            } if (along - across).abs() <= SAME * along => Some(Pair {
+                curvatures: [*along, *across],
+                fourth_order: (along - across) / (8.0 * square),
+            }),
             _ => None,
         }
     }
@@ -641,6 +764,19 @@ impl BendPlane {
             Ok(found) => found.map_or(0.0, |found| found.ln_factor),
             Err(_) => f64::NAN,
         }
+    }
+
+    /// The factor of the reactant in a rate that has no harmonic bend at the crossing. `None`
+    /// where the turn and the harmonic bend are enough.
+    pub(super) fn alone(
+        &self,
+        crossing: Option<&Self>,
+        beta: f64,
+    ) -> Result<Option<AlmostStraight>, SiError> {
+        if self.is_higher_than(HIGH, beta) {
+            return Ok(None);
+        }
+        Ok(self.correction(crossing, beta)?.map(AlmostStraight::from))
     }
 
     /// Refuses a factor that is too uncertain at the reactant (0) or the crossing (1).
@@ -739,6 +875,52 @@ impl BendPlane {
     }
 }
 
+/// How a number that has a [`BendPlane`] changes with what the plane has from second derivatives,
+/// in first order. The number itself can take long, and noise asks for many small changes.
+pub(super) struct BendSlopes {
+    /// Of [`BendPlane::curvatures`].
+    at: Vec<f64>,
+    slopes: Vec<f64>,
+}
+
+impl BendSlopes {
+    /// Of the number that `of` takes from `plane`. A place without a plane changes nothing.
+    pub fn new(
+        plane: Option<&BendPlane>,
+        of: impl Fn(&BendPlane) -> Result<f64, SiError>,
+    ) -> Result<Self, SiError> {
+        let Some(plane) = plane else {
+            return Ok(Self {
+                at: Vec::new(),
+                slopes: Vec::new(),
+            });
+        };
+        let at = plane.curvatures();
+        let exact = of(plane)?;
+        let slope = |(k, step): (usize, f64)| Ok((of(&plane.changed(k, step))? - exact) / step);
+        let slopes = plane.steps().into_iter().enumerate().map(slope);
+        Ok(Self {
+            slopes: slopes.collect::<Result<_, SiError>>()?,
+            at,
+        })
+    }
+
+    /// Change of the number from the plane of [`Self::new`] to this one at the same structure.
+    pub fn change(&self, plane: Option<&BendPlane>) -> Result<f64, SiError> {
+        if self.at.is_empty() {
+            return Ok(0.0);
+        }
+        let Some(plane) = plane else {
+            return Err(SiError::value("the noise leaves no stable bend"));
+        };
+        let changes = plane.curvatures().into_iter().zip(&self.at);
+        let parts = changes.zip(&self.slopes);
+        Ok(parts
+            .map(|((now, before), slope)| slope * (now - before))
+            .sum())
+    }
+}
+
 /// The bends of a straight molecule, when the other structure of the rate is bent.
 struct PairOfBends {
     softest: f64,
@@ -790,6 +972,21 @@ impl PairOfBends {
             quantum = (self.softest + 8.0 * quartic * mean).sqrt();
         }
         form.log_partition(quantum, beta)
+    }
+}
+
+/// Logarithm of the partition function of a pair of bends with the curvature `softest` and the
+/// energy `quartic r^4`, over the one without this energy. Infinite where it has no value.
+pub(super) fn log_ratio_by_fourth_order(softest: f64, quartic: f64, beta: f64) -> f64 {
+    let pair = PairOfBends {
+        softest,
+        inertia: f64::INFINITY,
+        seam: None,
+    };
+    let [with, without] = [quartic, 0.0].map(|quartic| pair.log_partition(quartic, beta));
+    match (with, without) {
+        (Ok(with), Ok(without)) if (with - without).is_finite() => with - without,
+        _ => f64::INFINITY,
     }
 }
 
@@ -1166,8 +1363,10 @@ mod tests {
             inertia: LARGE,
             states: None,
         };
-        assert_eq!(straight(0.995).off_line(), Some([1.0, 0.995]));
-        assert!(straight(0.985).off_line().is_none());
+        let pair = straight(0.975).off_line().unwrap();
+        assert_eq!(pair.curvatures, [1.0, 0.975]);
+        assert!((pair.fourth_order - 0.025 / 8e-4).abs() < 1e-9);
+        assert!(straight(0.965).off_line().is_none());
     }
 
     /// Between a straight and a bent molecule the crossing has the part of its bend along the
@@ -1484,5 +1683,23 @@ mod tests {
         let expected = gap * gap / (2.0 * softness);
         let ratio = seam.quartic / expected;
         assert!((ratio - 1.0).abs() < 1e-3, "{} {expected}", seam.quartic);
+    }
+
+    /// The slopes give the change of a factor by a small change of the curvatures, and a plane
+    /// that is gone has no change.
+    #[test]
+    fn slopes_give_the_change_of_a_factor() {
+        for plane in [bent(1.0, 2.6), bent(0.2, 0.4)] {
+            let slopes = BendSlopes::new(Some(&plane), |plane| Ok(factor(plane, 1.0))).unwrap();
+            assert_eq!(slopes.change(Some(&plane)).unwrap(), 0.0);
+            let by = 0.01 * plane.curvatures()[0];
+            let [less, more] = [-by, by].map(|by| plane.changed(0, by));
+            let exact = factor(&more, 1.0) - factor(&less, 1.0);
+            let found = slopes.change(Some(&more)).unwrap() - slopes.change(Some(&less)).unwrap();
+            assert!((found / exact - 1.0).abs() < 0.02, "{found} {exact}");
+            assert!(slopes.change(None).is_err());
+        }
+        let nothing = BendSlopes::new(None, |_| Ok(1.0)).unwrap();
+        assert_eq!(nothing.change(None).unwrap(), 0.0);
     }
 }

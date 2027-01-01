@@ -18,7 +18,8 @@ use crate::linalg;
 use crate::line::different_rigid_motions;
 use crate::pes::Pes;
 use crate::rigid::cartesian_rigid_symmetry;
-use crate::ward::{ward_project_hessian, ward_rigid_basis};
+use crate::spectral::{cross, inertia_tensor};
+use crate::ward::{mass_center, ward_project_hessian, ward_rigid_basis};
 
 const PI: f64 = std::f64::consts::PI;
 const LN_2: f64 = std::f64::consts::LN_2;
@@ -35,6 +36,8 @@ const REACTANT_OFFSET: f64 = 0.01;
 /// 22 atoms and B3LYP, lie 9e-8 to 1.9e-6 hartree above the minimum. This is at
 /// most 0.002 of `k_B T` at 300 K and 0.012 at 50 K.
 const CROSSING_OFFSET: f64 = 0.05;
+/// Smallest moment about a line over those across it that is more than rounding.
+const NO_MOMENT: f64 = 1e-12;
 /// Largest rigid part of the gradients of a free molecule over their largest component.
 ///
 /// The integration grid of an electronic-structure method leaves a net torque. At four
@@ -324,6 +327,50 @@ pub(crate) fn rigid_part(
         });
     }
     Ok(rigid)
+}
+
+/// The part of the `velocity` of a free molecule at `x` that changes its shape: neither the
+/// motion of its centre of mass nor its turn with the same angular momentum.
+pub(super) fn internal_velocity(
+    x: &[f64],
+    velocity: &[f64],
+    masses: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let (center, drift) = (mass_center(x, masses)?, mass_center(velocity, masses)?);
+    let from = |v: &[f64], origin: [f64; 3]| [0, 1, 2].map(|k| v[k] - origin[k]);
+    let atoms = || {
+        let atoms = x.chunks_exact(3).zip(velocity.chunks_exact(3));
+        atoms.map(|(r, v)| (from(r, center), from(v, drift)))
+    };
+    let mut momentum = [0.0; 3];
+    for ((r, v), mass) in atoms().zip(masses.iter().step_by(3)) {
+        for (sum, part) in momentum.iter_mut().zip(cross(r, v)) {
+            *sum += mass * part;
+        }
+    }
+    let per_atom: Vec<f64> = masses.iter().copied().step_by(3).collect();
+    let turn = turn_with(&inertia_tensor(x, &per_atom), momentum);
+    Ok(atoms()
+        .flat_map(|(r, v)| from(&v, cross(turn, r)))
+        .collect())
+}
+
+/// Angular velocity of a molecule with this moment of `inertia` and angular `momentum`. It has
+/// no part along the line of a straight molecule, and a single atom has none.
+fn turn_with(inertia: &[f64; 9], momentum: [f64; 3]) -> [f64; 3] {
+    let [a, b, c] = [0, 3, 6].map(|row| [inertia[row], inertia[row + 1], inertia[row + 2]]);
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // The two moments across the line of a straight molecule, and more than that of a bent one.
+    let across = 0.5 * (a[0] + b[1] + c[2]);
+    if across == 0.0 {
+        return [0.0; 3];
+    }
+    let columns = [cross(b, c), cross(c, a), cross(a, b)];
+    let determinant = dot(a, columns[0]);
+    if determinant <= NO_MOMENT * across.powi(3) {
+        return momentum.map(|component| component / across);
+    }
+    [0, 1, 2].map(|k| (0..3).map(|i| columns[i][k] * momentum[i]).sum::<f64>() / determinant)
 }
 
 /// Largest component of the gradients.
@@ -766,6 +813,33 @@ mod tests {
                 }
                 Err(refused) => assert!(power > 13, "{soft:e}: {refused}"),
             }
+        }
+    }
+
+    /// What is left has no momentum and no angular momentum, and it is the whole velocity of a
+    /// motion that has none.
+    #[test]
+    fn an_internal_velocity_neither_moves_nor_turns() {
+        let bent = [0.1, 0.0, 0.2, 1.7, 0.3, -0.1, -0.4, 1.6, 0.5];
+        let straight = [0.0, 0.0, 0.0, 0.6, 0.6, 0.6, -0.9, -0.9, -0.9];
+        let masses = [16.0, 1.0, 2.0].map(|mass| [mass; 3]).concat();
+        let velocity = [0.3, -0.2, 0.5, 0.1, 0.9, -0.4, -0.7, 0.2, 0.6];
+        for (x, atoms) in [(bent, 3), (straight, 3), (bent, 2), (bent, 1)] {
+            let (x, masses) = (&x[..3 * atoms], &masses[..3 * atoms]);
+            let internal = internal_velocity(x, &velocity[..3 * atoms], masses).unwrap();
+            let mut sums = [0.0; 6];
+            for (atom, mass) in masses.iter().step_by(3).enumerate() {
+                let [r, v] = [x, &internal].map(|v| [0, 1, 2].map(|k| v[3 * atom + k]));
+                let parts = v.into_iter().chain(cross(r, v));
+                sums.iter_mut()
+                    .zip(parts)
+                    .for_each(|(sum, part)| *sum += mass * part);
+            }
+            assert!(sums.iter().all(|sum| sum.abs() < 1e-12), "{sums:?}");
+            let again = internal_velocity(x, &internal, masses).unwrap();
+            let apart = again.iter().zip(&internal).map(|(a, b)| (a - b).abs());
+            assert!(apart.fold(0.0, f64::max) < 1e-13);
+            assert_eq!(blue_norm2(&internal) > 1e-3, atoms > 1);
         }
     }
 }

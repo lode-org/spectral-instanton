@@ -33,7 +33,7 @@ const SIGN: f64 = 3.0;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MolecularLine {
     centre: [f64; 3],
-    axis: [f64; 3],
+    pub axis: [f64; 3],
     /// Largest distance of an atom from the line, in bohr.
     pub off_axis: f64,
     /// Largest `off_axis` of a linear molecule.
@@ -92,6 +92,63 @@ impl MolecularLine {
             let foot = self.foot(atom);
             atom.copy_from_slice(&foot);
         }
+    }
+
+    /// The places of the atoms of `x` along the line.
+    pub fn places(&self, x: &[f64]) -> Vec<f64> {
+        (x.chunks_exact(3))
+            .map(|atom| {
+                (0..3)
+                    .map(|k| (atom[k] - self.centre[k]) * self.axis[k])
+                    .sum()
+            })
+            .collect()
+    }
+
+    /// `x` with every atom moved along the line and in one direction across it by its parts of
+    /// these steps.
+    pub fn shifted(&self, x: &[f64], along: &[f64], across: &[f64]) -> Vec<f64> {
+        let aside = self.direction_across();
+        (x.chunks_exact(3).zip(along.iter().zip(across)))
+            .flat_map(|(atom, (along, across))| {
+                [0, 1, 2].map(|k| atom[k] + along * self.axis[k] + across * aside[k])
+            })
+            .collect()
+    }
+
+    /// A unit vector across the line.
+    fn direction_across(&self) -> [f64; 3] {
+        let least = |a: &usize, b: &usize| self.axis[*a].abs().total_cmp(&self.axis[*b].abs());
+        let k = (0..3).min_by(least).unwrap_or(0);
+        let size = (1.0 - self.axis[k] * self.axis[k]).sqrt();
+        [0, 1, 2].map(|i| (f64::from(u8::from(i == k)) - self.axis[k] * self.axis[i]) / size)
+    }
+
+    /// The components along the line of a vector with three for each atom.
+    pub fn along(&self, vector: &[f64]) -> Vec<f64> {
+        (vector.chunks_exact(3))
+            .map(|part| part.iter().zip(self.axis).map(|(v, a)| v * a).sum())
+            .collect()
+    }
+
+    /// Second derivatives of a molecule on the line for steps of its atoms along it, and for
+    /// steps in one direction across it, row by row.
+    pub fn along_and_across(&self, hessian: &[f64]) -> [Vec<f64>; 2] {
+        let n = hessian.len().isqrt();
+        let mut parts = [Vec::new(), Vec::new()];
+        for i in (0..n).step_by(3) {
+            for j in (0..n).step_by(3) {
+                let at = |k: usize, l: usize| hessian[n * (i + k) + j + l];
+                let pairs = (0..3).flat_map(|k| (0..3).map(move |l| (k, l)));
+                let along: f64 = pairs
+                    .map(|(k, l)| self.axis[k] * at(k, l) * self.axis[l])
+                    .sum();
+                let all: f64 = (0..3).map(|k| at(k, k)).sum();
+                parts[0].push(along);
+                parts[1].push(0.5 * (all - along));
+            }
+        }
+        parts
     }
 
     /// The part of a vector with three components for each atom that points away from the line.

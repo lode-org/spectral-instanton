@@ -91,3 +91,21 @@ fn a_rate_without_separate_levels_is_refused() {
     assert!(error.to_string().contains("more than 150"), "{error}");
     assert!(biased_decay_width_rate(&wells(2.0, 1.0), -1.0, 0.1).is_err());
 }
+
+/// The lowest level has most of the rate, and a strong coupling moved it so far that its search
+/// lost it. It decays within a vibration here, so these rates are refused, but with the right size.
+#[test]
+fn a_strong_coupling_keeps_the_lowest_level() {
+    // The sum of the widths from complex scaling.
+    for (x0, bias, beta, delta, expected) in [
+        (4.727, 13.181, 5.993, 8.317, 2.2608e4),
+        (4.263, 8.204, 6.73, 7.827, 4.9773e4),
+    ] {
+        let error = biased_decay_width_rate(&wells(x0, bias), beta, delta).unwrap_err();
+        let text = error.to_string();
+        let found = text.split_whitespace().find_map(|word| word.parse().ok());
+        let found: f64 = found.unwrap();
+        assert_close(found / expected, 1.0, 0.01, &text);
+        assert!(text.contains("from levels that are wide"), "{text}");
+    }
+}

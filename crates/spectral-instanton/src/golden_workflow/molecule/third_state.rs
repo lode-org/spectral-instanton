@@ -12,8 +12,8 @@ use rgsafemath_core::{exp_certified, ln_certified};
 use super::bridge_factor::{AtKind, Place};
 use super::{
     coordinate_masses, distance, engine_gate, force_calls, read_xyz, Channel, EngineGate,
-    HvpMethod, LobattoGoldenRate, Molecule, Rotation, State, SurfacePoint, SurfacesConfig,
-    SAME_POINT,
+    HvpMethod, LobattoGoldenRate, Molecule, OppositeOrders, Rotation, State, SurfacePoint,
+    SurfacesConfig, CHOICE_OF_PATH, SAME_POINT,
 };
 use crate::bridge_state::path::log_partition;
 use crate::dft::AU_TIME_S;
@@ -36,6 +36,7 @@ pub(in crate::golden_workflow) struct BridgedMolecule {
     molecule: Molecule,
     /// With the energy from the minimum of the reactant.
     bridge: State,
+    engine: Option<RefCell<EngineGate>>,
     /// Of the bridge to the reactant and to the product.
     couplings: [f64; 2],
 }
@@ -48,6 +49,7 @@ impl BridgedMolecule {
         couplings: [f64; 2],
     ) -> Result<Self, SiError> {
         let mut molecule = Molecule::read(masses_amu, surfaces)?;
+        let mut own_engine = None;
         let bridge = match (surfaces, &bridge.engine, &bridge.config, &bridge.file) {
             (SurfacesConfig::Quadratic { reactant, .. }, None, None, Some(file)) => {
                 let point = SurfacePoint::read(file)?;
@@ -71,13 +73,15 @@ impl BridgedMolecule {
                 let hessians = Some(HvpMethod::FourCall);
                 let step = Some(FOUR_CALL_STEP_BOHR);
                 let (gate, engine, _): (EngineGate, _, _) =
-                    engine_gate(engine, config, hessians, step, false, None, &crossing)?;
-                let mut state = State::of_engine(&RefCell::new(gate), &molecule.crossing)?;
+                    engine_gate(engine, config, hessians, step, 0.0, false, None, &crossing)?;
+                let gate = RefCell::new(gate);
+                let mut state = State::of_engine(&gate, &molecule.crossing)?;
                 let engines = molecule.engines.as_mut();
                 let engines =
                     engines.ok_or_else(|| SiError::value("the surfaces have no engine"))?;
                 state.energy -= engines.zero;
                 engines.first_calls += force_calls(&engine)?;
+                own_engine = Some(gate);
                 state
             }
             _ => {
@@ -87,9 +91,11 @@ impl BridgedMolecule {
                 ));
             }
         };
+        molecule.has_bridge = true;
         Ok(Self {
             molecule,
             bridge,
+            engine: own_engine,
             couplings: couplings.map(f64::abs),
         })
     }
@@ -138,10 +144,14 @@ impl BridgedMolecule {
         let [first, second] = self.couplings;
         let over_gap = 1.0 / gap.abs().max(1.0 / beta);
         // The two states alone, with the coupling of a bridge that is far away.
-        let calls_before = self.molecule.engine_calls();
-        let (row, crossed) = self
-            .molecule
-            .thermal(temperature, first * second * over_gap);
+        let calls = || {
+            let own = (self.engine.as_ref()).map_or(0, |engine| engine.borrow().calls());
+            self.molecule.engine_calls().map(|outer| outer + own)
+        };
+        let calls_before = calls();
+        let (row, crossed) =
+            self.molecule
+                .row_of_paths(temperature, first * second * over_gap, true);
         let per_second = ln_certified(AU_TIME_S);
         let channels = self.molecule.channels(Rotation::Without);
         let with_paths = crossed.len() == self.molecule.crossings.kinds.len();
@@ -153,29 +163,33 @@ impl BridgedMolecule {
             let channels = channels.iter().flatten();
             channels.map(|channel| (channel, None)).collect()
         };
-        let count: usize = (self.molecule.crossings.kinds.iter())
-            .map(|kind| kind.count)
+        let crossings = &self.molecule.crossings;
+        let ways: f64 = (crossings.kinds.iter())
+            .map(|kind| crossings.ways(kind))
             .sum();
         let partition = log_partition(&self.molecule.frequencies, beta);
-        let bends = channels
-            .iter()
-            .flatten()
-            .next()
-            .map_or(0.0, |channel| channel.log_bends_over_reactant(beta));
         // What `ln(k Z)` of a step at a coupling of 1 lacks to be the logarithm of its rate.
         let of_step = |which: usize| {
-            2.0 * ln_certified(self.couplings[which]) + ln_certified(count as f64) + bends
-                - partition
-                - per_second
+            2.0 * ln_certified(self.couplings[which]) + ln_certified(ways) - partition - per_second
         };
         let over_first_step =
             (row.ln_rate).map(|log| log - 2.0 * ln_certified(over_gap) - of_step(0));
+        // The warning of a row that is not `ok` is among the reasons below.
+        let choice = (places.iter())
+            .filter(|_| row.status == "ok")
+            .filter_map(|(channel, path)| channel.opposite_orders((*path)?, beta, CHOICE_OF_PATH));
+        let choice = OppositeOrders::worst(choice);
         let all: Vec<AtKind> = (places.into_iter())
             .filter_map(|(channel, path)| {
+                let without_rotation = (channels.iter().flatten())
+                    .find(|one| std::ptr::eq(one.kind, channel.kind))
+                    .unwrap_or(channel);
                 let place = Place {
                     channel,
+                    without_rotation,
                     path,
                     bridge: &self.bridge,
+                    bridge_engine: self.engine.as_ref(),
                     beta,
                     over_first_step,
                 };
@@ -217,9 +231,20 @@ impl BridgedMolecule {
 
         let factors: Vec<_> = all.iter().filter_map(|one| one.factor.as_ref()).collect();
         let main = factors.first().filter(|_| factors.len() == all.len());
+        // For one vibration the ratio of the harmonic surfaces is the next order of the rate. With
+        // more of them it is only a measure of the error, see [`super::super::miss`], and mostly
+        // `ln_rate_error` has it already.
+        let order = order.unwrap_or(0.0);
+        let (in_rate, next_order) = if self.molecule.modes() == 1 {
+            (order, next_order(&[order], 0.0))
+        } else if channels.iter().flatten().all(Channel::can_miss) {
+            (0.0, 0.0)
+        } else {
+            (0.0, order.abs())
+        };
         let mut errors = BridgeErrors {
             numerical: row.ln_rate_error,
-            next_order: next_order(&[order.unwrap_or(0.0)], 0.0),
+            next_order,
             ..BridgeErrors::default()
         };
         if row.refusal.is_some() {
@@ -261,7 +286,7 @@ impl BridgedMolecule {
                  {LARGEST_ERROR} is accepted"
             ));
         }
-        let correction = order.unwrap_or(0.0) + factor - 2.0 * ln_certified(over_gap);
+        let correction = in_rate + factor - 2.0 * ln_certified(over_gap);
         let found = Mechanisms {
             through_bridge: alone.map(|log| log + correction),
             first_step: step(0),
@@ -272,20 +297,25 @@ impl BridgedMolecule {
             left: main.map_or(f64::NEG_INFINITY, |found| found.left),
             has_path: main.is_some(),
             reasons,
-            notes: all.first().and_then(|one| one.note).into_iter().collect(),
+            notes: (all.first().and_then(|one| one.note).into_iter())
+                .map(String::from)
+                .chain(choice.map(|orders| orders.warning()))
+                .collect(),
             above: ABOVE_MOLECULE,
             gap: Some(gap),
             effective_coupling: Some(first * second * exp_certified(0.5 * factor)),
             mean_time: main.map(|found| found.mean_time),
         };
-        let engine_calls = self.molecule.engine_calls_since(calls_before);
+        let engine_calls = calls().zip(calls_before).map(|(now, before)| now - before);
         found.row(temperature, engine_calls, started)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{lose_the_noise, pyramid, LIGHT};
+    use super::super::tests::{
+        in_opposite_orders, lose_the_noise, one_is_linear, pyramid, steep_pyramid, LIGHT,
+    };
     use super::*;
     use crate::golden_workflow::bridge::csv_cells;
 
@@ -296,8 +326,46 @@ mod tests {
         BridgedMolecule {
             molecule,
             bridge,
+            engine: None,
             couplings: [1e-3, 1e-3],
         }
+    }
+
+    /// The effective coupling is that of a direct rate which is as fast. With one linear structure
+    /// the error of that rate does not have the ratio.
+    #[test]
+    fn with_several_vibrations_the_harmonic_ratio_is_an_error_and_no_factor() {
+        for (molecule, temperature, is_in_direct) in [
+            (steep_pyramid(1, 1.3), 300.0, true),
+            (one_is_linear(true), 1_000.0, false),
+        ] {
+            let three = bridged(molecule);
+            let row = three.thermal_row(temperature);
+            let coupling = row.effective_coupling_cm1.unwrap() * INVERSE_CM;
+            let direct = three.molecule.thermal_row(temperature, coupling);
+            let ratio = direct.harmonic_ratio_to_exact.unwrap().ln().abs();
+            assert!(ratio > 0.01, "{ratio}");
+            let off = (row.through_bridge_per_s.unwrap() / direct.rate_per_s.unwrap()).ln();
+            assert!(off.abs() < 1e-9, "{off} {ratio}");
+            let parts = row.error_parts.unwrap();
+            let numerical = parts.numerical.unwrap();
+            assert!((numerical - direct.ln_rate_error.unwrap()).abs() < 1e-9);
+            assert_eq!(parts.next_order == 0.0, is_in_direct);
+            assert!(numerical + parts.next_order > ratio);
+        }
+    }
+
+    #[test]
+    fn a_bridge_has_the_error_for_the_choice_of_the_path_too() {
+        let row = bridged(in_opposite_orders()).thermal_row(2_000.0);
+        assert_eq!(row.error_parts.unwrap().numerical, Some(CHOICE_OF_PATH));
+        assert!(row.ln_rate_error.unwrap() >= CHOICE_OF_PATH);
+        let warning = row.warning.unwrap();
+        assert_eq!(
+            warning.matches("have opposite orders").count(),
+            1,
+            "{warning}"
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //! times the ratio of the golden rules of all and of the slow modes. The docs page
 //! `any-coupling-command` has the comparison with exact rates.
 //!
-//! A molecule has the golden rule of the `golden-rule` command. How a coupling changes it comes
+//! A molecule has the golden rule of the `golden-rule` command, with its error and its status. How a coupling changes it comes
 //! from smooth states in fixed coordinates that agree with the engine, see [`super::effective`].
 
 use std::f64::consts::{FRAC_1_SQRT_2, LN_10, SQRT_2};
@@ -28,13 +28,13 @@ use rayon::prelude::*;
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, expm1_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
-use super::diabatic::{unreliable, Diabatic, StatesSummary};
+use super::diabatic::{unreliable, Diabatic, StatesSummary, APPROXIMATE};
 use super::effective::{Effective, Places};
 use super::harmonic_orders::HarmonicOrders;
 use super::molecule::{Crossed, Molecule, MoleculeSummary};
 use super::{
-    input_range, instanton, refused, schema_version, GoldenSystem, Model, ModelConfig,
-    ThermalPaths, INVERSE_CM, KCAL_MOL,
+    input_range, instanton, refused, schema_version, GoldenRecord, GoldenSystem, Model,
+    ModelConfig, ThermalPaths, INVERSE_CM, KCAL_MOL,
 };
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
@@ -87,6 +87,8 @@ const DOUBTFUL_RETURN: f64 = 0.05;
 /// factor of two. The change of the rate is a part of its error. At half of its place nearly
 /// every mode of a damped bath is fast, and rows are lost where the golden rule holds.
 const MOVED_LINES: [f64; 2] = [FRAC_1_SQRT_2, SQRT_2];
+/// Largest change of `ln k` by wells that the file does not list for a row with `ok`.
+const SMALL_UNLISTED: f64 = 0.1;
 /// Largest error of a rate, in its log10. It is a factor of three.
 const LARGEST_ERROR: f64 = 0.5;
 
@@ -226,8 +228,9 @@ pub struct JoinedRecord {
     pub temperature_k: f64,
     pub coupling_factor: f64,
     /// `ok`, `refused`, or `approximate`. This is a rate over a barrier below `2 k_B T` whose error
-    /// is larger than a factor of three, or one where the paths next to a barrier of the reactant
-    /// merge.
+    /// is larger than a factor of three, one where the paths next to a barrier of the reactant
+    /// merge, one of a reactant with a well that the file does not list and that can change the
+    /// rate by more than a tenth, or one of a molecule whose golden rule is `approximate`.
     pub status: &'static str,
     /// The coupling where the golden-rule path changes the state.
     pub coupling_cm1: Option<f64>,
@@ -236,11 +239,13 @@ pub struct JoinedRecord {
     pub rate_per_s: Option<f64>,
     /// `log10(k beta hbar)`.
     pub log10_reduced_rate: Option<f64>,
-    /// Estimated error of `log10_reduced_rate`, with that of the theory.
+    /// Estimated error of `log10_reduced_rate`, with that of the theory. Null where the golden
+    /// rule of a molecule has none.
     pub log10_error: Option<f64>,
     /// `log10(k beta hbar)` of the golden rule.
     pub log10_golden_rule: Option<f64>,
-    /// `exact`, `time-integral` or `instanton`.
+    /// `exact`, `time-integral` or `instanton`, and for a molecule `levels` or `state-sum`
+    /// where the golden-rule row is from them.
     pub golden_rule_method: Option<&'static str>,
     /// The part of the correlation function of two diabatic states that comes back, for their
     /// harmonic surfaces.
@@ -292,7 +297,7 @@ pub struct JoinedRecord {
     /// Energies with forces that the engines calculated for the golden rule of this temperature,
     /// and for the smooth states.
     pub engine_calls: Option<[u64; 2]>,
-    /// Why the golden rule of the row is less certain than its status says.
+    /// What the golden rule of the row is less certain of.
     pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
@@ -302,10 +307,13 @@ pub struct JoinedRecord {
 pub struct JoinedErrors {
     /// The formula that joins the limits.
     pub formula: f64,
-    pub golden_rule: f64,
+    /// Null where the golden rule of a molecule has no error.
+    pub golden_rule: Option<f64>,
     pub lower_surface: f64,
     pub lower_surface_limit: f64,
-    /// Anharmonicity of the reactant on the lower surface.
+    /// Anharmonicity of the reactant on the lower surface. A golden rule from levels has it, and
+    /// then this is at least the change of the rate if the lower surface did not have it. What
+    /// wells that the file does not list can change is in here too.
     pub reactant: f64,
     /// The formula lets the golden rule grow with the coupling. This is the change of the rate
     /// when it does not.
@@ -322,10 +330,15 @@ pub struct JoinedErrors {
 }
 
 impl JoinedErrors {
-    fn total(&self) -> f64 {
+    fn total(&self) -> Option<f64> {
+        self.golden_rule.map(|_| self.known())
+    }
+
+    /// The error without a part that is not known.
+    fn known(&self) -> f64 {
         blue_norm2(&[
             self.formula,
-            self.golden_rule,
+            self.golden_rule.unwrap_or(0.0),
             self.lower_surface,
             self.lower_surface_limit,
             self.reactant,
@@ -339,13 +352,16 @@ impl JoinedErrors {
     fn largest(&self, keep_fast_modes: bool) -> &'static str {
         let parts = [
             (self.formula, "the formula that joins the two limits"),
-            (self.golden_rule, "the golden rule"),
+            (self.golden_rule.unwrap_or(0.0), "the golden rule"),
             (self.lower_surface, "the rate on the lower surface"),
             (
                 self.lower_surface_limit,
                 "the rate on the lower surface for a vanishing coupling",
             ),
-            (self.reactant, "the anharmonicity of the reactant"),
+            (
+                self.reactant,
+                "the reactant, by its anharmonicity or a well that the file does not list",
+            ),
             (
                 self.growth,
                 "the growth of the golden rule with the coupling",
@@ -383,7 +399,7 @@ impl JoinedErrors {
     fn with(&self, other: &Self, of: impl Fn(f64, f64) -> f64) -> Self {
         Self {
             formula: of(self.formula, other.formula),
-            golden_rule: of(self.golden_rule, other.golden_rule),
+            golden_rule: (self.golden_rule.zip(other.golden_rule)).map(|(a, b)| of(a, b)),
             lower_surface: of(self.lower_surface, other.lower_surface),
             lower_surface_limit: of(self.lower_surface_limit, other.lower_surface_limit),
             reactant: of(self.reactant, other.reactant),
@@ -450,13 +466,16 @@ struct Golden {
     /// `ln k` in atomic units.
     log_rate: f64,
     /// Estimated error of `log_rate` as a golden-rule rate.
-    error: f64,
+    error: Option<f64>,
     method: &'static str,
     /// `ln k` of the instanton, from which the limit of the lower surface follows.
     instanton: f64,
     /// What every rate on the surfaces of the states is multiplied by, as a logarithm. The
     /// smooth states of a molecule leave out its turn as a rigid body.
     scale: f64,
+    /// What levels change in the logarithm of the instanton, where the rate is from them. They
+    /// have the anharmonicity of the reactant and the coupling at every geometry.
+    levels: Option<f64>,
     /// `ln` of the golden rule of the smooth states of a molecule over that of its engines, for
     /// reactants with the same vibrations.
     apart: f64,
@@ -470,9 +489,36 @@ struct Golden {
     /// merge and steepest descent does not hold. The limit of the lower surface has the same
     /// error.
     merging: Option<f64>,
+    /// What wells of the reactant that the file does not list can change in the logarithm of the
+    /// rate, and whether the golden rule has them.
+    unlisted: (f64, bool),
 }
 
 impl Golden {
+    /// The joined rate. `numerical` is an error of the slow modes alone.
+    fn join(&self, ln_golden: f64, numerical: f64, lower: LowerRate) -> Joined {
+        let error = self.error.map(|error| error.hypot(numerical));
+        let mut joined = join(ln_golden, error, lower);
+        if let Some(change) = self.levels {
+            // The change of the rate if the levels belonged to the golden rule alone.
+            let alone = 1.0 + joined.weight * expm1_certified(change);
+            let reactant = &mut joined.errors.reactant;
+            *reactant = (joined.weight * *reactant).max(ln_certified(alone).abs());
+        }
+        let reactant = &mut joined.errors.reactant;
+        *reactant = reactant.hypot(self.change_by_unlisted(joined.weight));
+        joined
+    }
+
+    /// What the wells that the file does not list can change in the logarithm of a rate with the
+    /// `weight` of the lower surface.
+    fn change_by_unlisted(&self, weight: f64) -> f64 {
+        match self.unlisted {
+            (change, true) => ln_certified(1.0 + weight * expm1_certified(change)),
+            (change, false) => change,
+        }
+    }
+
     /// This instanton with the orders after the leading one. They come from the harmonic
     /// surfaces, so they are exact for quadratic states. For other ones they only widen the
     /// error.
@@ -506,7 +552,11 @@ impl Golden {
         };
         if !quadratic {
             return Self {
-                error: blue_norm2(&[numerical, GOLDEN_ERROR, ANHARMONIC_ORDERS * beyond]),
+                error: Some(blue_norm2(&[
+                    numerical,
+                    GOLDEN_ERROR,
+                    ANHARMONIC_ORDERS * beyond,
+                ])),
                 ..with_warning
             };
         }
@@ -516,7 +566,7 @@ impl Golden {
         };
         Self {
             log_rate: with_warning.log_rate + beyond,
-            error: blue_norm2(&[numerical, INTEGRAL_ERROR, end]),
+            error: Some(blue_norm2(&[numerical, INTEGRAL_ERROR, end])),
             method: "time-integral",
             ..with_warning
         }
@@ -544,29 +594,33 @@ fn golden_of(
     Ok(match exact {
         Some((log_rate, error)) => Golden {
             log_rate,
-            error: (log_rate - instanton).hypot(error).hypot(numerical),
+            error: Some((log_rate - instanton).hypot(error).hypot(numerical)),
             method: "exact",
             instanton,
             scale: 0.0,
+            levels: None,
             apart: 0.0,
             misfit: 0.0,
             path,
             returned: None,
             warning: None,
             merging: None,
+            unlisted: (0.0, true),
         },
         None => Golden {
             log_rate: instanton,
-            error: GOLDEN_ERROR.hypot(numerical),
+            error: Some(GOLDEN_ERROR.hypot(numerical)),
             method: "instanton",
             instanton,
             scale: 0.0,
+            levels: None,
             apart: 0.0,
             misfit: 0.0,
             path,
             returned: None,
             warning: None,
             merging: None,
+            unlisted: (0.0, true),
         },
     })
 }
@@ -598,7 +652,8 @@ impl<'a> Reaction<'a, Bath<'a>> {
 }
 
 impl<'a> Reaction<'a, Diabatic> {
-    fn new(states: &'a Diabatic, beta: f64) -> Result<Self, SiError> {
+    /// `states` has the wells that the file lists, and `all` also those that it does not.
+    fn new(states: &'a Diabatic, all: &Diabatic, beta: f64) -> Result<Self, SiError> {
         let [crossing] = states.crossings.as_slice() else {
             return Err(SiError::value(format!(
                 "the two states have {} crossings, and any-coupling joins the limits of one",
@@ -639,6 +694,27 @@ impl<'a> Reaction<'a, Diabatic> {
             let orders = states.harmonic_orders(beta, time, path.orbit.hop())?;
             Ok(golden_of(path, log_rate, None)?.with_orders(orders, states.is_harmonic()))
         };
+        let golden = golden().and_then(|golden| {
+            let is_exact = golden.method == "exact";
+            let alone = (!is_exact).then_some(golden.instanton);
+            let further = all.wells_not_in_the_file(if is_exact {
+                "only the exact golden rule has it: the rate on the lower surface counts the well \
+                 of the file"
+            } else {
+                "the rate and the partition function count only the well of the file"
+            });
+            let warnings = golden
+                .warning
+                .into_iter()
+                .chain(further)
+                .chain(all.flat_minima());
+            let warnings: Vec<String> = warnings.collect();
+            Ok(Golden {
+                warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
+                unlisted: (all.change_by_unlisted(alone, beta)?, is_exact),
+                ..golden
+            })
+        });
         Ok(Self {
             states,
             beta,
@@ -646,30 +722,48 @@ impl<'a> Reaction<'a, Diabatic> {
             minimum: states.minimum.clone(),
             crossing: crossing.clone(),
             frequencies: frequencies.clone(),
-            golden: golden(),
+            golden,
         })
     }
 }
 
 impl<'a> Reaction<'a, Effective> {
-    fn new(states: &'a Effective, beta: f64, coupling: f64, crossed: &Crossed<'_>) -> Self {
+    fn new(
+        states: &'a Effective,
+        beta: f64,
+        coupling: f64,
+        crossed: &Crossed<'_>,
+        weak: &WeakLimit,
+    ) -> Self {
         let golden = states.golden(beta).map(|(log_effective, path)| {
             let unit = 2.0 * ln_certified(coupling.abs());
             let instanton = log_effective + unit;
-            let orders = crossed.log_ratio_to_exact.unwrap_or(0.0);
-            let numerical = crossed.error.unwrap_or(GOLDEN_ERROR);
+            let left_out = match crossed.log_ratio_to_exact {
+                Some(orders) => ANHARMONIC_ORDERS * orders,
+                None => ln_certified(APPROXIMATE),
+            };
+            let error = weak.error.map(|error| match weak.over_instanton {
+                Some(_) => error,
+                None => blue_norm2(&[error, GOLDEN_ERROR, left_out]),
+            });
+            // The levels are those of the reactant, which the lower surface has too, so both rates
+            // move. With the golden rule alone S-H at 99 K was off by 0.31 in `ln k` where both
+            // give 0.07, at a weight of 0.22 for the lower surface.
+            let log_rate = crossed.log_rate + weak.over_instanton.unwrap_or(0.0);
             Golden {
-                log_rate: crossed.log_rate,
-                error: blue_norm2(&[numerical, GOLDEN_ERROR, ANHARMONIC_ORDERS * orders]),
-                method: "instanton",
+                log_rate,
+                error,
+                method: weak.method,
                 instanton,
-                scale: crossed.log_rate - instanton,
+                scale: log_rate - instanton,
+                levels: weak.over_instanton,
                 apart: path.log_rate_times_zr + unit - crossed.log_internal,
                 misfit: states.left,
                 path,
                 returned: None,
                 warning: None,
                 merging: None,
+                unlisted: (0.0, true),
             }
         });
         Self {
@@ -681,6 +775,63 @@ impl<'a> Reaction<'a, Effective> {
             frequencies: states.frequencies.clone(),
             golden,
         }
+    }
+}
+
+/// The golden rule of a molecule as the `golden-rule` command prints it.
+struct WeakLimit {
+    /// `ln k` of all crossings in atomic units.
+    log_rate: f64,
+    error: Option<f64>,
+    status: &'static str,
+    method: &'static str,
+    /// `ln` of a rate from levels over the instanton.
+    over_instanton: Option<f64>,
+}
+
+impl WeakLimit {
+    /// `Err` has why the row has no paths, from which a coupling changes its rate.
+    fn new(record: &GoldenRecord, crossings: &[Crossed<'_>]) -> Result<Self, Refusal> {
+        let rates = crossings.iter().map(|crossed| crossed.log_rate);
+        let instanton = rates.reduce(ln_sum);
+        let sum = record.state_sum.as_ref();
+        let sum = sum.filter(|sum| sum.refusal.is_none());
+        let of_bond = record.level_mean.as_ref();
+        let straight = record.straight_levels.as_ref();
+        let straight = straight.filter(|levels| levels.refusal.is_none());
+        let method = match (of_bond.is_some() || straight.is_some(), sum) {
+            (true, _) => "levels",
+            (_, Some(_)) => "state-sum",
+            _ => "instanton",
+        };
+        let printed = record.ln_rate.map(|log| log + ln_certified(AU_TIME_S));
+        let Some((instanton, printed)) = instanton.zip(printed) else {
+            let of_sum = sum.and_then(|sum| sum.instanton.as_ref()?.refusal.clone());
+            let of_bond = of_bond.and_then(|levels| levels.instanton_refusal.clone());
+            let of_levels =
+                of_bond.or_else(|| straight.and_then(|levels| levels.instanton_refusal.clone()));
+            let refusal = of_levels.or(of_sum).unwrap_or_else(|| {
+                refused(&SiError::value(
+                    "the golden rule is from an integral over real time",
+                ))
+            });
+            return Err(Refusal {
+                reason: format!(
+                    "the golden rule has a rate and no instanton, and only its path says how the \
+                     rate changes with the coupling: {}",
+                    refusal.reason
+                ),
+                ..refusal
+            });
+        };
+        let over_instanton = (method != "instanton").then_some(printed - instanton);
+        Ok(Self {
+            log_rate: over_instanton.map_or(instanton, |_| printed),
+            error: record.ln_rate_error,
+            status: record.status,
+            method,
+            over_instanton,
+        })
     }
 }
 
@@ -710,11 +861,13 @@ fn ln_limit_over_golden<S: TwoStates>(
 
 /// The slow states with their golden-rule path.
 impl<S: TwoStates> ThermalPaths for Slow<'_, S> {
-    fn options(&self, _beta: f64) -> LobattoGoldenOptions {
+    fn options(&self, beta: f64) -> LobattoGoldenOptions {
+        let (newton_tolerance, newton_goal) = self.path_tolerance(beta);
         LobattoGoldenOptions {
             reactant_check: ReactantCheck::NoReactant,
             hop_held: true,
-            newton_tolerance: self.path_tolerance(),
+            newton_tolerance,
+            newton_goal,
             ..LobattoGoldenOptions::default()
         }
     }
@@ -771,7 +924,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
             lower.limit_error = lower.limit_error.hypot(merging);
             lower.ln_rate += golden.scale;
             lower.limit += golden.scale;
-            return Ok(join(ln_golden, golden.error, lower));
+            return Ok(golden.join(ln_golden, 0.0, lower));
         };
         let path = instanton(&slow, beta, 1.0)?;
         let numerical = path.error.total().unwrap_or(GOLDEN_ERROR);
@@ -794,7 +947,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         lower.ln_rate += ln_golden - ln_slow;
         lower.limit += ln_golden - ln_slow;
         lower.limit_error = lower.limit_error.hypot(merging);
-        Ok(join(ln_golden, golden.error.hypot(numerical), lower))
+        Ok(golden.join(ln_golden, numerical, lower))
     }
 
     fn row(&self, temperature: f64, factor: f64, keep_fast_modes: bool) -> JoinedRecord {
@@ -808,8 +961,11 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         if let Err(error) = self.fill(&mut row, factor, keep_fast_modes) {
             row.status = "refused";
             row.refusal = Some(refused(&error));
-        } else if matches!(&self.golden, Ok(golden) if golden.merging.is_some()) {
-            row.status = "approximate";
+        } else if let Ok(golden) = &self.golden {
+            let unlisted = golden.change_by_unlisted(row.adiabatic_weight.unwrap_or(1.0));
+            if golden.merging.is_some() || unlisted > SMALL_UNLISTED {
+                row.status = "approximate";
+            }
         }
         row.wall_seconds = started.elapsed().as_secs_f64();
         row
@@ -923,12 +1079,12 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         // Without a coupling the states change nothing, because the golden rule is not theirs.
         let grown = (lower.ln_rate - lower.limit).abs().min(1.0);
         errors.effective_states = golden.apart.hypot(golden.misfit) * weight.max(grown);
-        if golden.method != "exact" {
+        if golden.method != "exact" && golden.levels.is_none() {
             let coupling = self.states.coupling(&self.crossing);
             let spread = modes.spread(&coupling, self.states.masses(), beta);
             errors.coupling_change = (1.0 - weight) * ln_certified(1.0 + spread);
         }
-        let error = errors.total() / LN_10;
+        let error = errors.known() / LN_10;
         row.status = status_of(error);
         if error > LARGEST_ERROR && !low {
             return Err(SiError::value(format!(
@@ -941,7 +1097,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         }
         row.rate_per_s = Some(exp_certified(ln_rate - ln_certified(AU_TIME_S)));
         row.log10_reduced_rate = Some(reduced(ln_rate));
-        row.log10_error = Some(error);
+        row.log10_error = errors.total().map(|error| error / LN_10);
         row.errors = Some(errors.scaled(1.0 / LN_10));
         Ok(())
     }
@@ -984,7 +1140,7 @@ fn status_of(log10_error: f64) -> &'static str {
 /// in `D`, while the exact rate has even powers alone. At a weak coupling such a particle is on
 /// the upper surface as often as on the lower one, and the mean of both is `cosh(beta D)`. The
 /// adiabatic share of the rate keeps the growth of the lower surface.
-fn join(ln_golden: f64, golden_error: f64, lower: LowerRate) -> Joined {
+fn join(ln_golden: f64, golden_error: Option<f64>, lower: LowerRate) -> Joined {
     let golden_weight = 1.0 / (1.0 + exp_certified(ln_golden - lower.limit));
     let weight = 1.0 / (1.0 + exp_certified(lower.limit - ln_golden));
     let formula = ln_certified(1.0 + LARGEST_THEORY_ERROR);
@@ -1001,7 +1157,7 @@ fn join(ln_golden: f64, golden_error: f64, lower: LowerRate) -> Joined {
     let without_growth = weight + golden_weight * exp_certified(lower.limit - lower.ln_rate);
     let errors = JoinedErrors {
         formula: formula * (weight / FULL_ERROR_FROM).min(1.0),
-        golden_rule: golden_weight * golden_error,
+        golden_rule: golden_error.map(|error| golden_weight * error),
         lower_surface: lower.error,
         lower_surface_limit: limit_weight * lower.limit_error,
         reactant: lower.reactant,
@@ -1038,13 +1194,22 @@ fn molecule_rows(
 ) -> Vec<JoinedRecord> {
     let beta = 1.0 / (KB_HARTREE * temperature);
     let before = molecule.engine_calls();
-    let (record, crossings) = molecule.thermal(temperature, coupling);
+    let (mut record, crossings) = molecule.thermal(temperature, coupling);
     let between = molecule.engine_calls();
     let couplings: Vec<f64> = config
         .coupling_factors
         .iter()
         .map(|factor| factor * coupling.abs())
         .collect();
+    let golden = record.ln_rate.map(|log| log + ln_certified(AU_TIME_S));
+    let weak = match record.refusal.take() {
+        Some(refusal) => Err(refusal),
+        None => WeakLimit::new(&record, &crossings),
+    };
+    let golden = weak.as_ref().map_or(golden, |weak| Some(weak.log_rate));
+    let log10_golden_rule = |factor: f64| {
+        golden.map(|golden| (golden + ln_certified(beta)) / LN_10 + 2.0 * factor.log10())
+    };
     let refused_rows = |refusal: Refusal| -> Vec<JoinedRecord> {
         let row = |factor: &f64| JoinedRecord {
             temperature_k: temperature,
@@ -1052,14 +1217,16 @@ fn molecule_rows(
             status: "refused",
             coupling_cm1: Some(factor * coupling.abs() / INVERSE_CM),
             coupling_over_kt: Some(factor * coupling.abs() * beta),
+            log10_golden_rule: log10_golden_rule(*factor),
             refusal: Some(refusal.clone()),
             ..JoinedRecord::default()
         };
         config.coupling_factors.iter().map(row).collect()
     };
-    if let Some(refusal) = record.refusal {
-        return refused_rows(refusal);
-    }
+    let weak = match weak {
+        Ok(weak) => weak,
+        Err(refusal) => return refused_rows(refusal),
+    };
     let kinds: Vec<Vec<JoinedRecord>> = crossings
         .iter()
         .map(|crossed| {
@@ -1067,7 +1234,7 @@ fn molecule_rows(
                 Ok(states) => states,
                 Err(error) => return refused_rows(refused(&error)),
             };
-            let reaction = Reaction::<Effective>::new(&states, beta, coupling, crossed);
+            let reaction = Reaction::<Effective>::new(&states, beta, coupling, crossed, &weak);
             let mut rows = rows(&reaction, config, temperature);
             for row in &mut rows {
                 let golden = reaction.golden.as_ref().ok();
@@ -1086,19 +1253,18 @@ fn molecule_rows(
     let warnings = record.warning.iter().chain(left_out.unwrap_or_default());
     let warnings: Vec<&str> = warnings.map(String::as_str).collect();
     let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
-    let rates = crossings.iter().map(|crossed| crossed.log_rate);
-    let golden = rates.reduce(ln_sum);
     let mut rows = sum_of_kinds(kinds);
     for row in &mut rows {
         // Of all kinds of crossings, also where the row has no other rate.
-        row.log10_golden_rule = golden.map(|golden| {
-            (golden + ln_certified(beta)) / LN_10 + 2.0 * row.coupling_factor.log10()
-        });
-        row.golden_rule_method = golden.map(|_| "instanton");
+        row.log10_golden_rule = log10_golden_rule(row.coupling_factor);
+        row.golden_rule_method = Some(weak.method);
+        if row.status == "ok" {
+            row.status = weak.status;
+        }
         row.engine_calls = calls();
         row.correlation_return = record.correlation_return;
         row.warning = warning.clone();
-        if crossings.iter().any(|crossed| crossed.has_wide_bend) {
+        if crossings.iter().any(|crossed| crossed.is_open) {
             row.log10_error = None;
         }
     }
@@ -1141,8 +1307,8 @@ fn sum_of_rows(a: JoinedRecord, b: JoinedRecord) -> JoinedRecord {
     // The kinds have the same states, so the same part of their errors is not independent.
     let errors = most.errors.zip(least.errors);
     most.errors = errors.map(|(a, b)| a.with(&b, |a, b| (1.0 - share) * a + share * b));
-    most.log10_error = most.errors.as_ref().map(JoinedErrors::total);
-    most.status = most.log10_error.map_or("refused", status_of);
+    most.log10_error = most.errors.as_ref().and_then(JoinedErrors::total);
+    most.status = (most.errors.as_ref()).map_or("refused", |errors| status_of(errors.known()));
     most.log10_mean_field_coupled_reactant = sum(
         most.log10_mean_field_coupled_reactant,
         least.log10_mean_field_coupled_reactant,
@@ -1165,6 +1331,9 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
     input_range::require_warm(&config.temperatures, &model)?;
     let mut results = Vec::new();
     let places = Places::default();
+    if let Model::Molecule(molecule) = &model {
+        molecule.expect_rows_at(&config.temperatures);
+    }
     for &temperature in &config.temperatures {
         let beta = 1.0 / (KB_HARTREE * temperature);
         results.extend(match &model {
@@ -1176,11 +1345,14 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
                     temperature,
                 )
             }
-            Model::Diabatic(states) => rows(
-                &Reaction::<Diabatic>::new(states, beta)?,
-                config,
-                temperature,
-            ),
+            Model::Diabatic(states) => {
+                let listed = states.as_listed()?;
+                rows(
+                    &Reaction::<Diabatic>::new(&listed, states, beta)?,
+                    config,
+                    temperature,
+                )
+            }
             Model::Molecule(molecule) => {
                 molecule_rows(molecule, &places, config, (temperature, coupling))
             }
@@ -1296,7 +1468,7 @@ fn render_csv(report: &JoinedReport) -> Result<String, SiError> {
             optional(row.log10_lower_surface_limit),
             optional(row.adiabatic_weight),
             part(|errors| errors.formula),
-            part(|errors| errors.golden_rule),
+            optional(row.errors.as_ref().and_then(|errors| errors.golden_rule)),
             part(|errors| errors.lower_surface),
             part(|errors| errors.lower_surface_limit),
             part(|errors| errors.reactant),
@@ -1368,7 +1540,7 @@ mod tests {
             crossover_ratio: 0.5,
             barrier: 5.0,
         };
-        join(ln_golden, 0.0, lower).errors.lower_surface_limit
+        join(ln_golden, Some(0.0), lower).errors.lower_surface_limit
     }
 
     #[test]
@@ -1397,7 +1569,7 @@ mod tests {
             crossover_ratio: 0.5,
             barrier: 5.0,
         };
-        let joined = join(ln_golden, 0.0, lower);
+        let joined = join(ln_golden, Some(0.0), lower);
         (joined.ln_rate - ln_golden, joined.errors)
     }
 

@@ -1327,6 +1327,25 @@ pub enum SiError {
         projected_hvps: u64,
         flow_hvps: u64,
     },
+    /// The lower bound `smallest` on a kept Hill eigenvalue is not above the
+    /// bound `floor` on the zero modes and the round-off floor, so its sign
+    /// and its logarithm are unresolved.
+    UnresolvedHillMode {
+        smallest: f64,
+        floor: f64,
+    },
+    /// [`crate::accept_nodal_model_bar`] returns this variant when the upward
+    /// sum of the nodal secant block discrepancy and the Jacobian discrepancy
+    /// is above the ln κ certification limit. `model_bar` is that upward sum.
+    /// An exact sum, including a zero term, stays unchanged. The Hill rate
+    /// from [`crate::cold_ln_kappa_with_curvature`] is a different bar. The
+    /// fields record the measurement.
+    UncertifiedNodalModel {
+        model_bar: f64,
+        block: f64,
+        jacobian: f64,
+        limit: f64,
+    },
     /// A free geometry is coincident in a dimension that has a rotation.
     Degenerate,
     /// The ColdSystem flags and [`crate::pes::Pes::periodic`] do not describe the same motion.
@@ -1651,6 +1670,9 @@ impl fmt::Display for RpiPcRefusal {
     }
 }
 
+/// In the refusal of a rate whose bar is too wide.
+pub(crate) const ABOVE_THE_BAR: &str = "exceeds certification bar";
+
 impl SiError {
     /// Whether the table of a determinant has no series in the time step. The
     /// cause then lies in the curvature along the orbit. Noise of the products
@@ -1665,6 +1687,11 @@ impl SiError {
                     | SectorRefusal::CurvatureUnresolved { .. }
             )
         )
+    }
+
+    /// Whether a rate was refused because its bar is above the largest one.
+    pub(crate) fn is_above_the_bar(&self) -> bool {
+        matches!(self, Self::Runtime(reason) if reason.contains(ABOVE_THE_BAR))
     }
 
     /// Whether a determinant was refused for noise of its products.
@@ -2710,6 +2737,19 @@ impl fmt::Display for SiError {
             } => write!(
                 f,
                 "projected Morse index {projected} disagrees with Jacobi flow {flow} (projected HVPs {projected_hvps}, flow HVPs {flow_hvps}); Hu-Wu-Yang arXiv:1805.02018 (1.16) gives μ⁻(z) − m⁻(x) = n − i(Gr(I_{{2n}}), Λ₀, Λ_D), so the integers can differ, and these counters are not the two sides of that identity"
+            ),
+            SiError::UnresolvedHillMode { smallest, floor } => write!(
+                f,
+                "hill_unresolved_mode:smallest={smallest:.3e}:floor={floor:.3e}"
+            ),
+            SiError::UncertifiedNodalModel {
+                model_bar,
+                block,
+                jacobian,
+                limit,
+            } => write!(
+                f,
+                "uncertified_nodal_model:model_bar={model_bar:.6e}:block={block:.6e}:jacobian={jacobian:.6e}:limit={limit:.1e}"
             ),
             SiError::Degenerate => f.write_str("the free geometry is coincident"),
             SiError::FrameMismatch {

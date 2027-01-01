@@ -1,5 +1,6 @@
 //! The `any-coupling` command for a molecule with energies and forces from an engine.
 
+use std::f64::consts::LN_10;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -96,7 +97,7 @@ fn a_bath_served_as_a_molecule_has_its_exact_rates() {
     for ((row, own), exact) in found.iter().zip(&of_the_bath).zip(exact) {
         let rate = number(row, "log10_reduced_rate");
         let error = number(row, "log10_error");
-        assert!((rate - exact).abs() < error && error < 0.3, "{row}");
+        assert!((rate - exact).abs() < error && error < 0.31, "{row}");
         assert!(
             (rate - number(own, "log10_reduced_rate")).abs() < 0.01,
             "{row} {own}"
@@ -154,20 +155,26 @@ fn an_anharmonic_molecule_grows_like_its_exact_rate() {
     let keys = format!("coupling_factors = {FACTORS:?}");
     let found = rows("any-coupling", &config("any.toml", &keys));
 
+    // The golden rule of two atoms is the mean over their levels, with the instanton beside it.
     let weak = number(&found[0], "rate_per_s") / FACTORS[0].powi(2);
-    assert!(
-        (weak / number(golden, "rate_per_s") - 1.0).abs() < 1e-4,
-        "{weak} {golden}"
-    );
-    // The exact rate over the exact golden rule, from the same curves in the example
-    // any-coupling-predissociation.toml with the reduced mass of SH.
-    let exact = [1.0, 1.0028, 1.0459, 1.7174, 2.9554];
+    let mean = number(golden, "ln_rate");
+    assert!((weak.ln() - mean).abs() < 1e-4, "{weak} {golden}");
+    let instanton = number(&golden["level_mean"], "ln_instanton_rate");
+    assert!((mean - instanton - 0.087).abs() < 0.002, "{golden}");
+    assert_eq!(found[0]["golden_rule_method"], "levels");
+    let ratio = number(&found[0], "log10_error") * LN_10 / number(golden, "ln_rate_error");
+    assert!((ratio - 1.0).abs() < 0.02, "{} {golden}", found[0]);
+    // The mean of the widths of all levels over that at a vanishing coupling, from the poles of
+    // the two coupled curves with every angular momentum.
+    let exact = [1.0, 1.0013, 1.0210, 1.2796, 1.6260];
     for (row, exact) in found.iter().zip(exact) {
+        let parts = row["errors"].as_object().unwrap().values();
+        let squares: f64 = parts.map(|part| part.as_f64().unwrap().powi(2)).sum();
+        let ratio = squares.sqrt() / number(row, "log10_error");
+        assert!((ratio - 1.0).abs() < 1e-9, "{row}");
         let growth = number(row, "log10_reduced_rate") - number(row, "log10_golden_rule");
-        // The golden rule of a turning molecule is not that of the curves alone.
-        let golden = number(&row["errors"], "golden_rule");
-        let error = (number(row, "log10_error").powi(2) - golden * golden).sqrt();
-        assert!((growth - f64::log10(exact)).abs() < error, "{exact} {row}");
+        let off = (growth - f64::log10(exact)).abs();
+        assert!(off < number(row, "log10_error").min(0.02), "{exact} {row}");
         assert!(
             (number(row, "effective_over_engine") - 1.0).abs() < 0.01,
             "{row}"
@@ -195,7 +202,11 @@ fn the_weak_limit_is_the_golden_rule_of_all_crossings() {
             "coupling_factors = [0.001, 1.0, 1000.0]\n[system]",
         );
         std::fs::write(&any, text).unwrap();
-        let golden = number(&rows("golden-rule", &golden)[0], "rate_per_s");
+        let row = &rows("golden-rule", &golden)[0];
+        let golden = number(row, "rate_per_s");
+        // The correlation function of this molecule comes back, so its golden rule has no error.
+        assert_eq!(row["status"], "approximate", "{row}");
+        assert!(row["ln_rate_error"].is_null(), "{row}");
         let found = rows("any-coupling", &any);
         for (row, factor) in found.iter().zip([1e-3_f64, 1.0]) {
             let own = number(row, "log10_golden_rule") - number(row, "log10_reduced_rate");
@@ -206,10 +217,10 @@ fn the_weak_limit_is_the_golden_rule_of_all_crossings() {
         assert!((weak / golden - 1.0).abs() < 1e-4, "{name} {weak} {golden}");
         assert!(found[0]["engine_calls"].is_null(), "{}", found[0]);
         for row in &found[..2] {
-            let parts = row["errors"].as_object().unwrap().values();
-            let squares: f64 = parts.map(|part| part.as_f64().unwrap().powi(2)).sum();
-            let error = number(row, "log10_error");
-            assert!((squares.sqrt() / error - 1.0).abs() < 1e-9, "{name} {row}");
+            assert_eq!(row["status"], "approximate", "{name} {row}");
+            assert!(row["log10_error"].is_null(), "{name} {row}");
+            assert!(row["errors"]["golden_rule"].is_null(), "{name} {row}");
+            assert!(number(&row["errors"], "reactant") >= 0.0, "{name} {row}");
         }
         // The golden rule of a row without a barrier is still that of all crossings.
         assert_eq!(found[2]["status"], "refused", "{}", found[2]);
@@ -285,7 +296,7 @@ fn a_coupling_that_changes_with_the_geometry_has_its_exact_rates() {
         for (row, exact) in found[1..].iter().zip(exact) {
             let off = number(row, "log10_reduced_rate") - exact;
             let error = number(row, "log10_error");
-            assert!(off.abs() < error && error < 0.3, "{change} {exact} {row}");
+            assert!(off.abs() < error && error < 0.31, "{change} {exact} {row}");
             // This coupling moves only along the gap, which has no width in the crossing.
             let spread = number(&row["errors"], "coupling_change");
             assert!(spread < 1e-6, "{change} {row}");

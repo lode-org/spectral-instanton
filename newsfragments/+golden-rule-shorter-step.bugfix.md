@@ -1,0 +1,1 @@
+``golden-rule`` starts again with a shorter step when the step of its differenced Hessian-vector products is too long for a surface. It refused such a molecule and named the setting ``hvp_step_bohr``, which the command does not have, or had no error for the noise of the forces.

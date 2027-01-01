@@ -13,7 +13,7 @@ use faer::c64;
 use rgsafemath_core::{exp_certified, expm1_certified};
 
 use super::flux_side::LARGEST_DRIFT;
-use super::scattering::Channels;
+use super::scattering::{adiabatic, Channels};
 use super::{BiasedDoubleHarmonic, PI};
 use crate::error::SiError;
 
@@ -41,6 +41,24 @@ const MOST_ITERATIONS: usize = 60;
 
 /// Distance of two energies below which they may be the same level, found twice.
 const SAME_LEVEL: f64 = 0.05;
+
+/// First and largest step of the coupling on the way of a level, and the smallest one before it
+/// counts as lost, in units of a quantum.
+pub(super) const FIRST_STEP: f64 = 0.01;
+const LARGEST_STEP: f64 = 0.5;
+pub(super) const SMALLEST_STEP: f64 = 1e-5;
+
+/// Least overlap of a level with itself at the last coupling or on the last mesh.
+pub(super) const LEAST_OVERLAP: f64 = 0.95;
+
+/// Largest distance of a level from the straight line through its last two energies, over the step
+/// of the coupling. A wave on its way out grows with the distance, so the overlap of two wide levels
+/// is that of their waves far away and does not tell one from the other.
+const LARGEST_TURN: f64 = 0.1;
+
+/// Width above which the imaginary part of the energy has no visible rounding error, in units of
+/// a quantum.
+const RESOLVED_WIDTH: f64 = 1e-6;
 
 /// Output of [`biased_decay_width_rate`] and
 /// [`predissociation_width_rate`](super::predissociation_width_rate).
@@ -134,7 +152,29 @@ pub fn biased_decay_width_rate(
             "the rate needs {highest:.0} levels of the reactant, more than {MOST_LEVELS}"
         )));
     }
-    let open = |end: f64, step: f64| Mesh::new(&channels, end, highest, step).levels(highest);
+    let at = |coupling: f64, end: f64, step: f64| {
+        let channels = Channels::in_units_of(&downhill, model.omega, coupling * channels.energy);
+        Mesh::new(&channels, end, highest, step)
+    };
+    let start = at(coupling, product, STEPS[0]);
+    let states = start.harmonic_levels(highest);
+    let states = states.into_iter().map(|(energy, wave)| Followed {
+        level: Level {
+            energy,
+            width: 0.0,
+            spacing: 1.0,
+            converged: true,
+        },
+        energy: c64::new(energy, 0.0),
+        wave,
+    });
+    let followed: Vec<Followed> = states
+        .map(|state| {
+            let mesh = |coupling| at(coupling, product, STEPS[0]);
+            trail(mesh, state, coupling, 1.0, f64::INFINITY)
+        })
+        .collect();
+    let open = |end: f64, step: f64| start.refined(&followed, &at(coupling, end, step), 1.0);
     let sum = ThermalSum::new(beta, product, open);
     let found = DecayWidthRate {
         rate_zr: (sum.ln_rate - beta * (-model.bias / channels.energy).max(0.0)).exp()
@@ -236,6 +276,76 @@ pub(super) struct Level {
 
 pub(super) type Pair = [c64; 2];
 
+/// A level that is followed from the uncoupled reactant to a coupling.
+#[derive(Clone)]
+pub(super) struct Followed {
+    pub(super) level: Level,
+    pub(super) energy: c64,
+    pub(super) wave: Vec<Pair>,
+}
+
+/// The level of `mesh` that a state and its energy lead to. The `quantum` is the unit of small
+/// widths.
+pub(super) fn follow(mesh: &Mesh, start: c64, wave: Vec<Pair>, quantum: f64) -> Followed {
+    let (mut level, energy, wave) = mesh.converge(start, wave);
+    // A wide level has a complex wave number at the end, which its flux leaves out.
+    if -2.0 * energy.im > RESOLVED_WIDTH * quantum {
+        level.width = -2.0 * energy.im;
+    }
+    Followed {
+        level,
+        energy,
+        wave,
+    }
+}
+
+/// Follow one level to `coupling` over the meshes at smaller ones. A level that is lost on the
+/// way or becomes wider than `widest` has not converged and keeps the energy and the width that it
+/// had there.
+pub(super) fn trail(
+    mesh: impl Fn(f64) -> Mesh,
+    mut now: Followed,
+    coupling: f64,
+    quantum: f64,
+    widest: f64,
+) -> Followed {
+    let (mut at, mut step) = (0.0, FIRST_STEP * quantum);
+    let mut slope = c64::new(0.0, 0.0);
+    // Without the coupling, but with the end of this mesh in place of a wall.
+    let alone = follow(&mesh(0.0), now.energy, now.wave.clone(), quantum);
+    now.level.converged = alone.level.converged && overlap(&alone.wave, &now.wave) > LEAST_OVERLAP;
+    if !now.level.converged {
+        return now;
+    }
+    now = alone;
+    while at < coupling {
+        let next = if at + step < coupling {
+            at + step
+        } else {
+            coupling
+        };
+        let expected = now.energy + slope * (next - at);
+        let new = follow(&mesh(next), expected, now.wave.clone(), quantum);
+        let straight = (new.energy - expected).norm() < LARGEST_TURN * (next - at);
+        if new.level.converged && straight && overlap(&new.wave, &now.wave) > LEAST_OVERLAP {
+            slope = (new.energy - now.energy) / (next - at);
+            now = new;
+            at = next;
+            step = (1.5 * step).min(LARGEST_STEP * quantum);
+            if now.level.width > widest {
+                now.level.converged = false;
+                break;
+            }
+        } else if step > SMALLEST_STEP * quantum {
+            step *= 0.5;
+        } else {
+            now.level.converged = false;
+            break;
+        }
+    }
+    now
+}
+
 /// The two states on equidistant points, from a wall behind the reactant to the end of the
 /// potentials.
 pub(super) struct Mesh {
@@ -267,11 +377,22 @@ impl Mesh {
             .iter()
             .map(|d| channels.potentials(d + well))
             .collect();
-        let (energies, columns) = channels.adiabatic(end);
+        Self::new_on(from_well, potentials, channels.coupling, step)
+    }
+
+    /// Mesh with these places and potentials, which stay behind the last place as they are there.
+    pub(super) fn new_on(
+        from_well: Vec<f64>,
+        potentials: Vec<[f64; 2]>,
+        coupling: f64,
+        step: f64,
+    ) -> Self {
+        let end = potentials.last().copied().unwrap_or_default();
+        let (energies, columns) = adiabatic(end, coupling);
         Self {
             from_well,
             potentials,
-            coupling: channels.coupling,
+            coupling,
             step,
             channels: energies,
             states: [0, 1].map(|k| [columns[0][k], columns[1][k]]),
@@ -305,8 +426,9 @@ impl Mesh {
         other.from_well.iter().map(at).collect()
     }
 
-    /// The levels that the harmonic ones of the reactant below `highest` lead to.
-    fn levels(&self, highest: f64) -> Vec<Level> {
+    /// Energies and wave functions of the harmonic levels of the reactant below `highest`.
+    fn harmonic_levels(&self, highest: f64) -> Vec<(f64, Vec<Pair>)> {
+        let zero = c64::new(0.0, 0.0);
         let ground = self.from_well.iter().map(|d| (-0.5 * d * d).exp());
         let mut state: Vec<f64> = ground.collect();
         let mut below = vec![0.0; state.len()];
@@ -315,7 +437,8 @@ impl Mesh {
             if n as f64 + 0.5 > highest {
                 break;
             }
-            out.push(self.level(n as f64 + 0.5, &state));
+            let wave = state.iter().map(|&a| [c64::new(a, 0.0), zero]).collect();
+            out.push((n as f64 + 0.5, wave));
             let (up, down) = (
                 (2.0 / (n + 1) as f64).sqrt(),
                 (n as f64 / (n + 1) as f64).sqrt(),
@@ -327,24 +450,36 @@ impl Mesh {
         out
     }
 
-    /// The level that one of the reactant alone leads to, from its energy in the second order of
-    /// the coupling.
-    fn level(&self, harmonic: f64, state: &[f64]) -> Level {
-        let square: f64 = state.iter().map(|a| a * a).sum();
-        let shift = state.iter().zip(&self.potentials).map(|(a, [v0, v1])| {
-            let gap = v0 - v1;
-            a * a * gap.signum() / gap.hypot(2.0 * self.coupling)
-        });
-        let shift = self.coupling * self.coupling * shift.sum::<f64>() / square;
-        let energy = c64::new(harmonic + shift, 0.0);
+    /// Part of the norm of a level that is not in the product state behind the first `points`. The
+    /// norm has no complex conjugation, so that it stays finite with an outgoing wave.
+    pub(super) fn share(&self, level: &Followed, points: usize) -> f64 {
         let zero = c64::new(0.0, 0.0);
-        let wave = state.iter().map(|&a| [c64::new(a, 0.0), zero]).collect();
-        self.converge(energy, wave).0
+        let wave = &level.wave;
+        let all = wave.iter().zip(self.weighted(level.energy, wave));
+        let all = all.fold(zero, |sum, (a, b)| sum + a[0] * b[0] + a[1] * b[1]);
+        let part = |(i, a): (usize, &Pair)| {
+            let product = if i < points { a[1] * a[1] } else { zero };
+            a[0] * a[0] + product
+        };
+        let inside = wave.iter().enumerate().map(part);
+        (inside.fold(zero, |sum, term| sum + term) / all).norm()
+    }
+
+    /// The levels of this mesh on another one with the same wall.
+    pub(super) fn refined(&self, levels: &[Followed], other: &Self, quantum: f64) -> Vec<Level> {
+        let level = |old: &Followed| {
+            let guess = self.interpolate(&old.wave, other);
+            let new = follow(other, old.energy, guess.clone(), quantum);
+            let mut level = new.level;
+            level.converged &= old.level.converged && overlap(&new.wave, &guess) > LEAST_OVERLAP;
+            level
+        };
+        levels.iter().map(level).collect()
     }
 
     /// Inverse iteration with the quotient of Rayleigh. The level, its complex energy and its
     /// wave function.
-    pub(super) fn converge(&self, start: c64, mut wave: Vec<Pair>) -> (Level, c64, Vec<Pair>) {
+    fn converge(&self, start: c64, mut wave: Vec<Pair>) -> (Level, c64, Vec<Pair>) {
         let zero = c64::new(0.0, 0.0);
         let mut energy = start;
         normalize(&mut wave);

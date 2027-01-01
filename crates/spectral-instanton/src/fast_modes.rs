@@ -16,7 +16,7 @@ use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified}
 
 use crate::error::SiError;
 use crate::linalg;
-use crate::lower_adiabatic::{weighted, Local, TwoStates};
+use crate::lower_adiabatic::{weighted, Local, Rounding, TwoStates};
 use crate::pes::{Pes, PesDeriv};
 use crate::spectral::log_two_sinh;
 
@@ -239,11 +239,13 @@ pub(crate) fn minimum_of<S: TwoStates>(
     let masses = states.masses();
     let d = masses.len();
     let mut minimum = start.to_vec();
+    let mut rounding = Rounding::default();
     for _ in 0..STEPS {
         let here = states.state(0, &minimum);
         let (gradient, hessian) = weighted(&here, masses);
         let step = linalg::solve(&hessian, d, &gradient)?;
-        if beta * exact_dot_f64(&step, &gradient).abs() <= AT_REST {
+        let left = beta * exact_dot_f64(&step, &gradient).abs();
+        if left <= AT_REST || rounding.is_reached(left.sqrt()) {
             let (curvatures, _) = linalg::eigh(&hessian, d)?;
             if curvatures[0] > 0.0 {
                 let frequencies = curvatures.iter().map(|c| c.sqrt()).collect();
@@ -268,6 +270,7 @@ pub(crate) fn lowest_crossing<S: TwoStates>(
     let d = masses.len();
     let mut crossing = start.to_vec();
     let mut factor = 0.0;
+    let mut rounding = Rounding::default();
     for _ in 0..STEPS {
         let states = [0, 1].map(|which| all.state(which, &crossing));
         let gap = states[1].energy - states[0].energy;
@@ -288,7 +291,8 @@ pub(crate) fn lowest_crossing<S: TwoStates>(
         right[d] = -gap;
         let step = linalg::solve(&matrix, n, &right)?;
         let force = exact_dot_f64(&step[..d], &right[..d]).abs() + (step[d] * gap).abs();
-        if beta * force <= AT_REST && (beta * gap).abs() <= 1e-9 {
+        let (left, apart) = (beta * force, (beta * gap).abs());
+        if left <= AT_REST && apart <= 1e-9 || rounding.is_reached(left.sqrt().max(apart)) {
             let share = 0.5 - factor;
             return if share > 0.0 && share < 1.0 {
                 Ok((crossing, share))
@@ -363,8 +367,8 @@ impl<S: TwoStates> TwoStates for Slow<'_, S> {
         local
     }
 
-    fn path_tolerance(&self) -> f64 {
-        self.states.path_tolerance()
+    fn path_tolerance(&self, beta: f64) -> (f64, Option<f64>) {
+        self.states.path_tolerance(beta)
     }
 }
 
@@ -404,6 +408,7 @@ impl<S: TwoStates> Pes for Surface<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lower_adiabatic::rounding_at;
 
     /// Two sets of oscillators with the frequencies `W`, displaced by `SHIFT`.
     struct Oscillators;
@@ -451,6 +456,59 @@ mod tests {
     fn crossing() -> Vec<f64> {
         let share = 0.5 * (1.0 + PRODUCT / reorganization().iter().sum::<f64>());
         SHIFT.iter().map(|shift| share * shift).collect()
+    }
+
+    /// The same with a rounding error of this size that changes with every geometry.
+    struct Rounded(f64);
+
+    impl TwoStates for Rounded {
+        fn masses(&self) -> &[f64] {
+            &MASSES
+        }
+
+        fn state(&self, which: usize, x: &[f64]) -> Local {
+            let mut local = Oscillators.state(which, x);
+            let sum: f64 = x.iter().sum();
+            let mut noise = sum.to_bits().wrapping_add(which as u64);
+            let mut off = || {
+                noise = noise.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                (noise >> 11) as f64 / (1_u64 << 53) as f64 - 0.5
+            };
+            local.energy += self.0 * off();
+            local.gradient.iter_mut().for_each(|g| *g += self.0 * off());
+            local
+        }
+
+        fn coupling(&self, x: &[f64]) -> Local {
+            Oscillators.coupling(x)
+        }
+    }
+
+    #[test]
+    fn rounding_in_the_states_does_not_take_the_crossing_away() {
+        let start: Vec<f64> = crossing().iter().map(|x| x + 0.1).collect();
+        let (exact, share) = lowest_crossing(&Oscillators, &start, BETA).unwrap();
+        for size in [1e-12, 1e-9, 1e-6] {
+            let states = Rounded(size);
+            let (found, own) = lowest_crossing(&states, &start, BETA).unwrap();
+            let (minimum, ..) = minimum_of(&states, &start, BETA).unwrap();
+            let close = 1e-9 + 5.0 * size;
+            assert!((share - own).abs() < close, "{share} {own}");
+            for k in 0..4 {
+                assert!((found[k] - exact[k]).abs() < close, "{found:?} {exact:?}");
+                assert!(minimum[k].abs() < close, "{minimum:?}");
+            }
+        }
+        // The random parts are evenly spread over their size.
+        for size in [1e-9, 1e-6] {
+            let found = rounding_at(&Rounded(size), &start) / size * 12.0_f64.sqrt();
+            assert!((0.7..1.4).contains(&found), "{found}");
+        }
+        let found = rounding_at(&Oscillators, &start);
+        assert!(found < 1e-13, "{found}");
+        // This is no rounding, and the rate would feel it.
+        assert!(lowest_crossing(&Rounded(0.1), &start, BETA).is_err());
+        assert!(minimum_of(&Rounded(0.1), &start, BETA).is_err());
     }
 
     fn close(a: f64, b: f64) {

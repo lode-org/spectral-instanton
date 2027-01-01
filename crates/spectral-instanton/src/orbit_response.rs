@@ -227,7 +227,8 @@ pub(crate) fn orbit_response<P: Pes>(
     }
     let highest = ((STIFFNESS * stiffest).sqrt() * beta / (2.0 * PI)).ceil() as usize;
     let highest = highest.clamp(2, modes.max(2));
-    let (kernel, rank) = analytic_kernel_vectors(coeff, k_count, masses, beta, highest, n_remove)?;
+    let (kernel, rank) =
+        analytic_kernel_vectors(coeff, k_count, masses, beta, highest, n_remove, None)?;
     let hat = fft_axis0(w, nq, d)?;
     let inverse = HillCoreInverse::new(&HillCore {
         hat: &hat,

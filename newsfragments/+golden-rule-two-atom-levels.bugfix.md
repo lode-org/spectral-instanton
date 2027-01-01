@@ -1,0 +1,1 @@
+``golden-rule`` gives two atoms with engines the mean over the levels of their bond and its rotation as the rate at a temperature. The instanton was 1.35 to 1.62 times the exact rate for OH and OD in the cold with the status ``ok``, and could miss it by any factor where the product stays above the minimum of the reactant. It stands beside the rate in ``level_mean``.

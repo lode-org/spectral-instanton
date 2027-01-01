@@ -123,7 +123,7 @@ pub(super) struct Barrier<'a> {
     hop: f64,
     crossing: f64,
     slopes: f64,
-    top: f64,
+    pub(super) top: f64,
     pub(super) height: f64,
     /// Minus the derivative of the action by the energy at the top.
     period_at_the_top: f64,
@@ -280,7 +280,7 @@ impl<'a> Barrier<'a> {
         self.minimum(side).unwrap_or_else(end)
     }
 
-    fn lowest(&self, side: f64) -> f64 {
+    pub(super) fn lowest(&self, side: f64) -> f64 {
         self.surface(self.lowest_place(side))[0]
     }
 

@@ -138,12 +138,15 @@ impl Remedies {
             .chain(&mut bar.above_target)
             .chain(&mut bar.products_failure)
             .chain(&mut bar.force_jump_refusal)
+            .chain(&mut bar.force_error_refusal)
             .chain(row.uniform.iter_mut().flat_map(|part| &mut part.refusal))
             .chain(row.bend.iter_mut().flat_map(|part| &mut part.refusal))
             .chain((row.bend_estimate.iter_mut()).flat_map(|part| &mut part.refusal))
+            .chain((row.soft_direction.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.straightening.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.internal_rotation.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.anharmonic.iter_mut()).flat_map(|part| &mut part.refusal))
+            .chain((row.path_coupling.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.reactant_level.iter_mut()).flat_map(|part| &mut part.refusal));
         for text in texts {
             *text = self.added_to(std::mem::take(text));

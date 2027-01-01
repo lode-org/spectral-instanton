@@ -1,0 +1,1 @@
+`generic-pes-rate` refuses a ring of beads with a direction that has no restoring force, such as a translation of the reactant that was not named. `rate_from_well`, `logdet_cyclic_blocks` and `logdet_cyclic_strict` returned the logarithm of a rounding error for many of them, and `rate_from_well` made a rate of it. The error names the direction as the reason and says what to do.

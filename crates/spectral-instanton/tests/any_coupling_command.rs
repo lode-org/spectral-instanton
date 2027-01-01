@@ -418,13 +418,17 @@ fn biased_wells_at_medium_coupling_have_their_exact_rate_beside_them() {
         assert!(close(number(&row, "projected_rate_zr"), 2.731e-4, 0.002));
         row
     };
-    let found = strong("strong", "[output]");
+    let found = strong("strong-biased", "[output]");
     assert!(
         close(number(&found, "ratio_to_projected"), 1.0, 0.05),
         "{found}"
     );
-    assert!(number(&found, "levels") > 2.0 && found["warning"].is_null());
-    assert!(number(&found, "rate_error") > 0.1, "{found}");
+    assert!(number(&found, "levels") > 2.0);
+    // The levels are wide here, so the rate is uncertain and the row says so.
+    let error = number(&found, "rate_error");
+    assert!(error > 0.2 && error < 0.3, "{found}");
+    let warning = found["warning"].as_str().unwrap();
+    assert!(warning.contains("only a low barrier"), "{warning}");
     let refused = strong(
         "strong-surface",
         "[solver]\nsurface_position = 2.6\n[output]",
@@ -541,7 +545,7 @@ fn a_high_barrier_at_a_coupling_of_about_one_has_a_good_rate() {
 /// The rate changes from that of a surface, which is too small, to that of the levels. The warning
 /// of the first one is about the growth of the golden rule, which is 15 % larger.
 #[test]
-fn the_step_from_a_surface_is_in_the_error_on_both_sides() {
+fn the_step_from_a_surface_is_in_its_error() {
     let change = [
         ("x0 = 4.0", "x0 = 4.0676382250033765"),
         ("[6.0]", "[2.34302, 2.34308]"),
@@ -556,9 +560,10 @@ fn the_step_from_a_surface_is_in_the_error_on_both_sides() {
     );
     let step = number(levels, "rate_zr") / number(surface, "rate_zr");
     assert!(close(step, 1.085, 0.01), "{step}");
-    for (row, change) in [(surface, step - 1.0), (levels, 1.0 / step - 1.0)] {
-        assert!(number(row, "rate_error") > change.abs(), "{row}");
-    }
+    assert!(number(surface, "rate_error") > step - 1.0, "{surface}");
+    // The levels are the better rate, and their error holds the exact one only.
+    let distance = (number(levels, "ratio_to_exact") - 1.0).abs();
+    assert!(number(levels, "rate_error") > 5.0 * distance, "{levels}");
     assert!(close(number(surface, "surface_error"), 0.15, 0.05));
     let warning = surface["warning"].as_str().unwrap();
     assert!(
@@ -775,6 +780,58 @@ fn a_bond_without_a_single_exact_rate_says_where_that_starts() {
         "{light}"
     );
     assert!(number(light, "flux_side_rate_zr") > 0.0, "{light}");
+}
+
+/// Two ways to count the decays of the wide levels differ by more than the error here.
+#[test]
+fn a_rate_that_depends_on_the_count_of_wide_levels_is_not_ok() {
+    let bond = include_str!("../examples/config/any-coupling-predissociation.toml");
+    let text: String = bond
+        .lines()
+        .map(|line| match line.split(" =").next() {
+            Some("betas") => "betas = [791.9965]\n".to_owned(),
+            Some("couplings") => "couplings = [0.00874449]\n".to_owned(),
+            Some("mass") => "mass = 2656.70259\n".to_owned(),
+            Some("height") => "height = 0.0228020749\n".to_owned(),
+            Some("position") if line.contains("3.17") => "position = 3.18402558\n".to_owned(),
+            _ => format!("{line}\n"),
+        })
+        .collect();
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("any-coupling-wide-count.toml");
+    std::fs::write(&path, text).expect("write the configuration");
+    let found = report(&any_coupling(&path, &[]))["results"][0].take();
+    assert_eq!(found["status"], "approximate", "{found}");
+    assert_eq!(found["rate_method"], "levels");
+    let error = number(&found, "rate_error");
+    assert!(error > 0.35 && error < 0.44, "{found}");
+    let warning = found["warning"].as_str().unwrap();
+    assert!(
+        warning.contains(
+            "other ways to count give 21 % less to 25 % more, a range wider than rate_error"
+        ),
+        "{warning}"
+    );
+}
+
+/// The levels leave so that the count matters, and the error covers all of the ways to count.
+#[test]
+fn a_rate_whose_error_holds_every_count_is_ok_and_says_so() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = 5.2027"),
+        ("x0 = 4.0", "x0 = 2.2017"),
+        ("[6.0]", "[13.0]"),
+        (COUPLINGS, "[0.46]"),
+    ];
+    let report = report(&any_coupling(&well("counted-levels", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["rate_method"], "levels");
+    assert!(close(number(row, "ratio_to_projected"), 1.0, 0.01), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("ways to count give") && warning.contains("a range that rate_error holds"),
+        "{warning}"
+    );
 }
 
 /// At 275 K the rate comes from a distant surface. The path of SH at 150 K has the wrong

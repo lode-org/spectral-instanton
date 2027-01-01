@@ -1156,6 +1156,7 @@ mod tests {
         strict.certify = crate::CertifyOptions {
             strict: true,
             jacobi_flow: false,
+            feast_hill: false,
         };
         assert!(matches!(
             cold_eckart_rate_with_options(&barrier, 100.0, strict),

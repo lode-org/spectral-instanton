@@ -31,6 +31,12 @@ use crate::uniform_rate::{derivative, fit_polynomial, horner};
 pub(crate) const TOPS: [f64; 8] = [0.55, 0.66, 0.78, 0.9, 1.1, 1.22, 1.36, 1.5];
 /// `β/β_c` of the orbits.
 pub(crate) const ORBITS: [f64; 8] = [1.06, 1.12, 1.22, 1.36, 1.55, 1.8, 2.15, 2.7];
+/// Orbits past this one only show how the energy goes on below the rows. The first
+/// order of such an orbit says nothing where it is above [`LARGEST_FIRST`], and
+/// neither does that of a colder one. The orbits at [`CLOSER`] take their place.
+pub(crate) const LAST_NEEDED: f64 = 1.6;
+pub(crate) const LARGEST_FIRST: f64 = 1.0;
+pub(crate) const CLOSER: [f64; 3] = [1.16, 1.29, 1.45];
 /// Fewest orbits that fix the table.
 pub(crate) const LEAST_ORBITS: usize = 5;
 /// Largest `β/β_c` at which the second turn is still small.

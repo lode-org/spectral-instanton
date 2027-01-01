@@ -29,7 +29,9 @@ use rayon::prelude::*;
 use rgsafemath_core::ln_certified;
 
 use super::noise::Signs;
-use super::real_time::{ComplexSurface, Followed, RealTime, TimeIntegral, Unsure, INSTANTON, SUMMED};
+use super::real_time::{
+    ComplexSurface, Followed, Node, RealTime, TimeIntegral, Unsure, INSTANTON, SUMMED,
+};
 use crate::error::SiError;
 use crate::linalg;
 
@@ -86,6 +88,9 @@ const WITHOUT: usize = 5;
 const SAME_CONTOUR: f64 = 0.02;
 /// Geometries that are compared before a call of the engine.
 const CANDIDATES: usize = 150;
+/// Largest distance of all paths from the minimum along a coordinate that counts as none, in
+/// zero-point widths.
+const STILL: f64 = 0.1;
 /// Largest frequency that the elements of a path resolve, over that of the reactant.
 const FASTEST: f64 = 1.4;
 
@@ -305,6 +310,8 @@ struct State {
     taken: Vec<f64>,
     /// Geometries besides the minimum.
     geometries: usize,
+    /// Whether one of them is beside the paths, see [`FittedSurfaces::beside`].
+    has_beside: bool,
 }
 
 /// A Hessian in the normal coordinates.
@@ -344,6 +351,7 @@ impl State {
             known: Vec::new(),
             taken: Vec::new(),
             geometries: 0,
+            has_beside: false,
         }
     }
 
@@ -1100,6 +1108,36 @@ impl FittedSurfaces {
             .map_or(0.0, |(solved, _)| dot(&with_log, &solved))
     }
 
+    /// Geometries beside the hop, for coordinates that every path leaves at their minimum, as the
+    /// bends of a straight molecule. Along the paths alone the surfaces say nothing about how the
+    /// curvature across them changes, and the likely size of the coefficients says that it does not.
+    /// Empty without such a coordinate.
+    fn beside(&self, paths: &Paths, beta: f64) -> Vec<Vec<f64>> {
+        let nodes = &paths.integral.nodes;
+        let is_still = |k: usize| {
+            let along = |node: &Node| (node.x[k] + paths.minimum[k]).norm();
+            nodes.iter().map(along).fold(0.0, f64::max) < STILL
+        };
+        let still: Vec<bool> = (0..self.d()).map(is_still).collect();
+        if !still.contains(&true) {
+            return Vec::new();
+        }
+        let hop = paths.integral.hop.iter().zip(&paths.minimum);
+        let hop: Vec<f64> = hop.map(|(x, by)| x + by).collect();
+        // The width of each vibration at this temperature.
+        let widths = self
+            .frequencies
+            .iter()
+            .map(|w| (0.5 * beta * w).tanh().sqrt().recip());
+        let widths: Vec<f64> = widths.collect();
+        let at = |share: f64| {
+            let own = hop.iter().zip(&widths).zip(&still);
+            own.map(|((x, width), still)| x + if *still { share * width } else { 0.0 })
+                .collect()
+        };
+        [1.0, 0.5, -0.5, 0.25].map(at).to_vec()
+    }
+
     /// Real geometries next to the paths, the best one first.
     fn candidates(
         &mut self,
@@ -1215,7 +1253,8 @@ impl FittedSurfaces {
                 Some(known) => self.paths(Some(known), beta, coupling).ok().flatten(),
                 None => None,
             };
-            if paths.is_none() {
+            let is_new = paths.is_none();
+            if is_new {
                 match self.paths(None, beta, coupling) {
                     Ok(found) => (paths, failure) = (found, None),
                     Err(error) => failure = Some(error),
@@ -1240,6 +1279,14 @@ impl FittedSurfaces {
             without = 0;
             let counts = [0, 1].map(|state| self.states[state].geometries);
             let few = counts.iter().any(|count| *count < FEWEST);
+            if let Some(state) = self.states.iter().position(|state| !state.has_beside) {
+                let beside = self.beside(&paths, beta);
+                if !few && !beside.is_empty() {
+                    self.measure(engine, beside.into_iter().map(|x| (state, x)))?;
+                    self.states[state].has_beside = true;
+                    continue;
+                }
+            }
             let variance = |state: usize| {
                 let own = self.states[state].spread_of(&paths.slopes[state]);
                 dot(&own, &own)
@@ -1252,10 +1299,13 @@ impl FittedSurfaces {
                 if last || (own.spread() < SPREAD && own.lost() == 0) {
                     // The contour is chosen again on the last surfaces, and the stop picks a small
                     // spread, so the error takes new draws.
-                    let new = match self.paths(None, beta, coupling) {
-                        Ok(Some(new)) => new,
-                        Err(error) if last => return Err(error),
-                        Ok(None) if last => {
+                    let chosen = (!is_new).then(|| self.paths(None, beta, coupling));
+                    let new = match chosen {
+                        // This round has chosen it on the same surfaces.
+                        None => None,
+                        Some(Ok(Some(new))) => Some(new),
+                        Some(Err(error)) if last => return Err(error),
+                        Some(Ok(None)) if last => {
                             let reason =
                                 "the integral over real time has no contour on the last surfaces";
                             return Err(SiError::runtime(reason).into());
@@ -1266,10 +1316,19 @@ impl FittedSurfaces {
                             continue;
                         }
                     };
-                    let same = (new.integral.followed).is_followed_like(&paths.integral.followed)
-                        && (new.log() - paths.log()).abs() < SAME_CONTOUR;
-                    paths = new;
+                    let same = new.as_ref().is_none_or(|new| {
+                        (new.integral.followed).is_followed_like(&paths.integral.followed)
+                            && (new.log() - paths.log()).abs() < SAME_CONTOUR
+                    });
+                    paths = new.unwrap_or(paths);
                     followed = Some(paths.integral.followed.clone());
+                    // They take most of the time, so they wait until this round can be the last one.
+                    let can_end = same && (held.is_none() || self.miss() < MISS);
+                    if !last && !can_end {
+                        let candidates = self.candidates(&paths, false, Some(&own));
+                        self.measure(engine, candidates)?;
+                        continue;
+                    }
                     let again = self.draws(&paths, FINAL_PAIRS, beta, coupling);
                     let done =
                         same && again.spread() < AGAIN * SPREAD && again.lost() <= FINAL_LOST;
@@ -1472,6 +1531,79 @@ mod tests {
         assert_eq!((draws.lost(), draws.spread()), (8, f64::INFINITY));
         draws.changes[1] = [Some(0.1), None];
         assert_eq!((draws.lost(), draws.spread()), (7, 0.1));
+    }
+
+    /// The second vibration gets softer along the first one, and by symmetry no path has any of it,
+    /// as the bend of a straight molecule. A gradient on the paths cannot tell.
+    #[test]
+    fn a_vibration_that_no_path_has_is_seen_from_beside() {
+        const BETA: f64 = 600.0;
+        const COUPLING: f64 = 4e-4;
+        const NOISE: f64 = 1e-6;
+        let (mass, stiff, soft) = (1836.0, 0.0067, 0.004);
+        let lengths = [stiff, soft].map(|w: f64| (2.0 * mass * w).sqrt().recip());
+        let monomials = Arc::new(Monomials::new(&[true; 2]));
+        let a = lengths[0];
+        let well = polynomial(
+            &monomials,
+            &[
+                (&[2, 0], 0.25 * stiff),
+                (&[0, 2], 0.25 * soft),
+                (&[1, 2], 0.08 * soft),
+            ],
+        );
+        let line = polynomial(
+            &monomials,
+            &[
+                (&[0, 0], -0.006_25),
+                (&[1, 0], -0.020_13 * a),
+                (&[0, 2], 0.25 * soft),
+            ],
+        );
+        let new = || FittedSurfaces::new(vec![stiff, soft], lengths.to_vec(), NOISE, &[-3.0, 0.0]);
+        let log_rate = |surfaces: &FittedSurfaces, states: [&Fitted; 2]| {
+            let placed = surfaces.placed(states.map(|own| own.coefficients.clone()), BETA);
+            let placed = placed.unwrap();
+            let integral = surfaces.on(&placed, BETA, COUPLING, |time| time.integral());
+            integral.unwrap().unwrap().log - placed.log_partition
+        };
+        let exact = log_rate(&new(), [&well, &line]);
+        let mut apart = well.coefficients.clone();
+        let bend = monomials
+            .powers
+            .iter()
+            .position(|powers| powers[..] == [1, 2]);
+        apart[bend.unwrap()] = 0.0;
+        let apart = Fitted {
+            monomials: monomials.clone(),
+            coefficients: apart,
+        };
+        let without = (log_rate(&new(), [&apart, &line]) - exact).abs();
+        let [_, hessian] = well.slopes(&[0.0, 0.0]);
+        let mut engine = Known {
+            states: [well, line],
+            off: vec![0.0; 2],
+            calls: 0,
+        };
+        let mut surfaces = new();
+        let curvature = Curvature {
+            hessian,
+            step: STEP,
+            share: 0.0,
+            differences: Vec::new(),
+        };
+        surfaces
+            .start(&mut engine, (0.0, vec![0.0; 2], curvature))
+            .unwrap();
+        let found = surfaces.rate(&mut engine, BETA, COUPLING).unwrap().unwrap();
+        let off = (found.integral.log - found.log_partition - exact).abs();
+        assert!(
+            off < found.fit_error() && 2.0 * found.fit_error() < without,
+            "{off} {} {without}",
+            found.fit_error()
+        );
+        assert!(surfaces.states.iter().all(|state| state.has_beside));
+        assert!(surfaces.geometries() <= 25, "{}", surfaces.geometries());
     }
 
     /// The bond gets wider towards the crossing, and a second vibration follows it. The forces of the

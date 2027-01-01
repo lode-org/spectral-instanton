@@ -1,7 +1,7 @@
 #+TITLE: Golden-rule command
 #+OPTIONS: toc:nil num:nil
 
-=spectral-instanton golden-rule <config.toml>= computes the rate of electron transfer between two states with the instanton of [[file:nonadiabatic.org][the two-panel solver]]. The same report has the exact golden-rule rate of the model and the classical rate of Marcus theory. With energies in place of temperatures in the file it gives [[*Rates at a fixed energy][rates at a fixed energy]]. A [[*A molecule from files][molecule from files]] has no exact rate, and its classical rate is that of nonadiabatic transition-state theory. [[*Diabatic states from a file][Diabatic states from a file]] have that classical rate too, and an exact rate in one coordinate. A [[*A crossing point from its frequencies][crossing point from its frequencies]] has the rates of statistical programs for spin-forbidden reactions. [[*Diabatic states from potlibc][Diabatic states from potlibc]] are those of a molecule.
+=spectral-instanton golden-rule <config.toml>= computes the rate of electron transfer between two states with the instanton of [[file:nonadiabatic.org][the two-panel solver]]. The same report has the exact golden-rule rate of the model and the classical rate of Marcus theory. With energies in place of temperatures in the file it gives [[*Rates at a fixed energy][rates at a fixed energy]]. A [[*A molecule from files][molecule from files]] has no exact rate, and its classical rate is that of nonadiabatic transition-state theory. [[*Diabatic states from a file][Diabatic states from a file]] have that classical rate too, and an exact rate in one coordinate. A [[*A crossing point from its frequencies][crossing point from its frequencies]] has the rates of statistical programs for spin-forbidden reactions. [[*Diabatic states from potlibc][Diabatic states from potlibc]] are those of a molecule. [[*The general method][The general method]] is another way to the rate of a small molecule at a temperature, without an instanton.
 
 * Weak coupling only
 All three rates are of second order in the electronic coupling $\Delta$. They hold when the coupling is so weak that a passage of the crossing point seldom changes the state. At a stronger coupling they are wrong, and the command gives them all the same: it does not check how strong the coupling is. The [[file:any-coupling-command.org][any-coupling command]] takes the models =spin-boson=, =diabatic= and =molecule= at any coupling. The number of the exact rate is exact within the golden rule, so it does not show this either.
@@ -33,7 +33,7 @@ format = "json"
 The instanton gives 36.3 times the classical rate and the exact golden rule 36.6 times, as in the paper. The paper leaves the coupling open; 10 cm⁻¹ is an arbitrary choice.
 
 * Configuration
-Unknown keys are an error. =temperatures=, =schema_version= and =[output]= are those of the [[file:config.org][other commands]]. =energies_kcal_mol= takes the place of =temperatures= for rates at a fixed energy. With both, =results= has the rows at the energies and =averages= the thermal rates. CSV has them in one table, with the averages below the rows at the energies. =angular_momenta= is an optional list of whole numbers for a molecule or a crossing point, and each energy then has a row for each of them. =[system]= has the key =name= and no other. =β= uses the Boltzmann constant of CODATA 2018.
+Unknown keys are an error. =temperatures=, =schema_version= and =[output]= are those of the [[file:config.org][other commands]]. =energies_kcal_mol= takes the place of =temperatures= for rates at a fixed energy. With both, =results= has the rows at the energies and =averages= the thermal rates. CSV has them in one table, with the averages below the rows at the energies. =angular_momenta= is an optional list of whole numbers for a molecule or a crossing point, and each energy then has a row for each of them. =[system]= has the key =name= and no other. The optional table =[general_method]= takes [[*The general method][the general method]] in place of the instanton. =β= uses the Boltzmann constant of CODATA 2018.
 
 ** =[model]= with =kind = "spin-boson"=
 | Key                              | Type    | Meaning                                                                                           |
@@ -1648,6 +1648,94 @@ The energy of the lowest product level is in the rate already, so a rate without
 The harmonic partition function of the reactant is wrong too, which the ratios do not show. A classical integral over the well gives 0.74 of it at 300 K. The rate is then 1.35 times the sum, and the instanton about 3.6 times above it. The well is only 1.3 kcal/mol deep. At 1000 K and above this is less than $k_B T$, and a rate out of the well has little meaning.
 
 For a larger molecule with such a coupling or such a product there is no sum over the states. Do not use the rate of its instanton as a number.
+
+* The general method
+The instanton is one path, and the command has many checks and corrections for the places where one path is not enough. The general method has none of them. It adds up the paths of all shapes between the two surfaces, so it also counts bends of any softness, wells that are not harmonic, and paths that merge. It is off by default. The table =[general_method]= turns it on for a molecule of three or four atoms with [[*Surfaces from rgpot][surfaces from rgpot]] or with [[*Diabatic states from potlibc][diabatic states from potlibc]]:
+
+#+begin_src toml
+[general_method]
+engine_calls = 500
+seed = 1
+#+end_src
+
+| Key            | Meaning                                                                                          |
+|----------------+--------------------------------------------------------------------------------------------------|
+| =engine_calls= | Optional. Most calls of the engines for each temperature. The default is 500.                    |
+| =seed=         | Optional. Start of the random numbers. The same number gives the same rate. The default is 1.     |
+
+Both keys can be left out, but not the name of the table. The rates are for temperatures only.
+
+** What it is good for
+- *A straight molecule, or one with a soft bend.* No bend is taken as harmonic.
+- *A light atom at low temperature,* where the lowest level is not that of a harmonic well.
+- *A second opinion.* The two methods share the surfaces and nothing else. Where the instanton is =approximate= or has a warning, this rate shows whether that matters.
+
+It is not good for these:
+
+- *An inverted crossing,* where the product takes no time of the path or all of it. The row is refused, and the instanton has [[*The integral over real time][an integral over real time]] for it.
+- *A coupling that is zero near the crossing and changes its sign there.* The two sides take away from each other, and the correlation function decays slowly. The rate has a large error then, often between 0.4 and 1 in $\ln k$ and sometimes above.
+- *Two states whose difference hardly changes near the minimum,* as in a molecule with two equal ends where it is largest in the middle. The correlation function turns many times before it is gone, and the error can be larger than 1 in $\ln k$.
+- *A product that holds the molecule with few levels.* See [[*The window of energies][below]].
+- *A light molecule that the product holds together.* It comes back to the crossing, and the paths seldom reach the time when it is back. What lies after them is a part of the error, because its phase is not known. The table below says how large the error gets. [[*Three atoms: the sum over the quantum states][The sum over the quantum states]] is the better choice for three such atoms.
+- *Surfaces that are hard to learn.* This happens with four atoms when a group turns nearly freely. The row then has no rate, and =refusal= says that the surfaces do not settle. More =engine_calls= seldom help there.
+- *Surfaces that are far from every quadratic pair.* The paths start from such a pair, and only some of them may go where those of the molecule go. When fewer than one in a thousand of them would count, =refusal= says that no pair was found.
+- *A minimum of four atoms that changes into its mirror image while the molecule waits.* A path counts for the well and the crossing that it is next to, and equal ones are counted [[*Equivalent crossings][once]]. This gives the exact rate for three atoms with two equal wells, also with a hill of only 1.4 kcal/mol between them. Molecules of four atoms that reach their mirror image were not tried, only one that stays on its side.
+
+Errors of the molecules that were tried, at 200 to 500 K:
+
+| Molecule                                                                       | Rates | =ln_rate_error= | In the middle | Above 1 |
+|--------------------------------------------------------------------------------+-------+-----------------+---------------+---------|
+| Three light atoms, up to the mass of carbon, and a product that keeps both bonds |    18 | 0.33 to 3.7     |           0.8 |       5 |
+| A straight molecule with a hydrogen atom                                       |     9 | 0.18 to 0.58    |          0.31 |       0 |
+| Heavier molecules and molecules at a heavy surface, whose product falls far    |     8 | 0.09 to 0.41    |          0.13 |       0 |
+
+All 35 exact rates lie within these errors. Three more molecules, two of them in the first group, had no rate. In the first group the part =returns= makes most of the error. It comes from waves on a grid in two directions at the crossing. Waves in all three directions of such a molecule gave a tenth of it in one case, and no less in another, which really comes back.
+
+** How it works
+The command starts with a few energies and gradients at both structures and one step away from them. A Gaussian process in the inverse distances of the atoms makes a surface of them for each state, and for a coupling that depends on the geometry. Closed paths then run over these surfaces, with the thermal time divided between the two states. The engine is called at places where these paths go and the surfaces are least certain. This is repeated until two rounds one after the other change $\ln k$ by less than 0.04 each. The places of one temperature also serve the next one, so the later rows need fewer calls.
+
+The rate comes from millions of energies on the learned surfaces, and no engine is called for them. The rate is the integral of the correlation function over the time. A pair of quadratic surfaces gives the function in closed form. The paths give the ratio to it at a row of times, with a cubic spline between them. More times are added until the noise of the paths is larger than what they add, and the integral ends at the time where the noise and what is left out are smallest together. What is left out is a part of the error. The quadratic pair is only a reference: the paths correct what is wrong about it, and two different pairs are used to see whether they do. They start from the pairs of the last two rounds of learning, or from the curvatures at the crossing where the paths of these go to the learned surfaces more evenly.
+
+The two structures can be near the minimum and near the lowest crossing. The command finds both on the learned surfaces.
+
+** The window of energies
+A molecule whose product has sharp levels has no golden-rule rate in the strict sense. The energies of the two states may therefore differ by a Gaussian window with a standard deviation of 1 kcal/mol. For most molecules the rate does not depend on it. The command also calculates the rate with half and with twice this window. When $\ln k$ changes by more than 0.2, the row has a =warning=. The rate is then one for this window, and an exact calculation with another width gives another number.
+
+** The error
+=ln_rate_error= is meant to hold for 19 of 20 rates. It is the sum of the parts in =errors=:
+
+| Part       | What it is                                                                                               |
+|------------+----------------------------------------------------------------------------------------------------------|
+| =paths=    | The random numbers of the paths, or the distance between the two quadratic pairs, whichever is larger.     |
+| =curve=    | What the spline through every other time changes.                                                         |
+| =points=   | What fewer points on each path change.                                                                   |
+| =returns=  | How much the times after the last paths can take away, or a molecule that comes back, whichever is larger. It is an upper end, because the phase is not known. |
+| =grid=     | What a coarser grid changes in the molecule that comes back. The step of the grid follows from the largest kinetic energy that the waves have on it. At least 0.002. |
+| =surfaces= | The larger change of $\ln k$ in the last two rounds of learning, or the deviation in $k_B T$ that a surface expects of its own energies where the paths go. At least 0.04. |
+
+A weak coupling is assumed as for every rate of this command, and nothing about it is in the error.
+
+=status= is always =approximate= or =refused=. The method is young, and =ok= stays a word for the instanton.
+
+** Noise of the forces with the general method
+With rgpot the command measures the noise first. Each state is called at five places of two short lines, the reactant at the minimum and the product at the crossing. What is not smooth there is noise. This takes 20 calls. The surfaces then go past the energies and gradients by as much as the noise is, and don't follow it. Forces with errors of 1e-4 hartree/bohr still give a rate, and above 1e-3 hartree/bohr the command stops with the reason. States from potlibc are formulas, and the command takes them as free of noise.
+
+** Calls and time
+Three atoms take about 90 to 210 calls for the first temperature, and four atoms 110 to 270 where the surfaces settle. A call is the energy and the gradient of one state, or of the coupling. The rest of the time goes into the paths: from half a minute to an hour of processor time for each temperature. It takes longest where the correlation function decays slowly. The limit =engine_calls= ends a row with a refusal, and the points that were learned stay for the next temperature.
+
+** Fields
+=results= has one row for each temperature. The fields =temperature_k=, =rate_per_s=, =ln_rate=, =engine_calls=, =warning=, =refusal= and =wall_seconds= are those of the [[*Report][report]]. The calls before the first row are in the first row, and =molecule= is left out.
+
+| Field                   | Meaning                                                                                              |
+|-------------------------+------------------------------------------------------------------------------------------------------|
+| =status=                | =approximate= or =refused=.                                                                          |
+| =ln_rate_error=         | [[*The error][The error above]].                                                                     |
+| =errors=                | Its parts.                                                                                           |
+| =noise=                 | What the random numbers alone make of =errors.paths=. It falls with the square root of the time that the paths take: a quarter of the time doubles it. |
+| =product_time_fraction= | Share of $\beta\hbar$ that the paths spend on the product.                                           |
+| =equivalent_crossings=  | Number of [[*Equivalent crossings][equal crossings]] for each well. The rate has it as a factor. Atoms of one element are only equal when the engine gives the same energies after they trade places, which takes four calls for each pair. |
+
+CSV has =temperature_k=, =status=, =rate_per_s=, =ln_rate=, =ln_rate_error=, =product_time_fraction=, =refusal_kind=, =refusal_reason=, =warning= and =engine_calls=.
 
 * A bridge between the two states
 The reactant and the product can have no coupling of their own and still react, when both couple to a third state. With this state far above the crossing, the reaction is known as superexchange. The rate is that of a direct coupling of about $\Delta_{RB} \Delta_{BP} / (V_B - V)$, with the energy $V_B - V$ of the bridge over the crossing. The command has the full expression, so that the bridge can also be close to the crossing.

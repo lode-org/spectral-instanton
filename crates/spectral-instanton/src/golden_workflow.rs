@@ -24,6 +24,7 @@ mod fitted_surfaces;
 mod fixed_energy;
 mod flat_seam;
 mod fourth_order;
+mod general;
 mod harmonic_orders;
 mod input_range;
 mod line_check;
@@ -85,6 +86,7 @@ pub use near_line::{AlmostStraight, NearLine};
 pub use on_line::{MovedOntoLine, OntoLine};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
+pub use general::{GeneralConfig, GeneralErrors, GeneralRecord};
 pub use real_time::TimeIntegralRecord;
 pub use three_atoms::{PassRecord, StateSum, StateSumError};
 
@@ -100,6 +102,7 @@ const BRIDGE_VALIDITY: &str =
     couplings of the bridge";
 
 const DIABATIC_ENERGIES: &str = "diabatic has rates at temperatures only; give temperatures";
+const GENERAL_ENERGIES: &str = "general_method has rates at temperatures only; give temperatures";
 const BRIDGE_ENERGIES: &str = "bridge has rates at temperatures only; give temperatures";
 
 fn schema_version() -> u32 {
@@ -122,6 +125,9 @@ pub struct GoldenConfig {
     /// Angular momenta that each energy has a row for.
     #[serde(default)]
     pub angular_momenta: Option<Vec<u32>>,
+    /// Takes the general method for the rates in place of the instanton.
+    #[serde(default)]
+    pub general_method: Option<GeneralConfig>,
     #[serde(default)]
     pub output: Option<OutputConfig>,
 }
@@ -573,6 +579,9 @@ impl GoldenConfig {
             temperatures: self.temperatures.as_deref(),
             energies: self.energies_kcal_mol.as_deref(),
         };
+        if self.general_method.is_some() && scales.energies.is_some() {
+            return Err(SiError::value(GENERAL_ENERGIES));
+        }
         if let Some(temperatures) = scales.temperatures {
             let positive = |value: &f64| value.is_finite() && *value > 0.0;
             if temperatures.is_empty() || !temperatures.iter().all(positive) {
@@ -677,6 +686,7 @@ pub enum GoldenResults {
     CrossingTemperatures(Vec<CrossingThermalRecord>),
     CrossingEnergies(Vec<CrossingEnergyRecord>),
     BridgeTemperatures(Vec<BridgeRecord>),
+    General(Vec<GeneralRecord>),
 }
 
 impl GoldenResults {
@@ -687,6 +697,7 @@ impl GoldenResults {
             Self::CrossingTemperatures(rows) => rows.iter().all(|row| row.refusal.is_some()),
             Self::CrossingEnergies(rows) => rows.iter().all(|row| row.refusal.is_some()),
             Self::BridgeTemperatures(rows) => rows.iter().all(|row| row.refusal.is_some()),
+            Self::General(rows) => rows.iter().all(|row| row.refusal.is_some()),
         }
     }
 }
@@ -1299,6 +1310,9 @@ fn energy_rows(
 
 pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
     let scales = config.scales()?;
+    if let Some(options) = &config.general_method {
+        return general::execute(config, options);
+    }
     input_range::require(scales.temperatures.unwrap_or_default(), &config.model)?;
     let (model, coupling) = config.model.build()?;
     input_range::require_warm(scales.temperatures.unwrap_or_default(), &model)?;
@@ -1435,6 +1449,10 @@ impl Table {
             GoldenResults::BridgeTemperatures(rows) => (
                 bridge::CSV_COLUMNS.into(),
                 rows.iter().map(bridge::csv_cells).collect(),
+            ),
+            GoldenResults::General(rows) => (
+                general::CSV_COLUMNS.into(),
+                rows.iter().map(general::csv_cells).collect(),
             ),
         };
         let mut table = Self { columns, rows };

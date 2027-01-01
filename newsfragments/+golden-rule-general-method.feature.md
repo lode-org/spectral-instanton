@@ -1,0 +1,1 @@
+`golden-rule` has a second method for the rate of a molecule with three or four atoms at a temperature. The table `[general_method]` turns it on. It learns both surfaces from 90 to 300 calls of the engines and adds up all paths between them, so bends and wells need not be harmonic. Its rates are always `approximate`, and a molecule whose surfaces do not settle has no rate.

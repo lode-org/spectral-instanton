@@ -70,7 +70,7 @@ impl Signs {
         (self.bits() >> 11) as f64 / (1_u64 << 53) as f64
     }
 
-    fn bits(&mut self) -> u64 {
+    pub fn bits(&mut self) -> u64 {
         // SplitMix64 of Steele, Lea and Flood, doi:10.1145/2714064.2660195.
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut bits = self.0;

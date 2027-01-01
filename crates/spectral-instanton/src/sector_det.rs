@@ -375,6 +375,8 @@ pub struct SectorProblem<'a, X> {
 #[derive(Debug, Clone)]
 pub struct SectorDet {
     pub raw: f64,
+    /// Where the curvature jumps in the half period.
+    pub(crate) jumps: Vec<Jump>,
     /// Error bar stored with [`SectorDet::raw`].
     ///
     /// On the Neville path this is the truncation piece of the certified
@@ -403,6 +405,11 @@ pub struct SectorDet {
     /// [`SectorOptions::noisy_forces`]. Zero where the table converged without
     /// it and no stored Hessian carries it.
     pub noise: f64,
+    /// What the orbit's own unstable mode adds to the error that the time steps leave
+    /// between their nodes. It is no part of [`SectorDet::bar`]: on a cold path the
+    /// mode can respond a hundred times as much as the others, and steps short enough
+    /// to show that a smooth curvature does not need them cost more than they tell.
+    pub unstable_mode: f64,
     pub products: u64,
     pub levels: usize,
     pub coarse_steps: usize,
@@ -1228,6 +1235,17 @@ fn continued(from: f64, back: f64, beyond: f64) -> Vec<(f64, f64)> {
 }
 
 impl Stretch {
+    /// The same steps on the other leg of a path of the length `half` that is its own
+    /// mirror image.
+    fn mirrored(self, half: f64) -> Self {
+        Self {
+            start: half - self.start,
+            h: -self.h,
+            ends: self.ends.map(|end| half - end),
+            ..self
+        }
+    }
+
     fn new(start: f64, h: f64, steps: usize) -> Self {
         Self {
             start,
@@ -1271,6 +1289,21 @@ struct Legs {
 }
 
 impl Legs {
+    /// The same legs with the steps of those of `other`, stretch by stretch from the
+    /// start of the half period to its end.
+    fn with_steps_of(mut self, other: &Self) -> Self {
+        let count = |legs: &Self| legs.forward.len() + legs.backward.len();
+        if count(&self) == count(other) {
+            let like = other.forward.iter().chain(other.backward.iter().rev());
+            let own = (self.forward.iter_mut()).chain(self.backward.iter_mut().rev());
+            for (own, like) in own.zip(like) {
+                own.h *= own.steps as f64 / like.steps as f64;
+                own.steps = like.steps;
+            }
+        }
+        self
+    }
+
     fn uniform(half: f64, n_steps: usize, n_star: usize) -> Self {
         let h = half / n_steps as f64;
         Self {
@@ -1357,13 +1390,74 @@ impl Legs {
     }
 }
 
+/// `jumps` in the whole half period, where a `reflected` one has them in its
+/// first half alone.
+fn over_the_half(jumps: &[Jump], reflected: bool, half: f64) -> Vec<Jump> {
+    let mut all = jumps.to_vec();
+    if reflected {
+        let image = |jump: &Jump| Jump {
+            at: half - jump.at,
+            before: half - jump.after,
+            after: half - jump.before,
+            ..jump.clone()
+        };
+        all.extend(jumps.iter().filter(|jump| 2.0 * jump.at != half).map(image));
+        all.sort_by(|a, b| a.at.total_cmp(&b.at));
+    }
+    all
+}
+
+/// The times on both sides of `jump` on a path beside the one it was found on,
+/// or `None` where there is none within `most`. `sides` are the curvatures before
+/// and after it, and `curvature` is that of the other path.
+fn jump_beside(
+    jump: &Jump,
+    sides: &[Vec<f64>; 2],
+    curvature: &mut dyn FnMut(f64) -> Result<Vec<f64>, SiError>,
+    most: f64,
+    half: f64,
+) -> Result<Option<[f64; 2]>, SiError> {
+    /// First distance to look at, in distances between the two sides.
+    const FIRST: f64 = 4.0;
+    /// The next distance over the one before.
+    const FURTHER: f64 = 8.0;
+    /// Share of the distance down to which the place is halved.
+    const CLOSE: f64 = 1e-3;
+    let mut after = |tau: f64| -> Result<bool, SiError> {
+        let value = curvature(tau)?;
+        let [before, after] = [0, 1].map(|side| norm(&difference(&value, &sides[side])));
+        Ok(after < before)
+    };
+    let mut reach = FIRST * (jump.after - jump.before);
+    let (mut low, mut high) = loop {
+        let (low, high) = ((jump.at - reach).max(0.0), (jump.at + reach).min(half));
+        if !after(low)? && after(high)? {
+            break (low, high);
+        }
+        reach *= FURTHER;
+        if reach > most {
+            return Ok(None);
+        }
+    };
+    let least = CLOSE * (high - low);
+    while high - low > least {
+        let middle = 0.5 * (low + high);
+        if after(middle)? {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    Ok(Some([low, high]))
+}
+
 /// Panels of the coarsest level in the shortest stretch.
 const FEWEST_PANELS: usize = 2;
 
 /// A place in the half period where the curvature jumps.
 #[derive(Debug, Clone)]
-struct Jump {
-    at: f64,
+pub(crate) struct Jump {
+    pub(crate) at: f64,
     /// The surface is read here for the side of the smaller times.
     before: f64,
     /// And here for the side of the larger times.
@@ -1386,6 +1480,7 @@ impl Jump {
 }
 
 /// The curvature at the nodes of one stretch, in the order of its steps.
+#[derive(Clone)]
 struct StretchNodes {
     stretch: Stretch,
     values: Vec<Vec<f64>>,
@@ -1424,6 +1519,34 @@ impl CurvatureRecord {
         }
     }
 
+    /// The nodes of the first leg and those of the second one, which `reflection` turns
+    /// them into, over the half period `half`. Their sum is that of the first leg.
+    fn with_the_mirrored_leg(&self, reflection: &[f64], half: f64) -> Result<Self, SiError> {
+        let mut nodes = self.nodes.clone();
+        if let Some(nodes) = &mut nodes {
+            for at in 0..nodes.len() {
+                let StretchNodes { stretch, values } = &nodes[at];
+                let values: Vec<&[f64]> = values.iter().map(Vec::as_slice).collect();
+                let turned = StretchNodes {
+                    stretch: stretch.mirrored(half),
+                    values: turned_nodes(&values, reflection)?,
+                };
+                nodes.push(turned);
+            }
+        }
+        Ok(Self {
+            sum: self.sum.clone(),
+            nodes,
+        })
+    }
+
+    /// Payload of the samples.
+    fn bytes(&self) -> usize {
+        let stretches = self.nodes.iter().flatten();
+        let values = stretches.flat_map(|stretch| &stretch.values);
+        values.map(|value| std::mem::size_of_val(&value[..])).sum()
+    }
+
     /// What the ends of the stretches add to the node sum in the orders
     /// `h², h⁴, …` of their steps.
     ///
@@ -1451,6 +1574,27 @@ impl CurvatureRecord {
             }
         }
         Some(terms)
+    }
+}
+
+/// The records of all levels of one grid.
+#[derive(Default)]
+struct LevelRecords {
+    /// Without their samples where those of all levels do not fit [`RECORDED_BYTES`].
+    earlier: Vec<CurvatureRecord>,
+    newest: Option<CurvatureRecord>,
+}
+
+impl LevelRecords {
+    fn push(&mut self, record: Option<CurvatureRecord>) {
+        let Some(mut before) = std::mem::replace(&mut self.newest, record) else {
+            return;
+        };
+        let kept: usize = self.earlier.iter().map(CurvatureRecord::bytes).sum();
+        if kept + before.bytes() > RECORDED_BYTES {
+            before.nodes = None;
+        }
+        self.earlier.push(before);
     }
 }
 
@@ -4628,10 +4772,12 @@ where
                 + problem.removed as f64 * problem.beta.ln();
             return Ok(SectorDet {
                 raw,
+                jumps: Vec::new(),
                 bar: 0.5 * gap,
                 continuum_estimate: 0.5 * gap,
                 step_estimate: 0.5 * gap,
                 noise: 0.0,
+                unstable_mode: 0.0,
                 products: prop.products,
                 levels: level,
                 coarse_steps: coarse,
@@ -6671,6 +6817,25 @@ fn defect_of(
     }
 }
 
+/// How much more [`defect_of`] is with the orbit's own unstable mode, or what the mode
+/// itself shows of it, [`OwnMode::defect`], where that is less.
+fn defect_of_the_unstable_mode<X>(
+    nodes: &[f64],
+    sums: &[Vec<f64>],
+    response: Option<&Response>,
+    levels: &GridLevels<'_>,
+    problem: &SectorProblem<'_, X>,
+) -> Result<f64, SiError> {
+    let Some(whole) = response.and_then(|response| response.whole.as_deref()) else {
+        return Ok(0.0);
+    };
+    let (divided, steps) = (levels.grid.is_divided(), levels.steps_beyond(nodes.len()));
+    let all = defect_of(nodes, sums, divided, Some(&whole.response), steps)?;
+    let most = (all - defect_of(nodes, sums, divided, response, steps)?).max(0.0);
+    let shown = whole.mode.defect(nodes, levels, problem)?;
+    Ok(shown.map_or(most, |shown| most.min(shown)))
+}
+
 /// [`defect_of`] with half the step, as far as the levels show it: every second
 /// level is one of that grid. Infinite with fewer than three of them.
 fn defect_with_half_the_step(
@@ -6729,13 +6894,16 @@ fn difference(left: &[f64], right: &[f64]) -> Vec<f64> {
     left.iter().zip(right).map(|(a, b)| a - b).collect()
 }
 
-/// Most waves along the half period that a soft mode is made of.
-const MOST_SOFT_WAVES: usize = 12;
-/// Largest number of waves times directions, unless four waves need more.
+/// Fewest waves along the half period that a soft mode is made of.
+const LEAST_SOFT_WAVES: usize = 4;
+/// Largest number of waves times directions, unless [`LEAST_SOFT_WAVES`] need more.
 const MOST_SOFT_UNKNOWNS: usize = 600;
 /// Largest part of its eigenvalue that the waves may leave out of a soft mode. The
 /// response is then at most a factor two off, which the margins hold.
 const SOFT_MODE_ERROR: f64 = 0.5;
+/// The same for a mode at rest, as a part of the distance to the next mode. Its largest
+/// square is then at most 7 % too low.
+const SHAPE_ERROR: f64 = 0.01;
 
 /// How the logarithm of the ratio responds to a change of the curvature's
 /// integral over the half period, in first order: `½ ‖Fᵀ δS F‖₁`, where `F Fᵀ`
@@ -6753,27 +6921,271 @@ struct Response {
     ends: EndMisfit,
     /// The same with [`Response::of_a_jump`].
     end_jumps: EndMisfit,
+    /// The response with the orbit's own unstable mode, which the others leave out.
+    /// It decides nothing and is charged as [`SectorDet::unstable_mode`].
+    whole: Option<Box<WholeResponse>>,
+}
+
+struct WholeResponse {
+    response: Response,
+    mode: OwnMode,
+}
+
+/// The levels of one grid, for [`OwnMode::defect`].
+struct GridLevels<'l> {
+    records: &'l LevelRecords,
+    grid: Grid,
+    quarter_reflection: Option<&'l [f64]>,
+}
+
+impl GridLevels<'_> {
+    /// The step of the first `count` levels in that of all of them.
+    fn steps_beyond(&self, count: usize) -> f64 {
+        (self.records.earlier.len() + 1) as f64 / count as f64
+    }
+}
+
+/// The mode in which the orbit itself is unstable, as a sum of waves of its `sector`.
+///
+/// On a cold path it is the velocity of the orbit up to its eigenvalue, which goes to
+/// zero with the temperature. The time steps shift both alike, and the even sector takes
+/// off the shift of the velocity, its zero mode in the Dirichlet sector. Only what the
+/// two do not share leaves an error.
+///
+/// The response to that stays finite while the eigenvalue falls below every error of
+/// the samples. At a crossing it is at most `ψ²/ω`, where `ψ` is the velocity and `ω`
+/// the frequency with which it dies away ([`rate_of_rest`]), and elsewhere no more than
+/// that of the mean curvature. A path that rests at both ends has `ψ` for its mode and
+/// `ω` for the eigenvalue.
+struct OwnMode {
+    sector: Boundary,
+    parts: Vec<f64>,
+    /// The velocity as a sum of waves of the Dirichlet sector, if that is its only zero
+    /// mode and the path does not rest at both ends.
+    velocity: Option<Vec<f64>>,
+    /// Magnitude of the eigenvalue, in units of the half period `T⁻²`.
+    eigenvalue: f64,
+}
+
+impl OwnMode {
+    /// What the time steps leave of the curvature between the nodes in the eigenvalue of
+    /// the mode, as an error of the ratio's logarithm: [`curvature_defect`] with
+    /// `φᵀ Ω φ − ψᵀ Ω ψ` for the curvature, where `ψ` is the velocity. The ratio responds
+    /// to it with `½ T/|λ|`. Both are smooth, so a smooth curvature leaves nothing, and a
+    /// jump leaves what the two see of it at its time. `None` where a level has no samples.
+    ///
+    /// A level with the squared step `h²` is in the newest gap with `h²/h_k²` times its
+    /// weight in the extrapolant. So the levels with twice the newest step or more leave
+    /// no larger error than the finer ones and a quarter of the gap together, and the
+    /// table charges the gap already. The finer levels then count twice in place of all
+    /// levels once.
+    ///
+    /// A surface that is written in the distance from its mirror plane has a corner
+    /// where a path that is its own mirror image crosses it. Every level has a node
+    /// there, so the error is a series in `h²`, which the extrapolation takes off. The
+    /// form for a divided grid leaves it out as well.
+    fn defect<X>(
+        &self,
+        nodes: &[f64],
+        levels: &GridLevels<'_>,
+        problem: &SectorProblem<'_, X>,
+    ) -> Result<Option<f64>, SiError> {
+        let half = 0.5 * problem.beta;
+        let LevelRecords { earlier, newest } = levels.records;
+        let seen: Option<Vec<CurvatureRecord>> = earlier
+            .iter()
+            .chain(newest)
+            .map(|record| self.seen_in(record, levels.quarter_reflection, half, problem.dim))
+            .collect::<Result<_, SiError>>()?;
+        let Some(seen) = seen.filter(|seen| !seen.is_empty() && seen.len() >= nodes.len()) else {
+            return Ok(None);
+        };
+        let mirrored = levels.quarter_reflection.is_some();
+        let error = |divided: bool, smooth_match: bool| {
+            let inside = self.defect_inside(nodes, &seen, divided, problem)?;
+            if !divided {
+                return Ok(inside);
+            }
+            let finest = newest.as_ref().or(earlier.last());
+            let ends =
+                self.misfit_of_the_ends(finest, levels.quarter_reflection, smooth_match, problem)?;
+            Ok::<_, SiError>(inside + levels.steps_beyond(nodes.len()) * ends.error(nodes))
+        };
+        let defect = match levels.grid {
+            Grid::Divided { smooth_match } => error(true, smooth_match)?,
+            Grid::Uniform if mirrored => error(false, true)?.min(error(true, false)?),
+            Grid::Uniform => error(false, true)?,
+        };
+        Ok(Some(defect).filter(|defect| defect.is_finite()))
+    }
+
+    /// The error of the ratio's logarithm from a `shift` of `∫ φᵀ Ω φ − ψᵀ Ω ψ`.
+    fn charge(&self, shift: f64, half: f64) -> f64 {
+        0.5 * half * shift.abs() / self.eigenvalue
+    }
+
+    /// [`Self::defect`] from what the mode has `seen` of the levels between the ends of
+    /// the stretches, on a grid that is `divided` or as if it were.
+    fn defect_inside<X>(
+        &self,
+        nodes: &[f64],
+        seen: &[CurvatureRecord],
+        divided: bool,
+        problem: &SectorProblem<'_, X>,
+    ) -> Result<f64, SiError> {
+        let half = 0.5 * problem.beta;
+        let sums: Vec<Vec<f64>> = seen.iter().map(|record| record.sum.clone()).collect();
+        let sums = periodic_sums(&sums, seen.last(), divided, None, problem)?;
+        let charge = |shift: &[f64]| {
+            Ok(shift
+                .iter()
+                .map(|part| self.charge(*part, half))
+                .sum::<f64>())
+        };
+        let sums = &sums[..nodes.len()];
+        let inside = shifts_of_the_sums(nodes, sums, divided, charge)?;
+        if divided {
+            return Ok(CURVATURE_DEFECT_MARGIN * inside);
+        }
+        let [.., newest] = nodes else {
+            return Ok(0.0);
+        };
+        let finer: Vec<Vec<f64>> = nodes
+            .iter()
+            .zip(sums)
+            .map(|(node, sum)| {
+                if *node < 4.0 * newest {
+                    sum
+                } else {
+                    &sums[sums.len() - 1]
+                }
+            })
+            .cloned()
+            .collect();
+        let finer = shifts_of_the_sums(nodes, &finer, divided, charge)?;
+        Ok(CURVATURE_DEFECT_MARGIN * inside.min(2.0 * finer))
+    }
+
+    /// [`misfit_at_the_ends`] of the `finest` nodes for this mode, with legs that meet at
+    /// a smooth place or at a corner.
+    ///
+    /// The nodes predict the curvature alone, and the mode sees what they miss at its
+    /// time. `φᵀ Ω φ − ψᵀ Ω ψ` changes faster than each of its factors, and the nodes on
+    /// one side of a corner would predict it up to forty times worse.
+    fn misfit_of_the_ends<X>(
+        &self,
+        finest: Option<&CurvatureRecord>,
+        quarter_reflection: Option<&[f64]>,
+        smooth_match: bool,
+        problem: &SectorProblem<'_, X>,
+    ) -> Result<EndMisfit, SiError> {
+        let (dim, half) = (problem.dim, 0.5 * problem.beta);
+        let mirrored = match (finest, quarter_reflection) {
+            (Some(record), Some(reflection)) => {
+                Some(record.with_the_mirrored_leg(reflection, half)?)
+            }
+            _ => None,
+        };
+        let smooth = smooth_match.then_some(SmoothMatch {
+            at: problem.tau_star,
+            reflection: None,
+        });
+        // The jump can be anywhere in the step beside the end.
+        let error = |misfit: &[f64], place: End| {
+            let seen = [-place.step, 0.0, place.step].map(|away| {
+                let time = ((place.at + away) / half).clamp(0.0, 1.0);
+                self.charge(self.difference_of_the_squares(misfit, dim, time), half)
+            });
+            Ok(seen.into_iter().fold(0.0, f64::max))
+        };
+        let mut ends = misfit_at_the_ends(mirrored.as_ref().or(finest), 1.0, smooth, error)?;
+        if !smooth_match && mirrored.is_some() {
+            // Two jumps between the mirror plane and the next nodes shift the node
+            // there and nothing else, as an error of its product does.
+            ends.jump += ends.node;
+        }
+        Ok(ends)
+    }
+
+    /// `φᵀ Ω φ − ψᵀ Ω ψ` for the curvature `omega` at a `time` in half periods.
+    fn difference_of_the_squares(&self, omega: &[f64], dim: usize, time: f64) -> f64 {
+        let along = |sector: Boundary, parts: &[f64]| -> f64 {
+            let mode = sector.sum_at(parts, dim, time);
+            (omega.chunks_exact(dim).zip(&mode))
+                .map(|(row, part)| part * dot(row, &mode))
+                .sum()
+        };
+        let taken =
+            (self.velocity.as_deref()).map_or(0.0, |velocity| along(Boundary::Dirichlet, velocity));
+        along(self.sector, &self.parts) - taken
+    }
+
+    /// The `record` with `φᵀ Ω φ − ψᵀ Ω ψ` in place of the curvature `Ω`, over the whole
+    /// half period where only the forward leg was sampled.
+    fn seen_in(
+        &self,
+        record: &CurvatureRecord,
+        quarter_reflection: Option<&[f64]>,
+        half: f64,
+        dim: usize,
+    ) -> Result<Option<CurvatureRecord>, SiError> {
+        let Some(stretches) = &record.nodes else {
+            return Ok(None);
+        };
+        let mut seen = CurvatureRecord::new(1);
+        for StretchNodes { stretch, values } in stretches {
+            let mirrored =
+                quarter_reflection.map(|reflection| (stretch.mirrored(half), Some(reflection)));
+            for (stretch, reflection) in std::iter::once((*stretch, None)).chain(mirrored) {
+                seen.nodes.iter_mut().for_each(|nodes| {
+                    nodes.push(StretchNodes {
+                        stretch,
+                        values: Vec::new(),
+                    });
+                });
+                for (n, omega) in values.iter().enumerate() {
+                    let end = n == 0 || n + 1 == values.len();
+                    let weight = stretch.h.abs() * if end { 0.5 } else { 1.0 };
+                    let time = (stretch.start + stretch.h * n as f64) / half;
+                    let along = |sector: Boundary, parts: &[f64]| -> f64 {
+                        let mut mode = sector.sum_at(parts, dim, time);
+                        if let Some(reflection) = reflection {
+                            // `φᵀ R Ω Rᵀ φ`.
+                            mode = (0..dim)
+                                .map(|b| (0..dim).map(|a| mode[a] * reflection[a * dim + b]).sum())
+                                .collect();
+                        }
+                        (omega.chunks_exact(dim).zip(&mode))
+                            .map(|(row, part)| part * dot(row, &mode))
+                            .sum()
+                    };
+                    let taken = (self.velocity.as_deref())
+                        .map_or(0.0, |velocity| along(Boundary::Dirichlet, velocity));
+                    let along = along(self.sector, &self.parts) - taken;
+                    seen.add(weight, vec![along]);
+                }
+            }
+        }
+        Ok(Some(seen))
+    }
 }
 
 impl Response {
     fn new(integral: &[f64], half: f64, soft: &[Vec<f64>]) -> Result<Self, SiError> {
-        let dim = integral.len().isqrt();
-        let mean: Vec<f64> = symmetric(integral, dim).iter().map(|s| s / half).collect();
-        let (values, vectors) = linalg::eigh(&mean, dim)?;
-        // A direction without curvature responds over the half period.
+        let mean = mean_frame(integral, half)?;
+        let dim = mean.nrows();
         let frame = Array2::from_shape_fn((dim, dim + soft.len()), |(row, column)| {
-            match column.checked_sub(dim) {
-                Some(mode) => half.sqrt() * soft[mode][row],
-                None => {
-                    let curvature = values[column].abs().max(half.powi(-2));
-                    vectors[row * dim + column] * curvature.powf(-0.25)
-                }
-            }
+            let part = match column.checked_sub(dim) {
+                Some(mode) => soft[mode][row],
+                None => mean[[row, column]],
+            };
+            half.sqrt() * part
         });
         Ok(Self {
             frame,
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         })
     }
 
@@ -6795,8 +7207,17 @@ impl Response {
         let Some(integral) = sums.last() else {
             return Ok(None);
         };
-        let soft = soft_modes(integral, finest, quarter_reflection, problem)?;
-        let mut response = Self::new(integral, 0.5 * problem.beta, &soft)?;
+        let half = 0.5 * problem.beta;
+        let SoftModes { mut modes, own, .. } =
+            soft_modes(integral, finest, quarter_reflection, problem)?;
+        let mut response = Self::new(integral, half, &modes)?;
+        if let Some((largest, mode)) = own {
+            modes.push(largest);
+            response.whole = Some(Box::new(WholeResponse {
+                response: Self::new(integral, half, &modes)?,
+                mode,
+            }));
+        }
         if let Grid::Divided { smooth_match } = grid {
             let smooth = smooth_match.then_some(SmoothMatch {
                 at: problem.tau_star,
@@ -6808,11 +7229,24 @@ impl Response {
             } else {
                 1.0
             };
-            response.ends = misfit_at_the_ends(finest, legs, smooth, |shift| response.of(shift))?;
-            response.end_jumps =
-                misfit_at_the_ends(finest, legs, smooth, |shift| response.of_a_jump(shift))?;
+            if let Some(whole) = &mut response.whole {
+                (whole.response).see_the_ends(finest, legs, smooth)?;
+            }
+            response.see_the_ends(finest, legs, smooth)?;
         }
         Ok(Some(response))
+    }
+
+    fn see_the_ends(
+        &mut self,
+        finest: Option<&CurvatureRecord>,
+        legs: f64,
+        smooth: Option<SmoothMatch<'_>>,
+    ) -> Result<(), SiError> {
+        self.ends = misfit_at_the_ends(finest, legs, smooth, |shift, _| self.of(shift))?;
+        self.end_jumps =
+            misfit_at_the_ends(finest, legs, smooth, |shift, _| self.of_a_jump(shift))?;
+        Ok(())
     }
 
     /// The response at the mean curvature alone. It tells whether noise explains
@@ -6824,6 +7258,7 @@ impl Response {
             frame: self.frame.slice(ndarray::s![.., ..dim]).to_owned(),
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         }
     }
 
@@ -6856,23 +7291,46 @@ impl Response {
     }
 }
 
-/// The modes of both sectors whose eigenvalue `λ`, in units of the half period
-/// `T⁻²`, lies within one of zero: `φ (1/|λ| − 1)^{1/2}` at the time where `φ`
-/// is largest.
+/// `V (T² |Λ|)^{−1/4}` of the mean curvature `V Λ Vᵀ` over the half period `T`.
+/// A direction without curvature responds over the half period.
+fn mean_frame(integral: &[f64], half: f64) -> Result<Array2<f64>, SiError> {
+    let dim = integral.len().isqrt();
+    let scaled: Vec<f64> = symmetric(integral, dim).iter().map(|s| s * half).collect();
+    let (values, vectors) = linalg::eigh(&scaled, dim)?;
+    Ok(Array2::from_shape_fn((dim, dim), |(row, column)| {
+        vectors[row * dim + column] * values[column].abs().max(1.0).powf(-0.25)
+    }))
+}
+
+/// What [`soft_modes`] finds.
+#[derive(Default)]
+struct SoftModes {
+    modes: Vec<Vec<f64>>,
+    /// The mode in which the orbit itself is unstable, and the same as in `modes`.
+    own: Option<(Vec<f64>, OwnMode)>,
+    /// The zero modes of the Dirichlet sector as sums of its waves.
+    zero_modes: Vec<Vec<f64>>,
+}
+
+/// The modes of both sectors that respond more than the mean curvature does in
+/// their direction: `φ |λ|^{−1/2}` at the time where `φ` is largest, with the
+/// eigenvalue `λ` in units of the half period `T⁻²`.
 ///
-/// They are smooth, so a few cosines hold those of the Neumann sector and a few
-/// sines those of the Dirichlet sector. The zero modes, which the primed
-/// determinants leave out, are taken out before.
+/// They are sums of cosines in the Neumann sector and of sines in the Dirichlet
+/// sector. The zero modes, which the primed determinants leave out, are taken out
+/// before.
 ///
-/// A cold kink needs more than [`MOST_SOFT_WAVES`]. What the waves leave out can
-/// then be more than `λ`, and `1/|λ|` says nothing. Such a mode is left to the
-/// mean curvature ([`SectorWaves::left_out`]).
+/// A cold path binds its soft modes at the crossing, in a small part of the half
+/// period, and they need many waves. Their number is doubled until it resolves
+/// every such mode ([`SectorWaves::left_out`]), up to [`MOST_SOFT_UNKNOWNS`]. A mode
+/// that is still open there is left to the mean curvature, because `1/|λ|` then says
+/// nothing.
 fn soft_modes<X>(
     integral: &[f64],
     finest: Option<&CurvatureRecord>,
     quarter_reflection: Option<&[f64]>,
     problem: &SectorProblem<'_, X>,
-) -> Result<Vec<Vec<f64>>, SiError>
+) -> Result<SoftModes, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
 {
@@ -6887,71 +7345,103 @@ where
             apart.map(|value| value * value).sum::<f64>()
         })
         .fold(0.0, f64::max);
+    let mean = mean_frame(integral, half)?;
+    let most = (MOST_SOFT_UNKNOWNS / dim.max(1)).max(LEAST_SOFT_WAVES);
     // Waves up to the shortest one that the curvature can bind.
-    let waves = 4.0 + half * varies.powf(0.25) / std::f64::consts::PI;
-    let waves = (waves.min(MOST_SOFT_WAVES as f64) as usize)
-        .min(MOST_SOFT_UNKNOWNS / dim.max(1))
-        .max(4);
-    let moments = curvature_moments(
-        integral,
-        stretches,
-        quarter_reflection,
-        4 * waves,
-        half,
-        dim,
-    )?;
-    let known = [&problem.neumann, &problem.dirichlet];
+    let shortest = half * varies.powf(0.25) / std::f64::consts::PI;
+    let mut waves = LEAST_SOFT_WAVES.saturating_add(shortest as usize).min(most);
     let place = problem.tau_star / half;
-    let mut soft = Vec::new();
-    for (sector, known) in [Boundary::Neumann, Boundary::Dirichlet]
-        .into_iter()
-        .zip(known)
-    {
-        let size = waves * dim;
-        let operator = SectorWaves {
-            sector,
-            moments: &moments,
+    loop {
+        let moments = curvature_moments(
+            integral,
+            stretches,
+            quarter_reflection,
+            4 * waves,
             half,
             dim,
-        };
-        let mut matrix = vec![0.0; size * size];
-        for (row, column) in (0..size).flat_map(|row| (0..size).map(move |k| (row, k))) {
-            matrix[row * size + column] = operator.element(row, column);
+        )?;
+        let mut soft = SoftModes::default();
+        let mut resolved = true;
+        // The Dirichlet sector has the velocity, which the Neumann sector asks for.
+        for (sector, known) in [
+            (Boundary::Dirichlet, &problem.dirichlet),
+            (Boundary::Neumann, &problem.neumann),
+        ] {
+            let operator = SectorWaves {
+                sector,
+                moments: &moments,
+                half,
+                dim,
+            };
+            let rest = match (sector, &soft.zero_modes[..]) {
+                (Boundary::Neumann, [velocity]) => {
+                    let mirrored = quarter_reflection.is_some();
+                    rate_of_rest(velocity, waves, stretches, mirrored, half, dim)
+                }
+                _ => None,
+            };
+            resolved &= operator.soft_modes(waves, &mean, known, place, rest, &mut soft)?;
         }
-        let (mut values, mut vectors) = linalg::eigh(&matrix, size)?;
-        let solved = (&values[..], &vectors[..]);
-        let zero_modes = zero_mode_waves(sector, known, solved, waves, dim, (place, half))?;
-        if !zero_modes.is_empty() {
-            (values, vectors) = linalg::eigh(&without(matrix, &zero_modes), size)?;
-        }
-        for (column, value) in values
-            .iter()
-            .enumerate()
-            .filter(|(_, value)| value.abs() < 1.0)
-        {
-            let mode = vectors.iter().skip(column).step_by(size);
-            let mode: Vec<f64> = mode.copied().collect();
-            if operator.left_out(&mode) > SOFT_MODE_ERROR * value.abs() {
-                continue;
+        if resolved || waves == most {
+            if let (Some((_, own)), [_]) = (&mut soft.own, &soft.zero_modes[..]) {
+                if matches!(own.sector, Boundary::Neumann) {
+                    own.velocity = soft.zero_modes.pop();
+                }
             }
-            let weight = (value.abs().max(f64::EPSILON).recip() - 1.0).sqrt();
-            let largest = (0..=4 * waves)
-                .map(|at| {
-                    let time = at as f64 / (4 * waves) as f64;
-                    let mut there = vec![0.0; dim];
-                    for k in 0..waves {
-                        let height = weight * sector.at(k, time);
-                        for (a, slot) in there.iter_mut().enumerate() {
-                            *slot += height * mode[k * dim + a];
-                        }
-                    }
-                    there
-                })
-                .max_by(|a, b| norm(a).total_cmp(&norm(b)));
-            soft.extend(largest);
+            return Ok(soft);
         }
+        waves = (2 * waves).min(most);
     }
-    Ok(soft)
+}
+
+/// The frequency, in units of `1/T`, with which the `velocity` of an orbit dies away on
+/// both sides of its crossing, the lower one of the two. `None` where it does not come to
+/// rest within the half period, or where the curvature along it is not known there.
+fn rate_of_rest(
+    velocity: &[f64],
+    waves: usize,
+    stretches: &[StretchNodes],
+    mirrored: bool,
+    half: f64,
+    dim: usize,
+) -> Option<f64> {
+    /// Part of its largest value that the velocity has fallen to.
+    const AT_REST: f64 = 1.0e-3;
+    /// Least time at rest, in units of `1/ω`.
+    const LONG: f64 = 2.0;
+    let steps = 4 * waves;
+    let at = |n: usize| Boundary::Dirichlet.sum_at(velocity, dim, n as f64 / steps as f64);
+    let speeds: Vec<f64> = (0..=steps).map(|n| norm(&at(n))).collect();
+    let (crossing, most) =
+        (speeds.iter().copied().enumerate()).max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let rests = |n: &usize| speeds[*n] < AT_REST * most;
+    let before = (0..crossing).rev().find(rests)?;
+    let after = (crossing..=steps).find(rests)?;
+    let rate = |n: usize| -> Option<f64> {
+        let time = n as f64 / steps as f64;
+        let nodes = stretches
+            .iter()
+            .flat_map(|StretchNodes { stretch, values }| {
+                let times =
+                    (0..values.len()).map(|k| (stretch.start + stretch.h * k as f64) / half);
+                times.zip(values)
+            });
+        let (_, omega) =
+            nodes.min_by(|(a, _), (b, _)| (a - time).abs().total_cmp(&(b - time).abs()))?;
+        let along = at(n);
+        let turned = omega.chunks_exact(dim).zip(&along);
+        let square = turned
+            .map(|(row, part)| part * dot(row, &along))
+            .sum::<f64>();
+        let rate = half * (square / dot(&along, &along)).sqrt();
+        (rate * time.min(1.0 - time) >= LONG).then_some(rate)
+    };
+    // The mirrored half has no samples, and rests as the other one does.
+    let first = rate(before)?;
+    if mirrored {
+        return Some(first);
+    }
+    Some(first.min(rate(after)?))
 }
 
 /// `T² (−∂² + Ω)` of one sector between its waves. A row or column is a wave times
@@ -6981,19 +7471,184 @@ impl SectorWaves<'_> {
         scale * product + if row == column { kinetic } else { 0.0 }
     }
 
-    /// How much lower the eigenvalue of a `mode` would be with twice its waves, in
-    /// second order.
-    fn left_out(&self, mode: &[f64]) -> f64 {
-        (mode.len()..2 * mode.len())
-            .map(|row| {
-                let pull: f64 = (mode.iter().enumerate())
-                    .map(|(column, part)| self.element(row, column) * part)
-                    .sum();
-                let kinetic =
-                    (std::f64::consts::PI * self.sector.wave(row / self.dim) as f64).powi(2);
-                pull * pull / self.element(row, row).max(kinetic)
-            })
-            .sum()
+    /// Adds the soft modes among the first `waves` to `soft`, and tells whether the
+    /// waves resolve all of them. `mean` is the [`mean_frame`], and `known` holds the
+    /// zero modes at the `place` of the match. The orbit's own mode has the `rest` of
+    /// [`rate_of_rest`] in place of its eigenvalue, if there is one.
+    fn soft_modes(
+        &self,
+        waves: usize,
+        mean: &Array2<f64>,
+        known: &SectorModes,
+        place: f64,
+        rest: Option<f64>,
+        soft: &mut SoftModes,
+    ) -> Result<bool, SiError> {
+        let size = waves * self.dim;
+        let mut matrix = vec![0.0; size * size];
+        for (row, line) in matrix.chunks_exact_mut(size).enumerate() {
+            for (column, value) in line.iter_mut().enumerate() {
+                *value = self.element(row, column);
+            }
+        }
+        let (mut values, mut vectors) = linalg::eigh(&matrix, size)?;
+        let solved = (&values[..], &vectors[..]);
+        let half = self.half;
+        let zero_modes =
+            zero_mode_waves(self.sector, known, solved, waves, self.dim, (place, half))?;
+        if !zero_modes.is_empty() {
+            (values, vectors) = linalg::eigh(&without(matrix, &zero_modes), size)?;
+        }
+        let left_out = self.left_out(&vectors, size)?;
+        let unstable = match self.sector {
+            Boundary::Neumann => self.own_mode(&values, &vectors, &soft.zero_modes),
+            Boundary::Dirichlet => None,
+        };
+        let peaks = self.peaks(&vectors, waves)?;
+        let mut resolved = true;
+        for (column, (value, left_out)) in values.iter().zip(left_out).enumerate() {
+            let mode: Vec<f64> = vectors.iter().skip(column).step_by(size).copied().collect();
+            let zero: f64 = zero_modes.iter().map(|z| dot(z, &mode).powi(2)).sum();
+            if zero > 0.5 {
+                continue;
+            }
+            let peak = &peaks[column];
+            let square = dot(peak, peak);
+            let along: f64 = (mean.t().dot(&ndarray::aview1(peak)).iter())
+                .map(|part| part * part)
+                .sum();
+            let counts = |value: f64| square * square > along * value;
+            let own = unstable == Some(column);
+            if let (true, Some(rate), [velocity]) = (own, rest, &soft.zero_modes[..]) {
+                // Only its shape matters, and the next mode is `ω²` away.
+                resolved &= left_out <= SHAPE_ERROR * rate * rate;
+                let weight = rate.sqrt().recip();
+                let largest = peak.iter().map(|part| weight * part).collect();
+                let mode = OwnMode {
+                    sector: Boundary::Dirichlet,
+                    parts: velocity.clone(),
+                    velocity: None,
+                    eigenvalue: rate,
+                };
+                soft.own = Some((largest, mode));
+                continue;
+            }
+            let value = value.abs();
+            if left_out > SOFT_MODE_ERROR * value {
+                resolved &= !counts(value - left_out);
+            } else if counts(value) {
+                let weight = value.max(f64::EPSILON).sqrt().recip();
+                let largest = peak.iter().map(|part| weight * part).collect();
+                if own {
+                    let mode = OwnMode {
+                        sector: Boundary::Neumann,
+                        parts: mode,
+                        velocity: None,
+                        eigenvalue: value.max(f64::EPSILON),
+                    };
+                    soft.own = Some((largest, mode));
+                } else {
+                    soft.modes.push(largest);
+                }
+            }
+        }
+        if matches!(self.sector, Boundary::Dirichlet) {
+            soft.zero_modes = zero_modes;
+        }
+        Ok(resolved)
+    }
+
+    /// The column of the Neumann `vectors` in which the orbit itself is unstable.
+    ///
+    /// On a cold path it is the velocity of the orbit, the zero mode of the Dirichlet
+    /// sector, up to its eigenvalue. That falls exponentially with the temperature, far
+    /// below the error of the samples, and its sign then says nothing. On a warm path the
+    /// two differ, and it is the one mode with an eigenvalue below zero.
+    fn own_mode(&self, values: &[f64], vectors: &[f64], velocity: &[Vec<f64>]) -> Option<usize> {
+        let size = values.len();
+        let mut shared = vec![0.0; size];
+        for velocity in velocity {
+            // The velocity in the waves of this sector: `∫ cos(aπt) sin(bπt) dt` is
+            // `2b / π(b² − a²)` for an odd `a + b`, and zero otherwise.
+            let mut along = vec![0.0; size];
+            for (j, along) in along.chunks_exact_mut(self.dim).enumerate() {
+                let a = self.sector.wave(j);
+                for (k, parts) in velocity.chunks_exact(self.dim).enumerate() {
+                    let b = Boundary::Dirichlet.wave(k);
+                    if (a + b) % 2 == 0 {
+                        continue;
+                    }
+                    let (a, b) = (a as f64, b as f64);
+                    let height = self.sector.height(j) * Boundary::Dirichlet.height(k);
+                    let weight = height * 2.0 * b / (std::f64::consts::PI * (b * b - a * a));
+                    for (sum, part) in along.iter_mut().zip(parts) {
+                        *sum += weight * part;
+                    }
+                }
+            }
+            for (column, shared) in shared.iter_mut().enumerate() {
+                let mode = vectors.iter().skip(column).step_by(size);
+                *shared += mode.zip(&along).map(|(a, b)| a * b).sum::<f64>().powi(2);
+            }
+        }
+        // No two modes can share more than half of the velocity.
+        let velocity = shared.iter().position(|shared| *shared > 0.5);
+        velocity.or_else(|| {
+            values
+                .first()
+                .is_some_and(|value| *value < 0.0)
+                .then_some(0)
+        })
+    }
+
+    /// Each of the `modes`, the columns of a matrix, at the time where it is largest.
+    fn peaks(&self, modes: &[f64], waves: usize) -> Result<Vec<Vec<f64>>, SiError> {
+        let size = waves * self.dim;
+        let modes = ArrayView2::from_shape((size, size), modes)
+            .map_err(|_| SiError::runtime("the soft modes do not fit their waves"))?;
+        let times = 4 * waves;
+        let heights = Array2::from_shape_fn((times + 1, waves), |(at, k)| {
+            self.sector.at(k, at as f64 / times as f64)
+        });
+        // One table for each direction, with a row for each time.
+        let along: Vec<Array2<f64>> = (0..self.dim)
+            .map(|a| heights.dot(&modes.slice(ndarray::s![a..;self.dim, ..])))
+            .collect();
+        let peak = |mode: usize| {
+            let square = |at: usize| {
+                along
+                    .iter()
+                    .map(|part| part[[at, mode]].powi(2))
+                    .sum::<f64>()
+            };
+            let squares = (0..=times).map(square).enumerate();
+            let (at, _) = squares.fold(
+                (0, -1.0),
+                |most, next| if next.1 > most.1 { next } else { most },
+            );
+            along.iter().map(|part| part[[at, mode]]).collect()
+        };
+        Ok((0..size).map(peak).collect())
+    }
+
+    /// How much lower the eigenvalue of each of the `modes`, the columns of a matrix
+    /// of this `size`, would be with twice the waves, in second order.
+    fn left_out(&self, modes: &[f64], size: usize) -> Result<Vec<f64>, SiError> {
+        let modes = ArrayView2::from_shape((size, size), modes)
+            .map_err(|_| SiError::runtime("the soft modes do not fit their waves"))?;
+        let further = Array2::from_shape_fn((size, size), |(row, column)| {
+            self.element(size + row, column)
+        });
+        let pulls = further.dot(&modes);
+        let mut lower = vec![0.0; size];
+        for (row, pulls) in (size..).zip(pulls.rows()) {
+            let kinetic = (std::f64::consts::PI * self.sector.wave(row / self.dim) as f64).powi(2);
+            let own = self.element(row, row).max(kinetic);
+            for (sum, pull) in lower.iter_mut().zip(pulls) {
+                *sum += pull * pull / own;
+            }
+        }
+        Ok(lower)
     }
 }
 
@@ -7071,6 +7726,19 @@ impl Boundary {
             Self::Dirichlet => angle.sin(),
         };
         self.height(k) * wave
+    }
+
+    /// The sum of the functions with the `parts` in `dim` directions, one function after
+    /// the other, at a `time` in half periods.
+    fn sum_at(self, parts: &[f64], dim: usize, time: f64) -> Vec<f64> {
+        let mut there = vec![0.0; dim];
+        for (k, parts) in parts.chunks_exact(dim).enumerate() {
+            let height = self.at(k, time);
+            for (slot, part) in there.iter_mut().zip(parts) {
+                *slot += height * part;
+            }
+        }
+        there
     }
 
     /// Slope of function `k` at a `time` in half periods.
@@ -7270,7 +7938,15 @@ impl EndMisfit {
     }
 }
 
-/// The [`EndMisfit`] of the `finest` nodes for `legs` equal legs.
+/// The end of a stretch at a time, and the longest step beside it.
+#[derive(Clone, Copy)]
+struct End {
+    at: f64,
+    step: f64,
+}
+
+/// The [`EndMisfit`] of the `finest` nodes for `legs` equal legs. `error` is that of the
+/// ratio from a shift of the curvature's integral that comes from this end.
 ///
 /// A jump between the last two nodes of a stretch leaves only its end on the
 /// other side. The polynomial that [`CurvatureRecord::end_terms`] puts through
@@ -7288,16 +7964,16 @@ fn misfit_at_the_ends(
     finest: Option<&CurvatureRecord>,
     legs: f64,
     smooth: Option<SmoothMatch<'_>>,
-    error: impl Fn(&[f64]) -> Result<f64, SiError>,
+    error: impl Fn(&[f64], End) -> Result<f64, SiError>,
 ) -> Result<EndMisfit, SiError> {
     // Many nodes follow a bend and few nodes add little noise. A jump stands out
     // from all of the predictions.
-    let least = |most: usize, misfit: &dyn Fn(usize) -> Vec<f64>| -> Result<f64, SiError> {
+    let least = |most: usize, end: End, misfit: &dyn Fn(usize) -> Vec<f64>| {
         let mut least = f64::INFINITY;
         for count in 2..=most.min(MOST_NODES_TO_AN_END) {
-            least = least.min(error(&misfit(count))?);
+            least = least.min(error(&misfit(count), end)?);
         }
-        Ok(if least.is_finite() { least } else { 0.0 })
+        Ok::<_, SiError>(if least.is_finite() { least } else { 0.0 })
     };
     let predicted = |nodes: &[&[f64]], count: usize| extrapolate(&nodes[1..=count], 1.0);
     let mut total = EndMisfit::default();
@@ -7308,10 +7984,11 @@ fn misfit_at_the_ends(
         let outward: Vec<&[f64]> = inward.iter().rev().copied().collect();
         for (nodes, read) in [inward, outward].into_iter().zip(stretch.ends) {
             let most = nodes.len().saturating_sub(1);
-            let misfit = least(most, &|count| {
+            let step = stretch.h.abs();
+            let misfit = least(most, End { at: read, step }, &|count| {
                 difference(nodes[0], &predicted(&nodes, count))
             })?;
-            ends.push((read, stretch.h.abs(), nodes, misfit));
+            ends.push((read, step, nodes, misfit));
         }
     }
     while let Some((read, h, nodes, misfit)) = ends.pop() {
@@ -7325,24 +8002,28 @@ fn misfit_at_the_ends(
             };
             let turned: Vec<&[f64]> = turned.iter().map(Vec::as_slice).collect();
             let misfit = match misfit_across(&nodes, &turned, 1.0) {
-                Some((across, _)) => error(&across)?,
+                Some((across, _)) => error(&across, End { at: read, step: h })?,
                 None => misfit,
             };
             total.jump += legs * h * misfit;
             continue;
         };
+        let end = End {
+            at: read,
+            step: h.max(other_h),
+        };
         let across = smooth.and_then(|_| misfit_across(&nodes, &others, other_h / h));
         let [apart, shifted] = if let Some((across, share)) = across {
-            let misfit = error(&across)?;
+            let misfit = error(&across, end)?;
             [misfit / share, misfit]
         } else {
             let most = nodes.len().min(others.len()).saturating_sub(1);
-            let apart = least(most, &|count| {
+            let apart = least(most, end, &|count| {
                 difference(&predicted(&nodes, count), &predicted(&others, count))
             })?;
             [apart, misfit.min(other_misfit)]
         };
-        total.jump += legs * h.max(other_h) * apart;
+        total.jump += legs * end.step * apart;
         total.node += legs * 0.5 * (h + other_h) * shifted;
     }
     Ok(total)
@@ -8402,7 +9083,7 @@ where
 struct AlongAxes {
     known: HashMap<i64, Vec<f64>>,
     sums: Vec<Vec<f64>>,
-    newest: Option<CurvatureRecord>,
+    records: LevelRecords,
 }
 
 impl AlongAxes {
@@ -8419,7 +9100,7 @@ impl AlongAxes {
         for level in &levels[self.sums.len()..] {
             let record = prop.curvature_along_axes(&level.legs, &mut self.known)?;
             self.sums.push(record.sum.clone());
-            self.newest = Some(record);
+            self.records.push(Some(record));
         }
         Ok(())
     }
@@ -8923,7 +9604,6 @@ where
         sums: &[Vec<f64>],
         periodic: &[Vec<f64>],
         finest: Option<&CurvatureRecord>,
-        divided: bool,
         measured: Option<ProductNoise>,
     ) -> Result<f64, SiError> {
         let noise = if self.pes.noise_is_open() {
@@ -8995,28 +9675,32 @@ where
         }
         let sums = periodic_sums(
             table.sums,
-            table.newest,
+            table.records.newest.as_ref(),
             table.grid.is_divided(),
             self.quarter_reflection,
             problem,
         )?;
         let reflection = self.quarter_reflection;
-        let response = Response::to(&sums, table.newest, table.grid, reflection, problem)?;
+        let newest = table.records.newest.as_ref();
+        let response = Response::to(&sums, newest, table.grid, reflection, problem)?;
         let at_the_mean = response.as_ref().map(Response::at_the_mean);
         let of_each_level = |of: &dyn Fn(&[f64], &[Vec<f64>]) -> Result<f64, SiError>| {
             (1..=levels.len())
                 .map(|count| of(&table.nodes[..count], &sums[..count]))
                 .collect::<Result<Vec<f64>, SiError>>()
         };
+        let of_jumps = |response: &Response| {
+            of_each_level(&|nodes, sums| {
+                let steps = levels.len() as f64 / sums.len() as f64;
+                let of_a_jump = Response::of_a_jump;
+                let inside =
+                    defect_with(nodes, sums, table.grid.is_divided(), response, of_a_jump)?;
+                Ok(inside + steps * response.end_jumps.error(nodes))
+            })
+        };
         let (jumps, shown) = match (&response, &at_the_mean) {
             (Some(response), Some(at_the_mean)) => (
-                of_each_level(&|nodes, sums| {
-                    let steps = levels.len() as f64 / sums.len() as f64;
-                    let of_a_jump = Response::of_a_jump;
-                    let inside =
-                        defect_with(nodes, sums, table.grid.is_divided(), response, of_a_jump)?;
-                    Ok(inside + steps * response.end_jumps.error(nodes))
-                })?,
+                of_jumps(response)?,
                 of_each_level(&|nodes, sums| {
                     curvature_defect(nodes, sums, table.grid.is_divided(), at_the_mean)
                 })?,
@@ -9067,6 +9751,19 @@ where
             }));
         }
         within_noise_limit(at + 1, bar, self.options.noise_limit())?;
+        let unstable_mode = match response.as_ref().and_then(|found| found.whole.as_deref()) {
+            Some(WholeResponse { response, mode }) => {
+                let most = (of_jumps(response)?[at] - sums.jumps[at]).max(0.0);
+                let levels = GridLevels {
+                    records: table.records,
+                    grid: table.grid,
+                    quarter_reflection: reflection,
+                };
+                let shown = mode.defect(&table.nodes[..=at], &levels, problem)?;
+                shown.map_or(most, |shown| most.min(shown))
+            }
+            None => 0.0,
+        };
         let level = &levels[at];
         let [dirichlet, neumann, kink] = level.conditions;
         let reflection_error = self.reflection_error(levels)?;
@@ -9077,12 +9774,18 @@ where
             None
         };
         Ok(Some(SectorDet {
+            jumps: over_the_half(
+                table.jumps,
+                self.quarter_reflection.is_some(),
+                0.5 * problem.beta,
+            ),
             raw: -0.5 * (problem.masses.len() as f64 * 4.0_f64.ln() + level.extrapolant)
                 + problem.removed as f64 * problem.beta.ln(),
             bar: summed_sector_bar(bar, level.column_bar)?,
             continuum_estimate: truncation,
             step_estimate: truncation,
             noise: bar,
+            unstable_mode,
             products: self.products,
             levels: at + 1,
             coarse_steps: table.coarse,
@@ -9177,7 +9880,7 @@ struct NoisyTable<'t> {
     nodes: &'t [f64],
     /// Node sums of the curvature, empty where none were taken.
     sums: &'t [Vec<f64>],
-    newest: Option<&'t CurvatureRecord>,
+    records: &'t LevelRecords,
     grid: Grid,
     jumps: &'t [Jump],
     coarse: usize,
@@ -9231,7 +9934,22 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Node)
+    sector_ratio_from(problem, pes, tol, options, &mut FirstGrid::finer(1))
+}
+
+/// [`sector_ratio_with_options`] with a choice of the first `grid`.
+pub(crate) fn sector_ratio_from<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    tol: f64,
+    options: SectorOptions,
+    grid: &mut FirstGrid,
+) -> Result<SectorDet, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Node, grid)
 }
 
 /// The Hill ratio with both legs propagated on the nodes that
@@ -9242,12 +9960,13 @@ pub(crate) fn sector_ratio_at_middle<X, P>(
     pes: &mut P,
     tol: f64,
     options: SectorOptions,
+    grid: &mut FirstGrid,
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Middle)
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Middle, grid)
 }
 
 /// [`sector_ratio_at_middle`] with the second leg taken as the image of the
@@ -9259,13 +9978,14 @@ pub(crate) fn sector_ratio_with_reflection<X, P>(
     tol: f64,
     options: SectorOptions,
     reflection: &[f64],
+    grid: &mut FirstGrid,
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
     let place = SectorMatch::Reflection(reflection);
-    sector_ratio_impl(problem, pes, tol, options, place)
+    sector_ratio_impl(problem, pes, tol, options, place, grid)
 }
 
 /// The Hill ratio on a mesh that has a node at `τ*` on every level, wherever
@@ -9279,12 +9999,13 @@ pub(crate) fn sector_ratio_at_corner<X, P>(
     pes: &mut P,
     tol: f64,
     options: SectorOptions,
+    grid: &mut FirstGrid,
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Corner)
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Corner, grid)
 }
 
 /// Panels of the corner search per panel of the coarse mesh. `ω h ≤ 1/8` there,
@@ -9431,6 +10152,7 @@ pub(crate) fn sector_ratio_change<X, Y, P>(
     pes: &mut P,
     panels: usize,
     options: SectorOptions,
+    jumps: &[Jump],
 ) -> Result<(f64, u64), SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
@@ -9438,9 +10160,14 @@ where
     P: Pes,
 {
     let mut products = 0;
+    let legs = legs_beside(from, to, pes, panels, options, jumps, &mut products)?;
+    let [here_on, there_on] = match &legs {
+        Some([here, there]) => [Some(here), Some(there)],
+        None => [None, None],
+    };
     let mut change = |options| -> Result<f64, SiError> {
-        let there = log_det_on_one_grid(to, pes, panels, options, &mut products)?;
-        let here = log_det_on_one_grid(from, pes, panels, options, &mut products)?;
+        let there = log_det_on_one_grid(to, pes, panels, options, there_on, &mut products)?;
+        let here = log_det_on_one_grid(from, pes, panels, options, here_on, &mut products)?;
         Ok(-0.5 * precise(there - here))
     };
     let change = match change(options) {
@@ -9450,13 +10177,80 @@ where
     Ok((change, products))
 }
 
+/// The grids of [`sector_ratio_change`] where the curvature jumps at `jumps` on
+/// the path `from`, or `None` where it jumps on no path or not on both.
+///
+/// A jump is at another time on the path `to`. That changes the determinant in
+/// first order, and a grid that is the same for both paths does not see it with
+/// any number of steps.
+fn legs_beside<X, Y, P>(
+    from: &SectorProblem<'_, X>,
+    to: &SectorProblem<'_, Y>,
+    pes: &mut P,
+    panels: usize,
+    options: SectorOptions,
+    jumps: &[Jump],
+    products: &mut u64,
+) -> Result<Option<[Legs; 2]>, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    Y: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    let half = 0.5 * from.beta;
+    let mut sides = Vec::with_capacity(jumps.len());
+    if !jumps.is_empty() {
+        let mut prop = open_propagator(from, pes, options, None)?;
+        for jump in jumps {
+            sides.push([
+                prop.curvature_at(jump.before)?,
+                prop.curvature_at(jump.after)?,
+            ]);
+        }
+        *products += prop.products;
+    }
+    let mut kept = Vec::with_capacity(jumps.len());
+    let mut moved = Vec::with_capacity(jumps.len());
+    if !jumps.is_empty() {
+        let mut prop = open_propagator(to, pes, options, None)?;
+        for (jump, sides) in jumps.iter().zip(&sides) {
+            let most = half / panels as f64;
+            let there = jump_beside(jump, sides, &mut |tau| prop.curvature_at(tau), most, half)?;
+            let Some([low, high]) = there else {
+                continue;
+            };
+            moved.push(Jump {
+                // The zero modes are those at the match, so a jump there does not move it.
+                at: if jump.at == from.tau_star {
+                    to.tau_star
+                } else {
+                    0.5 * (low + high)
+                },
+                before: (low - (jump.at - jump.before)).max(0.0),
+                after: (high + (jump.after - jump.at)).min(half),
+                ..jump.clone()
+            });
+            kept.push(jump.clone());
+        }
+        *products += prop.products;
+    }
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    let here = Legs::split(half, from.tau_star, panels, 1, &kept);
+    // The match can lie between the two places of a jump. The other leg then has it.
+    let there = Legs::split(half, to.tau_star, panels, 1, &moved).with_steps_of(&here);
+    Ok(Some([here, there]))
+}
+
 /// `ln(D_B D_C)` on one grid of `panels` steps a half period, with the error
-/// of that step.
+/// of that step, or on `legs`.
 fn log_det_on_one_grid<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
     panels: usize,
     options: SectorOptions,
+    legs: Option<&Legs>,
     products: &mut u64,
 ) -> Result<TwoFloat, SiError>
 where
@@ -9478,15 +10272,21 @@ where
             problem.tau_star
         )));
     }
-    let legs = if on_node {
-        Legs::uniform(half, panels, star)
+    let own;
+    let legs = if let Some(legs) = legs {
+        legs
     } else {
-        Legs::split(half, problem.tau_star, panels, 1, &[])
+        own = if on_node {
+            Legs::uniform(half, panels, star)
+        } else {
+            Legs::split(half, problem.tau_star, panels, 1, &[])
+        };
+        &own
     };
     let mut prop = open_propagator(problem, pes, options, None)?;
-    let odd = sector_log_det(&mut prop, &legs, None);
+    let odd = sector_log_det(&mut prop, legs, None);
     let both = odd.and_then(|odd| {
-        let even = sector_log_det(&mut prop, &legs, odd.state.as_ref())?;
+        let even = sector_log_det(&mut prop, legs, odd.state.as_ref())?;
         Ok(odd.value + even.value)
     });
     *products += prop.products;
@@ -9497,12 +10297,31 @@ where
     Ok(both)
 }
 
+/// The coarsest grid of the tables of a determinant, and how the last table ended.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FirstGrid {
+    /// How many times more panels it has than the largest frequency asks for.
+    pub finer: usize,
+    /// The smallest gap of the last table, infinite without one.
+    pub closest: f64,
+}
+
+impl FirstGrid {
+    pub fn finer(finer: usize) -> Self {
+        Self {
+            finer,
+            closest: f64::INFINITY,
+        }
+    }
+}
+
 fn sector_ratio_impl<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
     tol: f64,
     options: SectorOptions,
     place: SectorMatch<'_>,
+    grid: &mut FirstGrid,
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
@@ -9533,6 +10352,9 @@ where
             .checked_add(1)
             .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
     }
+    base_coarse = base_coarse
+        .checked_mul(grid.finer)
+        .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
     if let Some(r_mat) = quarter_reflection {
         if r_mat.len() != problem.dim * problem.dim {
             return Err(SiError::value(
@@ -9593,9 +10415,10 @@ where
         let mut defect_before: Option<f64> = None;
         let mut steady = SteadyFall::default();
         let mut with_half_the_step = f64::INFINITY;
-        let mut newest: Option<CurvatureRecord> = None;
+        let mut records = LevelRecords::default();
         let mut more: Vec<Jump> = Vec::new();
         let mut levels: Vec<TableLevel> = Vec::new();
+        grid.closest = f64::INFINITY;
         prop.first_legs.clear();
         let mut product_noise: Option<Option<ProductNoise>> = None;
         let mut searched = 0usize;
@@ -9641,8 +10464,8 @@ where
             }
             let even = sector_log_det(&mut prop, &legs, odd.state.as_ref())?;
             if options.integrator == SymplecticIntegrator::StormerTwoStep {
-                newest = prop.record.take();
-                sums.push(match &newest {
+                records.push(prop.record.take());
+                sums.push(match &records.newest {
                     Some(record) => record.sum.clone(),
                     None => vec![f64::NAN; problem.dim * problem.dim],
                 });
@@ -9685,6 +10508,7 @@ where
                 // coarse levels sit outside the asymptotic range, ω h near the
                 // radius of Störmer's series, and both carry the same error.
                 let gap = precise((table[0] - previous).abs());
+                grid.closest = grid.closest.min(gap);
                 eprintln!(
                     "sector determinant level {level}: {n_steps} panels, extrapolant {:.12e}, gap {gap:.3e}, rounding {roundoff:.3e}, cond {:.3e}/{:.3e}",
                     precise(table[0]),
@@ -9719,7 +10543,7 @@ where
                                 levels: &levels,
                                 nodes: &nodes,
                                 sums: &sums,
-                                newest: newest.as_ref(),
+                                records: &records,
                                 grid: mesh,
                                 jumps: &jumps,
                                 coarse,
@@ -9782,7 +10606,7 @@ where
                     // The gaps do not show what the curvature does between
                     // the nodes before they have reached it.
                     let placed: f64 = jumps.iter().map(|jump| jump.error).sum();
-                    let grid = |sums: &[Vec<f64>], newest: Option<&CurvatureRecord>| {
+                    let errors = |sums: &[Vec<f64>], newest: Option<&CurvatureRecord>| {
                         let sums =
                             periodic_sums(sums, newest, divided, quarter_reflection, problem)?;
                         let response =
@@ -9794,12 +10618,14 @@ where
                         axes.follow(&mut prop, &levels)?;
                     }
                     let (mut periodic, mut defect, mut response) = match &along_axes {
-                        Some(axes) => grid(&axes.sums, axes.newest.as_ref())?,
-                        None => grid(&sums, newest.as_ref())?,
+                        Some(axes) => errors(&axes.sums, axes.records.newest.as_ref())?,
+                        None => errors(&sums, records.newest.as_ref())?,
                     };
                     // The shifts of the node sums by a jump can cancel by
                     // chance, so a jump that shows is never left in the grid.
-                    let record = along_axes.as_ref().map_or(&newest, |axes| &axes.newest);
+                    let record = along_axes
+                        .as_ref()
+                        .map_or(&records.newest, |axes| &axes.records.newest);
                     more = prop.find_jumps(record.as_ref(), &periodic, &jumps, tol)?;
                     // The columns turn with the step, and the error of products
                     // from differences of forces with them. That is no change of
@@ -9807,12 +10633,14 @@ where
                     if more.is_empty()
                         && defect > tol.max(bar)
                         && along_axes.is_none()
-                        && prop.directions_matter(newest.as_ref())?
+                        && prop.directions_matter(records.newest.as_ref())?
                     {
                         let mut axes = AlongAxes::default();
                         axes.follow(&mut prop, &levels)?;
-                        (periodic, defect, response) = grid(&axes.sums, axes.newest.as_ref())?;
-                        more = prop.find_jumps(axes.newest.as_ref(), &periodic, &jumps, tol)?;
+                        (periodic, defect, response) =
+                            errors(&axes.sums, axes.records.newest.as_ref())?;
+                        more =
+                            prop.find_jumps(axes.records.newest.as_ref(), &periodic, &jumps, tol)?;
                         along_axes = Some(axes);
                     }
                     searched = level;
@@ -9828,12 +10656,25 @@ where
                         )?);
                     }
                     let mut det = SectorDet {
+                        jumps: over_the_half(&jumps, quarter_reflection.is_some(), half),
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
                             + problem.removed as f64 * problem.beta.ln(),
                         bar: summed_sector_bar(bar.max(defect), levels[level - 1].column_bar)?,
                         continuum_estimate: truncation.max(defect),
                         step_estimate: steps.max(defect),
                         noise: 0.0,
+                        unstable_mode: defect_of_the_unstable_mode(
+                            &nodes,
+                            &periodic,
+                            response.as_ref(),
+                            &GridLevels {
+                                records: (along_axes.as_ref())
+                                    .map_or(&records, |axes| &axes.records),
+                                grid: mesh,
+                                quarter_reflection,
+                            },
+                            problem,
+                        )?,
                         products: prop.products,
                         levels: level,
                         coarse_steps: coarse,
@@ -9870,7 +10711,7 @@ where
                             levels: &levels,
                             nodes: &nodes,
                             sums: &sums,
-                            newest: newest.as_ref(),
+                            records: &records,
                             grid: mesh,
                             jumps: &jumps,
                             coarse,
@@ -9900,8 +10741,7 @@ where
                                 &levels,
                                 &sums,
                                 &periodic,
-                                newest.as_ref(),
-                                divided,
+                                records.newest.as_ref(),
                                 None,
                             )? > tol;
                     }
@@ -9942,20 +10782,20 @@ where
                         if asks && stored {
                             let periodic = periodic_sums(
                                 &sums,
-                                newest.as_ref(),
+                                records.newest.as_ref(),
                                 divided,
                                 quarter_reflection,
                                 problem,
                             )?;
                             jump_shows =
-                                prop.jump_shows(newest.as_ref(), &periodic, &jumps, tol)?;
+                                prop.jump_shows(records.newest.as_ref(), &periodic, &jumps, tol)?;
                         }
                         if asks && !jump_shows {
                             let table = NoisyTable {
                                 levels: &levels,
                                 nodes: &nodes,
                                 sums: &sums,
-                                newest: newest.as_ref(),
+                                records: &records,
                                 grid: mesh,
                                 jumps: &jumps,
                                 coarse,
@@ -10010,8 +10850,13 @@ where
             }
         };
         if more.is_empty() && searched != level {
-            let periodic =
-                periodic_sums(&sums, newest.as_ref(), divided, quarter_reflection, problem)?;
+            let periodic = periodic_sums(
+                &sums,
+                records.newest.as_ref(),
+                divided,
+                quarter_reflection,
+                problem,
+            )?;
             // A strict table is refused for changes far below its tolerance. A
             // jump that makes them moves each level by one part in the Lebesgue
             // constant of what the extrapolants change by.
@@ -10019,7 +10864,7 @@ where
                 .filter(|level| problem.precise && level.gap > 4.0 * level.roundoff)
                 .map(|level| level.gap / level.lebesgue)
                 .fold(tol, f64::min);
-            more = prop.find_jumps(newest.as_ref(), &periodic, &jumps, least)?;
+            more = prop.find_jumps(records.newest.as_ref(), &periodic, &jumps, least)?;
         }
         if !more.is_empty() && jumps.len() + more.len() <= MOST_JUMPS {
             split_at(&mut jumps, &mut more, half);
@@ -10041,12 +10886,12 @@ where
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let (false, Some((at, bar))) = (of_this_grid, kept) {
             let mut axes = AlongAxes::default();
-            let matter = prop.directions_matter(newest.as_ref())?;
+            let matter = prop.directions_matter(records.newest.as_ref())?;
             let used = if matter {
                 axes.follow(&mut prop, &levels)?;
-                (&axes.sums, axes.newest.as_ref())
+                (&axes.sums, axes.records.newest.as_ref())
             } else {
-                (&sums, newest.as_ref())
+                (&sums, records.newest.as_ref())
             };
             let periodic = periodic_sums(used.0, used.1, divided, quarter_reflection, problem)?;
             let response = Response::to(&periodic, used.1, mesh, quarter_reflection, problem)?;
@@ -10062,12 +10907,24 @@ where
             if bar <= tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR) && fell(defect) {
                 let [dirichlet, neumann, kink] = taken.conditions;
                 let det = SectorDet {
+                    jumps: over_the_half(&jumps, quarter_reflection.is_some(), half),
                     raw: -0.5 * (d as f64 * 4.0_f64.ln() + taken.extrapolant)
                         + problem.removed as f64 * problem.beta.ln(),
                     bar: summed_sector_bar(bar, taken.column_bar)?,
                     continuum_estimate: bar,
                     step_estimate: bar,
                     noise: 0.0,
+                    unstable_mode: defect_of_the_unstable_mode(
+                        nodes_of,
+                        sums_of,
+                        response.as_ref(),
+                        &GridLevels {
+                            records: if matter { &axes.records } else { &records },
+                            grid: mesh,
+                            quarter_reflection,
+                        },
+                        problem,
+                    )?,
                     products: prop.products,
                     levels: at,
                     coarse_steps: coarse,
@@ -10086,7 +10943,7 @@ where
             levels: &levels,
             nodes: &nodes,
             sums: &sums,
-            newest: newest.as_ref(),
+            records: &records,
             grid: mesh,
             jumps: &jumps,
             coarse,
@@ -10137,11 +10994,16 @@ where
             return Ok(det);
         }
         if let Some(least) = least.filter(|_| unexplained && !explained) {
-            let periodic =
-                periodic_sums(&sums, newest.as_ref(), divided, quarter_reflection, problem)?;
+            let periodic = periodic_sums(
+                &sums,
+                records.newest.as_ref(),
+                divided,
+                quarter_reflection,
+                problem,
+            )?;
             let noise = product_noise.flatten();
-            let finest = newest.as_ref();
-            let left = prop.defect_of_noise(&levels, &sums, &periodic, finest, divided, noise)?;
+            let finest = records.newest.as_ref();
+            let left = prop.defect_of_noise(&levels, &sums, &periodic, finest, noise)?;
             let shown = if unresolved {
                 let integral = periodic.last().map_or(&[][..], Vec::as_slice);
                 let at_the_mean = Response::new(integral, half, &[])?;
@@ -10154,7 +11016,7 @@ where
                 let corner = corner && jumps.iter().all(|jump| jump.at != problem.tau_star);
                 let response = Response::to(
                     &periodic,
-                    newest.as_ref(),
+                    records.newest.as_ref(),
                     Grid::Uniform,
                     quarter_reflection,
                     problem,
@@ -10173,7 +11035,9 @@ where
                 }
                 let bends = match &response {
                     Some(response) if !divided => {
-                        let record = along_axes.as_ref().map_or(&newest, |axes| &axes.newest);
+                        let record = along_axes
+                            .as_ref()
+                            .map_or(&records.newest, |axes| &axes.records.newest);
                         prop.has_a_corner(record.as_ref(), response, newest_level, least)?
                     }
                     _ => false,
@@ -10182,8 +11046,8 @@ where
                     _ if bends => HashMap::new(),
                     Some(axes) => axes.known,
                     // The finer grid has its products along the axes.
-                    None if prop.directions_matter(newest.as_ref())? => HashMap::new(),
-                    None => known_curvature(newest.as_ref(), half),
+                    None if prop.directions_matter(records.newest.as_ref())? => HashMap::new(),
+                    None => known_curvature(records.newest.as_ref(), half),
                 };
                 let mut found = if bends {
                     Vec::new()
@@ -10698,6 +11562,22 @@ mod tests {
         })
     }
 
+    /// The mean for which the lowest mode without a slope at the ends is at zero.
+    fn mean_with_a_zero_mode(wave: f64, half: f64) -> f64 {
+        // The next mode is five times as far below `wave` where the well is deep.
+        let below = std::f64::consts::PI * (0.5 * wave).sqrt() / half;
+        let (mut low, mut high) = ((wave - 3.0 * below).max(0.0), wave);
+        for _ in 0..60 {
+            let middle = 0.5 * (low + high);
+            if shot(middle, wave, half, [1.0, 0.0])[1] > 0.0 {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        high
+    }
+
     /// Where the curvature varies, its mean does not show that a mode is close to
     /// zero. The response is at least the slope of the exact determinants.
     #[test]
@@ -10708,23 +11588,14 @@ mod tests {
         };
         let half = 0.5 * problem.beta;
         let wave = 4.0 / (half * half);
-        // The lowest mode without a slope at the ends is at zero for this mean.
-        let (mut low, mut high) = (0.0, wave);
-        for _ in 0..60 {
-            let middle = 0.5 * (low + high);
-            if shot(middle, wave, half, [1.0, 0.0])[1] > 0.0 {
-                high = middle;
-            } else {
-                low = middle;
-            }
-        }
+        let zero = mean_with_a_zero_mode(wave, half);
         let logs = |mean: f64| {
             let neumann = shot(mean, wave, half, [1.0, 0.0])[1];
             let dirichlet = shot(mean, wave, half, [0.0, 1.0])[0];
             0.5 * (neumann.abs().ln() + dirichlet.abs().ln())
         };
         for lowest in [0.3, 0.1, 0.03, 0.01] {
-            let mean = high + lowest / (half * half);
+            let mean = zero + lowest / (half * half);
             let change = 1.0e-3 * lowest;
             let exact = (logs(mean + change) - logs(mean - change)) / (2.0 * change * half);
             let record = waved_record(mean, wave, half);
@@ -10741,43 +11612,377 @@ mod tests {
         Ok(())
     }
 
-    /// A cold path binds its lowest mode in a place too narrow for the waves. What
-    /// they give for its eigenvalue crosses zero elsewhere than the eigenvalue.
+    /// A cold path binds its lowest mode in a narrow place. The mode responds more
+    /// than the mean curvature also where its eigenvalue is far above one.
     #[test]
-    fn a_mode_that_the_waves_miss_does_not_carry_the_response() -> Result<(), SiError> {
+    fn a_mode_of_a_cold_path_carries_its_response() -> Result<(), SiError> {
         let problem = SectorProblem {
             dim: 1,
             ..pair_problem(false)
         };
         let half = 0.5 * problem.beta;
-        let mut left_out = 0;
-        for depth in [3.0e3, 6.0e3, 1.2e4] {
+        for depth in [3.0e2, 3.0e3, 1.2e4] {
             let wave = depth / (half * half);
-            let (mut low, mut high) = (0.0, wave);
-            for _ in 0..60 {
-                let middle = 0.5 * (low + high);
-                if shot(middle, wave, half, [1.0, 0.0])[1] > 0.0 {
-                    high = middle;
-                } else {
-                    low = middle;
-                }
-            }
-            for step in -400..=400 {
-                let lowest = 0.0201 * f64::from(step) + 0.01;
-                let mean = high + lowest / (half * half);
+            let zero = mean_with_a_zero_mode(wave, half);
+            for lowest in [-2.0, -0.1, 0.1, 0.9, 2.0, 5.0, 20.0] {
+                let mean = zero + lowest / (half * half);
+                // A shift at the end changes the slope there by the value.
+                let [value, slope] = shot(mean, wave, half, [1.0, 0.0]);
+                let exact = 0.5 * (value / slope).abs();
                 let record = waved_record(mean, wave, half);
                 let sums = [record.sum.clone()];
                 let response = Response::to(&sums, Some(&record), Grid::Uniform, None, &problem)?
-                    .expect("sums");
+                    .expect("finite sums");
                 let mean_alone = response.at_the_mean().of(&[1.0])?;
-                // The lowest mode is all within a tenth of the half period.
-                let most = mean_alone + 20.0 * 0.5 * half / lowest.abs();
-                let all = response.of(&[1.0])?;
-                assert!(all <= most, "{depth} {lowest}: {all} {most}");
-                left_out += u32::from(lowest.abs() < 0.5 && all == mean_alone);
+                // The unstable mode is held apart from what decides.
+                assert_eq!(response.whole.is_some(), lowest < 0.0);
+                let whole = response.whole.as_deref().map(|whole| &whole.response);
+                let all = whole.unwrap_or(&response).of(&[1.0])?;
+                assert!(lowest > 0.0 || response.of(&[1.0])? < 0.5 * all);
+                assert!(
+                    all >= 0.9 * exact && all <= 1.5 * exact,
+                    "{depth} {lowest}: {all} {exact}"
+                );
+                assert!(
+                    mean_alone < 0.5 * exact,
+                    "{depth} {lowest}: {mean_alone} {exact}"
+                );
             }
         }
-        assert!(left_out > 0);
+        Ok(())
+    }
+
+    /// The defect that decides on a table does not have the unstable mode, and without
+    /// the samples of the levels the two parts add up to the defect with it.
+    #[test]
+    fn the_unstable_mode_adds_to_the_defect_and_decides_nothing() -> Result<(), SiError> {
+        let problem = SectorProblem {
+            dim: 1,
+            ..pair_problem(false)
+        };
+        let half = 0.5 * problem.beta;
+        let wave = 3.0e3 / (half * half);
+        let nodes = [1.0, 0.25, 0.0625];
+        for lowest in [-2.0, 2.0] {
+            let mean = mean_with_a_zero_mode(wave, half) + lowest / (half * half);
+            let record = waved_record(mean, wave, half);
+            let sum = record.sum[0];
+            let sums = [1.3, 1.1, 1.0].map(|factor| vec![factor * sum]);
+            let response = Response::to(&sums, Some(&record), Grid::Uniform, None, &problem)?;
+            let unsampled = || CurvatureRecord {
+                sum: vec![sum],
+                nodes: None,
+            };
+            let records = LevelRecords {
+                earlier: vec![unsampled(), unsampled()],
+                newest: Some(unsampled()),
+            };
+            let levels = GridLevels {
+                records: &records,
+                grid: Grid::Uniform,
+                quarter_reflection: None,
+            };
+            let own =
+                defect_of_the_unstable_mode(&nodes, &sums, response.as_ref(), &levels, &problem)?;
+            let decides = defect_of(&nodes, &sums, false, response.as_ref(), 1.0)?;
+            let response = response.expect("finite sums");
+            let Some(whole) = response.whole.as_deref() else {
+                assert!(lowest > 0.0 && own == 0.0, "{lowest}: {own}");
+                continue;
+            };
+            let all = defect_of(&nodes, &sums, false, Some(&whole.response), 1.0)?;
+            assert!(own > decides, "{lowest}: {own} {decides}");
+            assert!((own + decides - all).abs() < 1.0e-12 * all);
+        }
+        Ok(())
+    }
+
+    /// The eigenvalue of the unstable mode falls below the error of the samples on a
+    /// cold path. The mode is then still the velocity, whatever sign the samples give the
+    /// eigenvalue, and the frequency at rest stands in for it.
+    #[test]
+    fn the_unstable_mode_is_known_by_the_velocity() -> Result<(), SiError> {
+        // The curvature along the velocity `sech(rate (t − ½))`, with `t` from 0 to 1.
+        let found = |rate: f64, error: f64| -> Result<SoftModes, SiError> {
+            let mut problem = SectorProblem {
+                dim: 1,
+                ..pair_problem(false)
+            };
+            let half = 0.5 * problem.beta;
+            problem.dirichlet = SectorModes {
+                psi: vec![1.0],
+                psi_dot: vec![0.0],
+                norm: vec![2.0 * half / rate],
+                count: 1,
+            };
+            let mut record = waved_record(0.0, 0.0, half);
+            let nodes = record.nodes.as_mut().expect("nodes");
+            let StretchNodes { stretch, values } = &mut nodes[0];
+            (stretch.steps, stretch.h) = (1000, half / 1000.0);
+            *values = (0..=1000)
+                .map(|n| {
+                    let bound = (rate * (f64::from(n) / 1000.0 - 0.5))
+                        .cosh()
+                        .powi(2)
+                        .recip();
+                    vec![(rate * rate * (1.0 - 2.0 * bound) + error) / (half * half)]
+                })
+                .collect();
+            let ends = 0.5 * (values[0][0] + values[1000][0]);
+            let sum = stretch.h * (values.iter().map(|value| value[0]).sum::<f64>() - ends);
+            soft_modes(&[sum], Some(&record), None, &problem)
+        };
+        for rate in [30.0, 60.0, 120.0] {
+            for error in [-1.0e-6, -1.0e-9, 0.0, 1.0e-9, 1.0e-6] {
+                let soft = found(rate, error)?;
+                assert!(soft.modes.is_empty(), "{rate} {error}: {:?}", soft.modes);
+                let (largest, own) = soft.own.expect("the unstable mode");
+                assert!(
+                    (own.eigenvalue / rate - 1.0).abs() < 0.01,
+                    "{rate}: {}",
+                    own.eigenvalue
+                );
+                // `ψ²/ω` with `ψ² = ω/2` at the crossing.
+                let response = largest[0] * largest[0];
+                assert!(
+                    (2.0 * response - 1.0).abs() < 0.07,
+                    "{rate} {error}: {response}"
+                );
+            }
+        }
+        // This path does not come to rest, and its eigenvalue is well above the error.
+        let (_, own) = found(8.0, 0.0)?.own.expect("the unstable mode");
+        assert!(own.velocity.is_some());
+        assert!(
+            own.eigenvalue > 1.0e-2 && own.eigenvalue < 1.0,
+            "{}",
+            own.eigenvalue
+        );
+        Ok(())
+    }
+
+    /// A narrow bump in the middle of the half period, with the integral of its square one.
+    fn crossing(time: f64) -> f64 {
+        let width = 0.05;
+        ((time - 0.5) / width).cosh().recip() / (2.0 * width).sqrt()
+    }
+
+    /// [`crossing`] as the unstable mode of a path, and as its velocity if that is `known`.
+    fn mode_of_the_crossing(known: bool) -> OwnMode {
+        let points = 4000;
+        let parts = |sector: Boundary| -> Vec<f64> {
+            (0..120)
+                .map(|k| {
+                    let at = |n: usize| (n as f64 + 0.5) / points as f64;
+                    let values = (0..points).map(|n| sector.at(k, at(n)) * crossing(at(n)));
+                    values.sum::<f64>() / points as f64
+                })
+                .collect()
+        };
+        OwnMode {
+            sector: Boundary::Neumann,
+            parts: parts(Boundary::Neumann),
+            velocity: known.then(|| parts(Boundary::Dirichlet)),
+            eigenvalue: 0.01,
+        }
+    }
+
+    /// What `mode` makes of a `curvature` over the times from 0 to 1 on five levels of
+    /// a uniform grid, and the error of the extrapolant that the node sums leave.
+    fn defect_and_error(
+        mode: &OwnMode,
+        curvature: &dyn Fn(f64) -> f64,
+        mirrored: bool,
+    ) -> Result<(f64, f64), SiError> {
+        let problem = SectorProblem {
+            dim: 1,
+            ..pair_problem(false)
+        };
+        let half = 0.5 * problem.beta;
+        let sample = |steps: usize| {
+            let mut record = CurvatureRecord::new(1);
+            let legs: &[(f64, f64)] = if mirrored {
+                &[(0.0, 1.0)]
+            } else {
+                &[(0.0, 1.0), (half, -1.0)]
+            };
+            for &(start, ahead) in legs {
+                let h = ahead * half / (2 * steps) as f64;
+                let stretch = Stretch {
+                    start,
+                    h,
+                    steps,
+                    ends: [start, 0.5 * half],
+                    clear: [0.0; 2],
+                };
+                record.nodes.iter_mut().for_each(|nodes| {
+                    nodes.push(StretchNodes {
+                        stretch,
+                        values: Vec::new(),
+                    });
+                });
+                for n in 0..=steps {
+                    let weight = h.abs() * if n == 0 || n == steps { 0.5 } else { 1.0 };
+                    record.add(weight, vec![curvature((start + h * n as f64) / half)]);
+                }
+            }
+            record
+        };
+        let mut records = LevelRecords::default();
+        (1..=5).for_each(|level| records.push(Some(sample(16 * level))));
+        let nodes: Vec<f64> = (1..=5)
+            .map(|level| f64::from(level * level).recip())
+            .collect();
+        let reflection = [1.0];
+        let levels = GridLevels {
+            records: &records,
+            grid: Grid::Uniform,
+            quarter_reflection: mirrored.then_some(&reflection[..]),
+        };
+        let defect = mode.defect(&nodes, &levels, &problem)?.expect("samples");
+        let sum = |steps: usize| -> f64 {
+            let at = |n: usize| n as f64 / steps as f64;
+            let inside = (1..steps).map(|n| curvature(at(n)) * crossing(at(n)).powi(2));
+            half * inside.sum::<f64>() / steps as f64
+        };
+        let levels = (1..=5).map(|level| sum(32 * level));
+        let extrapolated: f64 = extrapolation_weights(&nodes)
+            .zip(levels)
+            .map(|(w, s)| w * s)
+            .sum();
+        let error = 0.5 * half * (extrapolated - sum(400_000)).abs() / mode.eigenvalue;
+        Ok((defect, error))
+    }
+
+    /// The mode sees a jump of the curvature with all of its response, wherever it is.
+    /// What it shares with the velocity of the orbit, the even sector takes off.
+    #[test]
+    fn the_unstable_mode_is_charged_for_what_the_velocity_does_not_share() -> Result<(), SiError> {
+        let (alone, beside) = (mode_of_the_crossing(false), mode_of_the_crossing(true));
+        let smooth = |time: f64| 3.0 * (std::f64::consts::TAU * time).cos();
+        let (nothing, _) = defect_and_error(&alone, &smooth, false)?;
+        let mut largest = 0.0_f64;
+        for place in 0..40 {
+            let jump = |time: f64| {
+                if time > 0.45 + 0.0037 * f64::from(place) {
+                    1.0
+                } else {
+                    0.0
+                }
+            };
+            let (defect, error) = defect_and_error(&alone, &jump, false)?;
+            assert!(defect >= error, "{place}: {defect} {error}");
+            assert!(nothing < 1.0e-3 * defect, "{place}: {nothing} {defect}");
+            let (shared, _) = defect_and_error(&beside, &jump, false)?;
+            assert!(shared < 1.0e-3 * defect, "{place}: {shared} {defect}");
+            largest = largest.max(error);
+        }
+        assert!(largest > 1.0, "{largest}");
+        Ok(())
+    }
+
+    /// Two stretches that meet in the middle of a narrow mode, at a corner. Only a jump in
+    /// the last step costs something there, not how fast the mode itself changes.
+    #[test]
+    fn the_ends_charge_a_jump_and_not_the_shape_of_the_unstable_mode() -> Result<(), SiError> {
+        let mode = mode_of_the_crossing(false);
+        let problem = SectorProblem {
+            dim: 1,
+            ..pair_problem(false)
+        };
+        let half = 0.5 * problem.beta;
+        let ends = |curvature: &dyn Fn(f64) -> f64| {
+            let mut record = CurvatureRecord::new(1);
+            record.nodes = Some(
+                [(0.0, 50), (half, 60)]
+                    .map(|(start, steps)| {
+                        let h = (0.5 * half - start) / f64::from(steps);
+                        let time = |n: i32| (start + h * f64::from(n)) / half;
+                        StretchNodes {
+                            stretch: Stretch {
+                                start,
+                                h,
+                                steps: steps as usize,
+                                ends: [start, 0.5 * half],
+                                clear: [0.0; 2],
+                            },
+                            values: (0..=steps).map(|n| vec![curvature(time(n))]).collect(),
+                        }
+                    })
+                    .into(),
+            );
+            mode.misfit_of_the_ends(Some(&record), None, false, &problem)
+        };
+        let corner = |time: f64| (3.0 * time).cos() + 20.0 * (time - 0.5).abs();
+        let without = ends(&corner)?.error(&[1.0]);
+        let step = 0.01;
+        for part in [0.1, 0.5, 0.9] {
+            let from = 0.5 - part * step;
+            let jump = |time: f64| corner(time) + f64::from(u8::from(time > from));
+            let with = ends(&jump)?.error(&[1.0]);
+            // The sum has the node of the corner with half of the step.
+            let shift = half * (part - 0.5).abs() * step * crossing(0.5).powi(2);
+            let error = mode.charge(shift, half);
+            assert!(with >= error, "{part}: {with} {error}");
+            assert!(without < 1.0e-6 * with, "{part}: {without} {with}");
+        }
+        Ok(())
+    }
+
+    /// On a path that is its own mirror image every level has a node at the mirror
+    /// plane. The extrapolation takes off what a corner there does, but not a jump
+    /// beside it.
+    #[test]
+    fn a_corner_on_the_mirror_plane_is_not_charged_to_the_unstable_mode() -> Result<(), SiError> {
+        let mode = mode_of_the_crossing(false);
+        let corner = |time: f64| 20.0 * (time - 0.5).abs();
+        let (through, _) = defect_and_error(&mode, &corner, false)?;
+        let (mirrored, error) = defect_and_error(&mode, &corner, true)?;
+        assert!(mirrored >= error, "{mirrored} {error}");
+        assert!(mirrored < 0.02 * through, "{mirrored} {through}");
+        for place in 0..40 {
+            let away = 0.0011 + 0.0037 * f64::from(place);
+            let jump = |time: f64| if (time - 0.5).abs() < away { 1.0 } else { 0.0 };
+            let (defect, error) = defect_and_error(&mode, &jump, true)?;
+            assert!(defect >= error, "{place}: {defect} {error}");
+        }
+        Ok(())
+    }
+
+    /// With many directions the waves can be too few for a narrow mode. What they
+    /// give for its eigenvalue says nothing, and it is left to the mean curvature.
+    #[test]
+    fn a_mode_that_the_waves_miss_does_not_carry_the_response() -> Result<(), SiError> {
+        let dim = MOST_SOFT_UNKNOWNS / LEAST_SOFT_WAVES;
+        let problem = SectorProblem {
+            dim,
+            ..pair_problem(false)
+        };
+        let half = 0.5 * problem.beta;
+        let wave = 1.2e4 / (half * half);
+        let mean = mean_with_a_zero_mode(wave, half) + 0.1 / (half * half);
+        let mut record = waved_record(mean, wave, half);
+        // The other directions are stiff and do not vary.
+        let spread = |first: f64, other: f64| {
+            let mut matrix = vec![0.0; dim * dim];
+            matrix
+                .iter_mut()
+                .step_by(dim + 1)
+                .for_each(|own| *own = other);
+            matrix[0] = first;
+            matrix
+        };
+        record.sum = spread(record.sum[0], 4.0 * wave * half);
+        for stretch in record.nodes.iter_mut().flatten() {
+            for value in &mut stretch.values {
+                *value = spread(value[0], 4.0 * wave);
+            }
+        }
+        let sums = [record.sum.clone()];
+        let response = Response::to(&sums, Some(&record), Grid::Uniform, None, &problem)?
+            .expect("finite sums");
+        let shift = spread(1.0, 0.0);
+        assert_eq!(response.of(&shift)?, response.at_the_mean().of(&shift)?);
         Ok(())
     }
 
@@ -10828,9 +12033,10 @@ mod tests {
             frame: Array2::from_elem((1, 1), 1.0),
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         };
         let mut record = waved_record(1.0, 0.5, 1.0);
-        let smooth = misfit_at_the_ends(Some(&record), 1.0, None, |shift| response.of(shift))?;
+        let smooth = misfit_at_the_ends(Some(&record), 1.0, None, |shift, _| response.of(shift))?;
         assert!(smooth.jump < 1.0e-8, "{}", smooth.jump);
         let jump = 0.1;
         for ends in 1..=2 {
@@ -10839,7 +12045,7 @@ mod tests {
             let at = if ends == 1 { 0 } else { values.len() - 1 };
             values[at][0] += jump;
             let misfit =
-                misfit_at_the_ends(Some(&record), 1.0, None, |shift| response.of(shift))?.jump;
+                misfit_at_the_ends(Some(&record), 1.0, None, |shift, _| response.of(shift))?.jump;
             let whole = f64::from(ends) * response.of(&[jump])? / 64.0;
             assert!((misfit - whole).abs() < 0.05 * whole, "{misfit} {whole}");
         }
@@ -10853,6 +12059,7 @@ mod tests {
             frame: Array2::from_elem((1, 1), 1.0),
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         };
         let unit = response.of(&[1.0])?;
         let (steps, h, change) = (32, 1.0 / 64.0, 0.1);
@@ -10874,7 +12081,7 @@ mod tests {
                 sum: vec![1.0],
                 nodes: Some(vec![leg(0.0, h, jump), leg(1.0, -h, 0.0)]),
             };
-            misfit_at_the_ends(Some(&record), 1.0, None, |shift| response.of(shift))
+            misfit_at_the_ends(Some(&record), 1.0, None, |shift, _| response.of(shift))
         };
         let whole = h * change * unit;
         let node = of(change, 0.0)?;
@@ -10903,6 +12110,7 @@ mod tests {
             frame: Array2::from_elem((1, 1), 1.0),
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         };
         let leg = |start: f64, steps: usize, jump: f64| {
             let h = (0.5 - start) / steps as f64;
@@ -10919,7 +12127,7 @@ mod tests {
                 sum: vec![1.0],
                 nodes: Some(legs),
             };
-            misfit_at_the_ends(Some(&record), 1.0, smooth, |shift| response.of(shift))
+            misfit_at_the_ends(Some(&record), 1.0, smooth, |shift, _| response.of(shift))
         };
         let smooth = |reflection| {
             Some(SmoothMatch {
@@ -10960,6 +12168,7 @@ mod tests {
             frame: Array2::from_elem((1, 1), 1.0),
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         };
         for levels in 3..=13 {
             let nodes: Vec<f64> = (1..=levels).map(|k| f64::from(k).powi(-2)).collect();
@@ -16095,9 +17304,11 @@ mod tests {
                         5.0e-8,
                         options,
                         &reflection,
+                        &mut FirstGrid::finer(1),
                     )?
                 } else {
-                    sector_ratio_at_middle(&problem, &mut surface, 5.0e-8, options)?
+                    let grid = &mut FirstGrid::finer(1);
+                    sector_ratio_at_middle(&problem, &mut surface, 5.0e-8, options, grid)?
                 };
                 assert_eq!(det.products, surface.products as u64);
                 Ok::<_, SiError>(det)
@@ -17011,6 +18222,7 @@ mod tests {
             frame: Array2::eye(dim),
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         };
         let shift = |diagonal: [f64; 6]| {
             let mut shift = vec![0.0; dim * dim];

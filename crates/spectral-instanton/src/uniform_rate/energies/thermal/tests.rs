@@ -143,6 +143,16 @@ fn a_level_past_the_coldest_orbit_is_reached_as_a_normal_distribution_falls() {
         "{cold:?} {exact}"
     );
     assert!(cold.rest.orbits >= -cold.shift, "{cold:?}");
+
+    // A second reading of the same orbits knows no less than the first, and a flat
+    // barrier is an error of its own.
+    let with = |flat| {
+        let source = source.clone().read_twice(flat);
+        let energies = threshold.energies_of_source(&source, 1.6, None);
+        energies.expect("energies").rest.orbits
+    };
+    assert_eq!(with(None), cold.rest.orbits);
+    assert!((with(Some(1)) - cold.rest.orbits + cold.shift).abs() < 1.0e-12);
 }
 
 #[test]

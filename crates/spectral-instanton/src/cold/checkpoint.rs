@@ -7,7 +7,8 @@
 //! [`ColdRate::continuum_estimate`] to each row, version 15
 //! [`ColdRate::linear`], and version 17 [`ColdRate::meeting`]. From version 19 on
 //! each row ends with the list of [`parts`], and a further field needs no version
-//! of its own.
+//! of its own. A bar that was saved without [`ColdRate::unstable_bar`] leaves that part
+//! out, so a rate by [`ColdFluctuation::Shooting`] from such a file is refused.
 //! Bit 1 of the Jacobi-flow flag is [`CertifyOptions::feast_hill`].
 //! A byte of 0 or 1 resumes on the dense Hill default.
 //! Versions 3 through 10, 12, 14, 16, 18 and 20 are the ladder codec in `cold`.
@@ -125,7 +126,8 @@ pub fn write_cold_ladder_checkpoint(
 /// The result is the stored prefix. Stations that were not written are not
 /// solved here. A truncated file, a wrong magic, a version besides 2, 11, 13, 15, 17
 /// or 19, or a checksum off the version word and the payload is
-/// [`SiError::Runtime`]. A different digest is [`CheckpointRefusal::Model`].
+/// [`SiError::Runtime`], and so is a rate by [`ColdFluctuation::Shooting`] that was saved
+/// without [`ColdRate::unstable_bar`]. A different digest is [`CheckpointRefusal::Model`].
 /// A different system or option value is [`CheckpointRefusal::System`].
 /// A stored count that does not fit the unread bytes is
 /// [`CheckpointRefusal::Corrupt`]. A non-finite stored rate is
@@ -140,14 +142,27 @@ pub fn read_cold_ladder_checkpoint(
     checkpoint_path_ready(checkpoint.path)?;
     let bytes = fs::read(checkpoint.path)
         .map_err(|err| SiError::runtime(format!("read {}: {err}", checkpoint.path.display())))?;
-    decode(
+    let (rates, complete) = decode_checked(
         &bytes,
         checkpoint.model_digest,
         system,
         &checkpoint.options,
         route,
         betas,
-    )
+    )?;
+    if !complete && has_unstable_bar(&checkpoint.options) {
+        return Err(SiError::runtime(
+            "an older version wrote this cold checkpoint, and its rates leave the orbit's own \
+             unstable mode out of their error; solve them again",
+        ));
+    }
+    Ok(rates)
+}
+
+/// Whether a rate with these options can have a [`ColdRate::unstable_bar`]. Without that
+/// part from the file its `bar` is too small. Only the determinant by shooting has one.
+pub(super) fn has_unstable_bar(options: &ColdOptions<'_>) -> bool {
+    options.fluctuation == ColdFluctuation::Shooting
 }
 
 /// The file has no field for the target or the rotors, so a resumed ladder could
@@ -198,7 +213,7 @@ pub(super) fn require_finite_stored(value: f64) -> Result<(), SiError> {
     }
 }
 
-fn require_stored_opt(value: Option<f64>) -> Result<(), SiError> {
+pub(super) fn require_stored_opt(value: Option<f64>) -> Result<(), SiError> {
     match value {
         Some(value) => require_finite_stored(value),
         None => Ok(()),
@@ -215,6 +230,7 @@ fn require_stored_rate(rate: &ColdRate) -> Result<(), SiError> {
         require_finite_stored(size)?;
     }
     require_stored_opt(rate.energy_bar)?;
+    require_stored_opt(rate.unstable_bar)?;
     require_finite_stored(rate.from_saddle)?;
     for noise in [rate.force_noise, rate.measured_noise]
         .into_iter()
@@ -224,6 +240,7 @@ fn require_stored_rate(rate: &ColdRate) -> Result<(), SiError> {
         require_finite_stored(noise.allowed)?;
         require_finite_stored(noise.target)?;
     }
+    (rate.curvature_jumps.iter().copied()).try_for_each(require_finite_stored)?;
     require_finite_stored(rate.orbit_bar)?;
     require_finite_stored(rate.roundoff_bar)?;
     require_finite_stored(rate.symmetry_bar)?;
@@ -1091,6 +1108,7 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         det_bar,
         continuum_estimate: None,
         product_change: None,
+        unstable_bar: None,
         energy_bar: None,
         from_saddle: 0.0,
         force_noise: None,
@@ -1099,6 +1117,8 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         roundoff_bar,
         symmetry_bar,
         forces,
+        corner_forces: 0,
+        at_corner: false,
         hvps,
         action,
         log_det,
@@ -1108,6 +1128,7 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         log_2sinh,
         b_int,
         meeting: None,
+        curvature_jumps: Vec::new(),
         residual_norm,
         contraction_diagnostic,
         index_one_count,
@@ -1171,6 +1192,7 @@ fn encode_unchecked(
     Ok(out.bytes)
 }
 
+#[cfg(test)]
 fn decode(
     bytes: &[u8],
     digest: &[u8],
@@ -1179,6 +1201,18 @@ fn decode(
     route: ColdLadderRoute,
     betas: &[f64],
 ) -> Result<Vec<ColdRate>, SiError> {
+    decode_checked(bytes, digest, system, options, route, betas).map(|(rates, _)| rates)
+}
+
+/// The stored rates, and whether each was saved with [`ColdRate::unstable_bar`].
+fn decode_checked(
+    bytes: &[u8],
+    digest: &[u8],
+    system: &ColdSystem<'_>,
+    options: &ColdOptions<'_>,
+    route: ColdLadderRoute,
+    betas: &[f64],
+) -> Result<(Vec<ColdRate>, bool), SiError> {
     let (version, payload) = open_sealed(bytes)?;
     let mut inp = Get {
         bytes: payload,
@@ -1273,6 +1307,7 @@ fn decode(
         ));
     }
     let mut rows = Vec::new();
+    let mut complete = true;
     for _ in 0..n_row {
         match inp.u8()? {
             0 => {
@@ -1293,7 +1328,9 @@ fn decode(
                 } else {
                     Vec::new()
                 };
-                Parts::read(&stored)?.give_to(&mut rate)?;
+                let parts = Parts::read(&stored)?;
+                complete &= parts.has_unstable_bar();
+                parts.give_to(&mut rate)?;
                 rows.push(rate);
             }
             _ => return Err(SiError::runtime("cold checkpoint row tag is unknown")),
@@ -1302,7 +1339,7 @@ fn decode(
     if inp.at != payload.len() {
         return Err(SiError::runtime("cold checkpoint has trailing bytes"));
     }
-    Ok(rows)
+    Ok((rows, complete))
 }
 
 #[cfg(test)]
@@ -1353,9 +1390,13 @@ mod tests {
             && left.linear == right.linear
             && bits_opt(left.meeting, right.meeting)
             && left.product_change == right.product_change
-            && left.energy_bar == right.energy_bar
+            && bits_opt(left.energy_bar, right.energy_bar)
+            && bits_opt(left.unstable_bar, right.unstable_bar)
             && left.force_noise == right.force_noise
             && left.measured_noise == right.measured_noise
+            && left.curvature_jumps == right.curvature_jumps
+            && left.corner_forces == right.corner_forces
+            && left.at_corner == right.at_corner
             && bits(left.orbit_bar, right.orbit_bar)
             && bits(left.roundoff_bar, right.roundoff_bar)
             && bits(left.symmetry_bar, right.symmetry_bar)
@@ -1457,7 +1498,8 @@ mod tests {
             det_bar: 1e-6,
             continuum_estimate: Some(7e-7),
             product_change: None,
-            energy_bar: None,
+            unstable_bar: Some(4e-6),
+            energy_bar: Some(6e-7),
             from_saddle: 0.0,
             force_noise: None,
             measured_noise: None,
@@ -1465,6 +1507,8 @@ mod tests {
             roundoff_bar: 3e-7,
             symmetry_bar: 0.0,
             forces: 11,
+            corner_forces: 0,
+            at_corner: false,
             hvps: 13,
             action: 0.125,
             log_det: -1.5,
@@ -1474,6 +1518,7 @@ mod tests {
             log_2sinh: 0.5,
             b_int: 1.75,
             meeting: Some(0.75),
+            curvature_jumps: Vec::new(),
             residual_norm: 1e-9,
             contraction_diagnostic: 2e-4,
             index_one_count: 1,
@@ -1862,6 +1907,8 @@ mod tests {
         rate.continuum_estimate = None;
         rate.linear = None;
         rate.meeting = None;
+        rate.unstable_bar = None;
+        rate.energy_bar = None;
         let path = path("v11");
         write_sample(&path, std::slice::from_ref(&rate))?;
         let bytes = fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
@@ -1878,6 +1925,66 @@ mod tests {
                 stored.len() == 1 && same_rate(&stored[0], &rate),
                 "{version}"
             );
+        }
+        let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// The bar of an older rate by shooting leaves out what the orbit's own unstable mode
+    /// adds, and nothing in the file says how much that is.
+    #[test]
+    fn an_older_file_by_shooting_is_refused() -> Result<(), SiError> {
+        let (masses, x_ts) = ([1.0], [0.0]);
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let path = path("v15-shooting");
+        let checkpoint = ColdCheckpoint {
+            path: &path,
+            model_digest: b"model",
+            options: ColdOptions::default(),
+        };
+        let route = ColdLadderRoute::Independent;
+        let read = || read_cold_ladder_checkpoint(&system, &[1.0], route, &checkpoint);
+        let mut rate = sample_rate(vec![]);
+        write_cold_ladder_checkpoint(
+            &system,
+            &[1.0],
+            route,
+            std::slice::from_ref(&rate),
+            &checkpoint,
+        )?;
+        assert!(same_rate(&read()?[0], &rate));
+        rate.unstable_bar = None;
+        rate.energy_bar = None;
+        let parts = parts::write(&rate);
+        let old_parts = parts::tests::without_unstable_bar(&parts);
+        // Before there were any parts, and with a list that lacks this one.
+        for (version, rates, answered) in [
+            (17, vec![rate.clone()], false),
+            (SICD_VERSION, vec![rate], false),
+            (17, vec![], true),
+        ] {
+            write_cold_ladder_checkpoint(&system, &[1.0], route, &rates, &checkpoint)?;
+            let bytes = fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
+            let (_, payload) = open_sealed(&bytes)?;
+            let mut payload = payload[..payload.len() - rates.len() * (8 + parts.len())].to_vec();
+            if version == SICD_VERSION {
+                payload.extend((old_parts.len() as u64).to_le_bytes());
+                payload.extend(&old_parts);
+            }
+            let older = seal_version(version, &payload);
+            fs::write(&path, older).map_err(|err| SiError::runtime(format!("write: {err}")))?;
+            match read() {
+                Ok(rates) => assert!(answered && rates.is_empty()),
+                Err(err) => {
+                    assert!(!answered && err.to_string().contains("unstable"), "{err}");
+                }
+            }
         }
         let _ = fs::remove_file(&path);
         Ok(())
@@ -1912,18 +2019,13 @@ mod tests {
         put_usize(&mut legacy, 1)?;
         legacy.u8(0);
         write_rate_body(&mut legacy, &rate, false)?;
-        let path = path("v2");
-        fs::write(&path, seal_version(SICD_VERSION_HISTORICAL, &legacy.bytes))
-            .map_err(|err| SiError::runtime(format!("write: {err}")))?;
-        let stored = read_cold_ladder_checkpoint(
+        let stored = decode(
+            &seal_version(SICD_VERSION_HISTORICAL, &legacy.bytes),
+            b"model",
             &system,
-            &[1.0],
+            &options,
             ColdLadderRoute::Independent,
-            &ColdCheckpoint {
-                path: &path,
-                model_digest: b"model",
-                options,
-            },
+            &[1.0],
         )?;
         if stored.len() != 1
             || stored[0].log_kappa.to_bits() != rate.log_kappa.to_bits()
@@ -1936,7 +2038,6 @@ mod tests {
                 "a version 2 checkpoint dropped the station or the Chirp default",
             ));
         }
-        let _ = fs::remove_file(&path);
         Ok(())
     }
 
@@ -1973,20 +2074,14 @@ mod tests {
         put_usize(&mut legacy, 1)?;
         legacy.u8(0);
         write_rate_body(&mut legacy, &rate, false)?;
-        let path = path("v2-lease");
-        fs::write(&path, seal_version(SICD_VERSION_HISTORICAL, &legacy.bytes))
-            .map_err(|err| SiError::runtime(format!("write: {err}")))?;
-        let stored = read_cold_ladder_checkpoint(
+        let stored = decode(
+            &seal_version(SICD_VERSION_HISTORICAL, &legacy.bytes),
+            b"model",
             &system,
-            &[1.0],
+            &options,
             ColdLadderRoute::Independent,
-            &ColdCheckpoint {
-                path: &path,
-                model_digest: b"model",
-                options,
-            },
+            &[1.0],
         );
-        let _ = fs::remove_file(&path);
         let stored = match stored {
             Ok(stored) => stored,
             Err(error) => {
@@ -2176,6 +2271,10 @@ mod tests {
             },
             ColdRate {
                 from_saddle: f64::NAN,
+                ..sample_rate(Vec::new())
+            },
+            ColdRate {
+                curvature_jumps: vec![0.5, f64::NAN],
                 ..sample_rate(Vec::new())
             },
         ];
@@ -2423,6 +2522,8 @@ mod tests {
         rate.continuum_estimate = None;
         rate.linear = None;
         rate.meeting = None;
+        rate.unstable_bar = None;
+        rate.energy_bar = None;
         let payload = encode_unchecked(
             b"model",
             &system,
@@ -2454,8 +2555,9 @@ mod tests {
             Err(SiError::Checkpoint(CheckpointRefusal::Corrupt)) => {}
             other => return Err(SiError::runtime(format!("overflow returned {other:?}"))),
         }
+        let more = payload.len() as u64;
         let mut exceeds = payload;
-        exceeds[trace].copy_from_slice(&1u64.to_le_bytes());
+        exceeds[trace].copy_from_slice(&more.to_le_bytes());
         fs::write(&path, seal(&exceeds))
             .map_err(|err| SiError::runtime(format!("write: {err}")))?;
         match read_cold_ladder_checkpoint(

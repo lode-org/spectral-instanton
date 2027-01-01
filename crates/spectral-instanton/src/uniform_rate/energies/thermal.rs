@@ -227,7 +227,7 @@ impl Threshold {
                 Ok((other, _)) => (other - above).abs().max(above.abs()),
                 Err(_) => above.abs(),
             };
-            if way == Source::FLAT {
+            if Some(way) == source.flat() {
                 flat = apart;
             } else {
                 change = change.max(apart);

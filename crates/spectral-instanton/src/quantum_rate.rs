@@ -282,6 +282,8 @@ pub struct ColdEckartRate {
     pub orbit_bar: f64,
     pub roundoff_bar: f64,
     pub symmetry_bar: f64,
+    /// [`ColdRate::unstable_bar`](crate::ColdRate::unstable_bar).
+    pub unstable_bar: Option<f64>,
     pub qtst_log_kappa: f64,
     pub qtst_bar: f64,
     pub longitudinal_conversion: f64,
@@ -772,6 +774,7 @@ pub fn cold_eckart_rate_with_options(
         orbit_bar: rate.orbit_bar,
         roundoff_bar: rate.roundoff_bar,
         symmetry_bar: rate.symmetry_bar,
+        unstable_bar: rate.unstable_bar,
         qtst_log_kappa,
         qtst_bar: rate.bar,
         longitudinal_conversion,

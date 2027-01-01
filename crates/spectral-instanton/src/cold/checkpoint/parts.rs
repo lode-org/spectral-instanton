@@ -20,12 +20,20 @@ const ENERGY_BAR: u8 = 2;
 const FORCE_NOISE: u8 = 3;
 const MEASURED_NOISE: u8 = 4;
 const FROM_SADDLE: u8 = 5;
-const KNOWN: [u8; 5] = [
+const CURVATURE_JUMPS: u8 = 6;
+const UNSTABLE_BAR: u8 = 7;
+const CORNER_FORCES: u8 = 8;
+const AT_CORNER: u8 = 9;
+const KNOWN: [u8; 9] = [
     PRODUCT_CHANGE,
     ENERGY_BAR,
     FORCE_NOISE,
     MEASURED_NOISE,
     FROM_SADDLE,
+    CURVATURE_JUMPS,
+    UNSTABLE_BAR,
+    CORNER_FORCES,
+    AT_CORNER,
 ];
 
 /// First byte of [`PRODUCT_CHANGE`]: a number follows, or why there is none.
@@ -45,6 +53,10 @@ pub(in crate::cold) fn write(rate: &ColdRate) -> Vec<u8> {
         force_noise,
         measured_noise,
         from_saddle,
+        curvature_jumps,
+        unstable_bar,
+        corner_forces,
+        at_corner,
         // No part of the rate, and too large for the file.
         at_nodes: _,
         // In the body of both formats, before the parts. The prefix file refuses
@@ -108,6 +120,11 @@ pub(in crate::cold) fn write(rate: &ColdRate) -> Vec<u8> {
     put(&mut out, FORCE_NOISE, &noise_bytes(*force_noise));
     put(&mut out, MEASURED_NOISE, &noise_bytes(*measured_noise));
     put(&mut out, FROM_SADDLE, &number_bytes(&[*from_saddle]));
+    put(&mut out, CURVATURE_JUMPS, &number_bytes(curvature_jumps));
+    let unstable = number_bytes(unstable_bar.as_slice());
+    put(&mut out, UNSTABLE_BAR, &unstable);
+    put(&mut out, CORNER_FORCES, &corner_forces.to_le_bytes());
+    put(&mut out, AT_CORNER, &[u8::from(*at_corner)]);
     out
 }
 
@@ -180,6 +197,12 @@ impl<'a> Parts<'a> {
             .map(|(_, value)| *value)
     }
 
+    /// Whether the file says what the orbit's own unstable mode adds to the bar. The bar
+    /// of a rate by shooting is too small where it does not.
+    pub(in crate::cold) fn has_unstable_bar(&self) -> bool {
+        self.get(UNSTABLE_BAR).is_some()
+    }
+
     /// Gives `rate` its parts. Without the one for its products `bar` can leave
     /// out an error of unknown size, and the rate says so.
     pub(in crate::cold) fn give_to(&self, rate: &mut ColdRate) -> Result<(), SiError> {
@@ -196,6 +219,20 @@ impl<'a> Parts<'a> {
         rate.measured_noise = noise_from(self.get(MEASURED_NOISE))?;
         // Without it an integral beside the orbit counts a jump of the energy twice.
         rate.from_saddle = numbers(self.get(FROM_SADDLE))?.map_or(0.0, |[size]| size);
+        rate.unstable_bar = numbers(self.get(UNSTABLE_BAR))?.map(|[size]| size);
+        // Without the first the estimate of the step error takes more points than it needs.
+        // Without the second a row calls the error of its orbit noise of the forces.
+        rate.corner_forces = match self.get(CORNER_FORCES) {
+            None => 0,
+            Some(value) => u64::from_le_bytes(value.try_into().map_err(|_| corrupt())?),
+        };
+        rate.at_corner = match self.get(AT_CORNER) {
+            None | Some([0]) => false,
+            Some([1]) => true,
+            Some(_) => return Err(corrupt()),
+        };
+        // The search for a corner then has the lines past the turning points alone.
+        rate.curvature_jumps = every_number(self.get(CURVATURE_JUMPS).unwrap_or_default())?;
         Ok(())
     }
 }
@@ -210,14 +247,22 @@ fn numbers<const N: usize>(value: Option<&[u8]>) -> Result<Option<[f64; N]>, SiE
     let Some(value) = value.filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
+    let numbers = every_number(value)?.try_into();
+    numbers.map(Some).map_err(|_| corrupt())
+}
+
+/// All finite numbers of a part as they were written.
+fn every_number(value: &[u8]) -> Result<Vec<f64>, SiError> {
     let (words, rest) = value.as_chunks::<8>();
-    let words: &[[u8; 8]; N] = words.try_into().map_err(|_| corrupt())?;
     if !rest.is_empty() {
         return Err(corrupt());
     }
-    let numbers = words.map(f64::from_le_bytes);
-    numbers.into_iter().try_for_each(require_finite_stored)?;
-    Ok(Some(numbers))
+    let numbers: Vec<f64> = words.iter().map(|word| f64::from_le_bytes(*word)).collect();
+    numbers
+        .iter()
+        .copied()
+        .try_for_each(require_finite_stored)?;
+    Ok(numbers)
 }
 
 fn noise_from(value: Option<&[u8]>) -> Result<Option<ForceNoise>, SiError> {
@@ -259,6 +304,21 @@ pub(in crate::cold) mod tests {
         rate.force_noise = Some(noise(1.0e-7));
         rate.measured_noise = Some(noise(3.0e-8));
         rate.from_saddle = -7.5e-7;
+        rate.curvature_jumps = vec![0.25, 0.75];
+        rate.unstable_bar = Some(2.5e-6);
+        rate.corner_forces = 5;
+        rate.at_corner = true;
+    }
+
+    /// `parts` as a version wrote them that did not know that one.
+    pub(in crate::cold) fn without_unstable_bar(parts: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (tag, value) in Parts::read(parts).expect("parts").0 {
+            if tag != UNSTABLE_BAR {
+                put(&mut out, tag, value);
+            }
+        }
+        out
     }
 
     /// A value whose tag is `tag`.
@@ -310,6 +370,9 @@ pub(in crate::cold) mod tests {
             let found = numbers::<1>(Some(value)).expect_err("not one number");
             assert_eq!(found.to_string(), corrupt);
         }
+        let found = every_number(&[0; 9]).expect_err("a cut number");
+        assert_eq!(found.to_string(), corrupt);
+        assert!(every_number(&f64::NAN.to_le_bytes()).is_err());
         for value in [&[MEASURED][..], &[MEASURED, 0], &[FAILED, 0xff], &[7]] {
             let found = change_from(value).expect_err("no change");
             assert_eq!(found.to_string(), corrupt);

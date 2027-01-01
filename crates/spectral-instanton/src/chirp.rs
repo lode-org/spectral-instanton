@@ -733,6 +733,35 @@ pub fn gram_matrices(k_count: usize, grid: &ChirpGrid) -> Result<(Vec<f64>, Vec<
     Ok((kin, pot))
 }
 
+/// [`gram_matrices`] on many more nodes than cosines, to rounding.
+///
+/// A product of two cosines is half the sum of those with the sum and the
+/// difference of their indices, so one transform over the nodes gives every entry.
+/// The matrix products of [`gram_matrices`] take `nodes` times `K²`.
+pub(crate) fn gram_matrices_on_many_nodes(
+    k_count: usize,
+    grid: &ChirpGrid,
+) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    if grid.map.amplitude.mode() != AmplitudeMode::None || 2 * k_count > grid.m {
+        return gram_matrices(k_count, grid);
+    }
+    crate::bound::admit_basis(k_count)?;
+    let cosines = |samples: &[f64]| dct::cc_project(samples, grid.m, 2 * k_count, 1, 2.0 * PI);
+    let kinetic = cosines(&grid.rate)?;
+    let inverse: Vec<f64> = grid.rate.iter().map(|rate| rate.recip()).collect();
+    let potential = cosines(&inverse)?;
+    let mut kin = Vec::with_capacity(k_count * k_count);
+    let mut pot = Vec::with_capacity(k_count * k_count);
+    for k in 0..k_count {
+        for l in 0..k_count {
+            let (apart, both) = (k.abs_diff(l), k + l);
+            kin.push(0.5 * (k * l) as f64 * (kinetic[apart] - kinetic[both]));
+            pot.push(0.5 * (potential[apart] + potential[both]));
+        }
+    }
+    Ok((kin, pot))
+}
+
 /// Nodes whose terms [`sum_gram_nodes`] adds in one matrix product. The basis at
 /// that many nodes is small beside the matrices once they are larger than the cache.
 const GRAM_NODE_BLOCK: usize = 128;
@@ -1817,6 +1846,26 @@ mod tests {
                 (2 * self.d * self.d) as u64,
                 1.0,
             ))
+        }
+    }
+
+    #[test]
+    fn a_transform_gives_the_gram_matrices_on_many_nodes() {
+        let map = ChirpMap::new(0.8, 5.0e-2).unwrap();
+        for (k_count, m) in [(1, 8), (24, 48), (24, 1536), (90, 720)] {
+            let grid = ChirpGrid::new(map, 7.0, m).unwrap();
+            let summed = gram_matrices(k_count, &grid).unwrap();
+            let transformed = gram_matrices_on_many_nodes(k_count, &grid).unwrap();
+            for (a, b) in [(summed.0, transformed.0), (summed.1, transformed.1)] {
+                for k in 0..k_count {
+                    for l in 0..k_count {
+                        let at = k * k_count + l;
+                        let scale = (b[k * k_count + k] * b[l * k_count + l]).sqrt();
+                        let apart = (a[at] - b[at]).abs();
+                        assert!(apart <= 1e-12 * scale, "{k_count} {m} {k} {l}: {apart:e}");
+                    }
+                }
+            }
         }
     }
 

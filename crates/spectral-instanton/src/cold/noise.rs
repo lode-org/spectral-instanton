@@ -143,6 +143,9 @@ pub(super) struct Known {
     residual: f64,
     /// How often it was found.
     times: usize,
+    /// The forces on the finest points that the latest check for a corner took,
+    /// `None` where it took none. For a measure of the noise along the path.
+    pub(super) finest: Option<Vec<f64>>,
 }
 
 impl Known {

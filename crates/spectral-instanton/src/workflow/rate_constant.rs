@@ -876,6 +876,7 @@ impl Reaction {
             Some(
                 Formula::BendIntegrated
                 | Formula::UniformBendIntegrated
+                | Formula::BendAveraged
                 | Formula::BendIntegratedFromReactantLevel,
             ) => (one, 0.0),
             Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => (turned, 0.0),

@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use super::super::anharmonic;
 use super::*;
-use crate::workflow::crossover::Recommendation;
-use crate::workflow::{refused, CouplingSummary, StraighteningSummary};
+use crate::workflow::crossover::{self, Recommendation};
+use crate::workflow::{refused, BendAverageSummary, CouplingSummary, StraighteningSummary};
 
 fn row(bar: f64) -> RateRecord {
     let mut row = refused(60.0, SiError::runtime("none"), Instant::now());
@@ -60,6 +60,109 @@ fn the_shift_and_its_bar_go_into_the_recommended_rate() {
     let untouched = applied(0.2, energies(0.0, 0.1, false));
     let best = untouched.recommended.expect("rate");
     assert_eq!((best.formula, best.ln_kappa), (Formula::Plain, 80.0));
+}
+
+#[test]
+fn an_averaged_rate_from_the_level_up_stays_the_averaged_one() {
+    let mut row = row(0.2);
+    row.status = "ok";
+    row.refusal = None;
+    row.ln_kappa = Some(90.0);
+    row.bend_average = Some(BendAverageSummary {
+        ln_kappa: Some(80.0),
+        ..Default::default()
+    });
+    row.recommended.as_mut().expect("rate").formula = Formula::BendAveraged;
+    let mut first_order = anharmonic::AnharmonicSummary::default();
+    first_order.size = Some(2.0);
+    first_order.stiff_vibrations = Some(0.5);
+    first_order.reactants.push(anharmonic::ReactantTerm {
+        name: "well".to_string(),
+        value: -0.25,
+    });
+    row.anharmonic = Some(first_order);
+    let mut level = LevelSummary::default();
+    apply(&mut row, &mut level, energies(-0.5, 0.1, false), 0.0, false);
+    let best = crossover::best(&row).expect("rate");
+    assert_eq!(best.ln_kappa, 79.5);
+    // The first order of the path has the bend, which the rate has too.
+    assert_eq!(
+        (level.bar.first_order, level.bar.stiff_modes),
+        (Some(0.25), None)
+    );
+    assert!((best.bar.expect("bar") - 0.56).abs() < 1.0e-15);
+    assert!(crossover::is_averaged(&row));
+}
+
+#[test]
+fn a_rate_that_keeps_energies_below_a_given_level_is_uncertain() {
+    const REASON: &str = "the saddle lies too low";
+    let left = |change: fn(&mut RateRecord, &mut LevelSummary), plain: Option<[f64; 2]>| {
+        let mut row = row(0.2);
+        row.status = "ok";
+        row.uniform = Some(crate::workflow::crossover::UniformSummary {
+            temperature_ratio: 0.9,
+            ..Default::default()
+        });
+        let mut summary = LevelSummary::default();
+        change(&mut row, &mut summary);
+        leave(&mut row, &mut summary, plain, REASON);
+        if let Some(best) = &row.recommended {
+            assert_eq!(best.ln_kappa, 80.0);
+        }
+        (row.status, row.warning.unwrap_or_default())
+    };
+    let near = Some([2.0e-3, 1.0e-3]);
+    let far = Some([3.5e-3, 1.0e-3]);
+    type Change = fn(&mut RateRecord, &mut LevelSummary);
+    let plain: Change = |_, _| {};
+    let averaged: Change = |row, _| of(row, Formula::BendAveraged);
+    let rotation: Change = |row, _| of(row, Formula::RotationIntegrated);
+    for (kind, name) in [
+        (plain, "plain"),
+        (averaged, "averaged"),
+        (rotation, "plain"),
+    ] {
+        for energies in [near, None] {
+            let (status, warning) = left(kind, energies);
+            assert_eq!(status, UNCERTAIN);
+            assert!(
+                warning.starts_with("this rate is uncertain: energies below the lowest level")
+                    && warning.contains(REASON),
+                "{warning}"
+            );
+            let mean = format!("The mean energy of the {name} rate lies 439 cm^-1 above");
+            assert_eq!(warning.contains(&mean), energies.is_some(), "{warning}");
+        }
+        assert_eq!(left(kind, far), ("ok", String::new()));
+    }
+    let unsure = left(|_, level| level.level_bar_hartree = 1.0e-3, far);
+    assert_eq!(unsure.0, UNCERTAIN);
+    let limited = left(|row, _| row.status = "noise-limited", near);
+    assert_eq!(limited.0, "noise-limited");
+    // The bar has an estimate for the end of a path.
+    let of_path = left(|_, level| level.from_path = true, near);
+    assert!(of_path.0 == "ok" && of_path.1.starts_with("energies below"));
+    let no_rate = left(|row, _| row.recommended = None, near);
+    assert!(no_rate.0 == "ok" && no_rate.1.starts_with("energies below"));
+}
+
+fn of(row: &mut RateRecord, formula: Formula) {
+    row.recommended.as_mut().expect("rate").formula = formula;
+}
+
+/// The averaged rate has its energies only against the level of the reactants.
+#[test]
+fn an_averaged_rate_is_cut_at_the_reactants_and_not_at_the_end_of_a_path() {
+    let mut row = row(0.2);
+    of(&mut row, Formula::BendAveraged);
+    let reactants = Level::of_reactants(0.0, 0.0);
+    assert_eq!(Behind::of(&row, reactants).uniform, Ok(false));
+    let path = Level {
+        free_rotations: Some(1.0),
+        ..reactants
+    };
+    assert_eq!(Behind::of(&row, path).uniform, Err(OTHER_MODE));
 }
 
 #[test]
@@ -634,7 +737,7 @@ fn a_bend_counts_before_it_is_integrated() {
     let close = |formula: Formula, mean: f64| {
         let mut row = row(0.2);
         row.recommended.as_mut().expect("rate").formula = formula;
-        Behind::of(&row, false).may_be_close([mean, 1.0])
+        Behind::of(&row, Level::of_reactants(0.0, 0.0)).may_be_close([mean, 1.0])
     };
     assert!(close(Formula::Uniform, 3.9) && !close(Formula::Uniform, 4.5));
     let bent = Formula::UniformBendIntegrated;

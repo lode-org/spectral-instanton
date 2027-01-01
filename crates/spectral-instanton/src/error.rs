@@ -1694,6 +1694,21 @@ impl SiError {
         matches!(self, Self::Runtime(reason) if reason.contains(ABOVE_THE_BAR))
     }
 
+    /// Whether a shorter first step can give the determinant that was refused.
+    /// Noise of the products weighs more at every level that a table needs, and a
+    /// curvature that the coarse levels miss passes for noise. The refusal of a
+    /// curvature between the nodes comes after a shorter step already.
+    pub(crate) fn may_come_from_the_step(&self) -> bool {
+        matches!(
+            self,
+            Self::Sector(
+                SectorRefusal::Stalled { .. }
+                    | SectorRefusal::UnboundedGap { .. }
+                    | SectorRefusal::ProductNoise { .. }
+            )
+        )
+    }
+
     /// Whether a determinant was refused for noise of its products.
     pub(crate) fn is_product_noise(&self) -> bool {
         matches!(self, Self::Sector(SectorRefusal::ProductNoise { .. }))

@@ -468,7 +468,12 @@ fn proton_example_runs_through_generic_cold_rate() {
         + row["stopping_bar"]["symmetry"]
             .as_f64()
             .expect("symmetry bar");
-    assert_eq!(split, bar);
+    let split = split
+        + row["stopping_bar"]["unstable_mode"]
+            .as_f64()
+            .unwrap_or_default();
+    // The part of the unstable mode is added rounded up.
+    assert!([split, split.next_up()].contains(&bar), "{split} {bar}");
     assert_eq!(row["stopping_bar"]["products"], 0.0);
     assert!(
         row["stopping_bar"]["roundoff"]

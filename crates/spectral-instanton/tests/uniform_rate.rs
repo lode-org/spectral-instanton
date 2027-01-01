@@ -551,19 +551,83 @@ fn one_hessian_a_geometry_serves_the_mesh_that_is_split_at_a_corner() {
     }
 }
 
+/// `β/βc` and `ln κ` of orbits through a corner of their curvature, solved with a target
+/// of 1e-6. [`the_finer_rates_through_a_corner_are_reproduced`] solves them again.
+const THROUGH_A_CORNER: [(Profile, [(f64, f64); 6]); 3] = [
+    (
+        ridge::<1>,
+        [
+            (1.22, 3.262_703_364_248),
+            (1.3, 3.705_843_149_550),
+            (1.4, 4.371_691_305_309),
+            (1.6, 5.961_994_385_081),
+            (2.0, 9.736_172_592_073),
+            (3.0, 20.520_232_334_084),
+        ],
+    ),
+    (
+        ridge::<6>,
+        [
+            (1.22, 4.030_544_303_376),
+            (1.3, 4.661_222_955_878),
+            (1.4, 5.525_806_623_542),
+            (1.6, 7.422_300_278_955),
+            (2.0, 11.580_017_522_851),
+            (3.0, 22.773_832_455_386),
+        ],
+    ),
+    (
+        ridge::<10>,
+        [
+            (1.22, 4.562_010_475_767),
+            (1.3, 5.265_934_478_939),
+            (1.4, 6.202_309_198_547),
+            (1.6, 8.200_296_794_256),
+            (2.0, 12.472_832_145_318),
+            (3.0, 23.777_574_606_209),
+        ],
+    ),
+];
+
 #[test]
 fn an_orbit_through_a_corner_of_its_curvature_has_a_rate() {
-    for profile in [ridge::<1> as Profile, ridge::<6>, ridge::<10>] {
+    for (profile, rates) in THROUGH_A_CORNER {
         let case = Case::new(profile, 0.0, 0.0, 12.0);
-        for ratio in [1.22, 1.3, 1.4, 1.6, 2.0, 3.0] {
+        for (ratio, finer) in rates {
             let beta = ratio * case.beta_c;
             let mut barrier = Barrier::line(profile);
             let plain = cold_ln_kappa(&mut barrier, &case.system(), beta).expect("plain");
-            assert!(plain.bar < 1e-4, "{ratio}: {}", plain.bar);
+            // The solver stops on the orbit and the determinant. The part of the unstable
+            // mode comes on top, and at the corner it is far above the real error.
+            let target = plain.bar - plain.unstable_bar.unwrap_or(0.0);
+            assert!(target < 1e-4 && plain.bar < 2e-4, "{ratio}: {}", plain.bar);
+            let error = (plain.log_kappa - finer).abs();
+            assert!(error < plain.bar, "{ratio}: {error} {}", plain.bar);
             let rate = OwnOrbit::new(&mut barrier, &case.system(), beta, case.beta_c, &plain)
                 .and_then(|orbit| orbit.uniform())
                 .expect("uniform");
             assert_covers(&rate, case.exact(0.0, ratio), &format!("β/βc {ratio}"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "takes minutes: 18 orbits with a target of 1e-6"]
+fn the_finer_rates_through_a_corner_are_reproduced() {
+    for (profile, rates) in THROUGH_A_CORNER {
+        let case = Case::new(profile, 0.0, 0.0, 12.0);
+        for (ratio, finer) in rates {
+            let options = ColdOptions {
+                ln_kappa_target: 1e-6,
+                ..ColdOptions::default()
+            };
+            let mut barrier = Barrier::line(profile);
+            let beta = ratio * case.beta_c;
+            let rate = cold_ln_kappa_with_options(&mut barrier, &case.system(), beta, options)
+                .expect("finer");
+            assert!(rate.bar < 1e-5, "{ratio}: {}", rate.bar);
+            let apart = (rate.log_kappa - finer).abs();
+            assert!(apart < 1e-7, "{ratio}: {apart}");
         }
     }
 }

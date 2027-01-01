@@ -34,7 +34,7 @@ use crate::pes::{Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{
     curvature_corner, sector_ratio_at_corner, sector_ratio_change, sector_ratio_with_options,
-    sector_ratio_with_reflection, SectorDet, SectorModes, SectorOptions, SectorProblem,
+    sector_ratio_with_reflection, FirstGrid, SectorDet, SectorModes, SectorOptions, SectorProblem,
 };
 use crate::sector_dtn::{dtn_ratio, DtnDet, DtnModes, DtnProblem};
 
@@ -531,7 +531,8 @@ impl Problem {
             // coordinates, and the determinant prices what that image leaves.
             let reflection = Array2::eye(problem.dim).into_raw_vec_and_offset().0;
             let options = SectorOptions::default();
-            sector_ratio_with_reflection(problem, pes, tol, options, &reflection)
+            let grid = &mut FirstGrid::finer(1);
+            sector_ratio_with_reflection(problem, pes, tol, options, &reflection, grid)
         })
     }
 
@@ -544,7 +545,7 @@ impl Problem {
         })?;
         let corner = found.ok_or_else(|| SiError::runtime("no corner"))?;
         let det = self.propagated(panels, corner, |problem, pes| {
-            sector_ratio_at_corner(problem, pes, tol, options)
+            sector_ratio_at_corner(problem, pes, tol, options, &mut FirstGrid::finer(1))
         })?;
         Ok((corner, det))
     }
@@ -1525,11 +1526,65 @@ fn the_change_of_a_determinant_with_a_cusp_is_measured_at_the_cusp() -> Result<(
                     neumann: SectorModes::none(),
                     ..*here
                 };
-                sector_ratio_change(here, &there, pes, finer * panels, SectorOptions::default())
+                sector_ratio_change(
+                    here,
+                    &there,
+                    pes,
+                    finer * panels,
+                    SectorOptions::default(),
+                    &[],
+                )
             })?;
             assert!(
                 (change - exact).abs() < share * exact.abs(),
                 "cusp at {at}: {change:e} for {exact:e}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The same with a jump of the curvature away from the match. A grid that is the
+/// same for both paths misses most of the change with any number of steps.
+#[test]
+fn the_change_of_a_determinant_follows_a_jump_to_its_place_on_the_other_path() -> Result<(), SiError>
+{
+    let beta = 16.0;
+    // In the last four the match lies between the two places.
+    for (at, ahead, star) in [
+        (5.0136, 1e-4, 3.5),
+        (5.0136, -1e-4, 3.5),
+        (2.2149, 1e-4, 3.5),
+        (6.1, 3e-3, 3.5),
+        (5.0136, 1e-4, 5.01355),
+        (5.0136, -1e-4, 5.01365),
+        (3.1, 3e-3, 3.0975),
+        (3.1, -3e-3, 3.1025),
+    ] {
+        let jump = |at: f64| {
+            let direction = bent([1.0, 1.4], [0.3, 0.0], at, beta);
+            Problem::new(beta, star, vec![direction])
+        };
+        let problem = jump(at);
+        let exact = jump(at - ahead).exact() - problem.exact();
+        let det = problem.shoot(problem.panels(), 5e-5, 0)?;
+        assert_eq!(det.jumps.len(), 1, "jump at {at}");
+        for finer in [2, 8] {
+            let (change, _) = problem.propagated(problem.panels(), star, |here, pes| {
+                let ran_ahead = |tau: f64| (here.orbit_at)(tau + ahead);
+                let there = SectorProblem {
+                    orbit_at: &ran_ahead as &dyn Fn(f64) -> Result<Vec<f64>, SiError>,
+                    dirichlet: SectorModes::none(),
+                    neumann: SectorModes::none(),
+                    ..*here
+                };
+                let panels = finer * problem.panels();
+                let options = SectorOptions::default();
+                sector_ratio_change(here, &there, pes, panels, options, &det.jumps)
+            })?;
+            assert!(
+                (change - exact).abs() < 0.05 * exact.abs(),
+                "jump at {at}, match at {star}, {finer}: {change:e} for {exact:e}"
             );
         }
     }

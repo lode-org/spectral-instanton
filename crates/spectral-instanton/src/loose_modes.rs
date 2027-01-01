@@ -44,6 +44,12 @@ use crate::pes::{Pes, Phase};
 use crate::soft_mode::ln_erfcx;
 use crate::spectral::{principal_inertia, ExternalMotion};
 
+mod measured;
+
+pub(crate) use measured::Missing;
+
+/// Least part of the motion of a mode that lies beside an integrated coordinate.
+const ALONG_THE_INTEGRAL: f64 = 1e-9;
 /// Action of a step over `ħ`, `π ω s²`.
 const STEP: f64 = 0.25;
 /// Actions of the steps on a surface whose derivatives have an error of their own.
@@ -83,11 +89,16 @@ struct Mode {
     /// The plane where this is a degenerate pair of modes.
     plane: Option<Plane>,
     volume: Volume,
+    /// Third derivatives twice along the mode, in a pair along the first of the two, and
+    /// once along each vibration.
+    second: Vec<f64>,
 }
 
 /// Where the potential of a degenerate pair depends on the direction.
 #[derive(Clone, Debug)]
 struct Plane {
+    /// Equal directions, see [`crate::degenerate_pair::Partner`].
+    fold: usize,
     /// `p` of `p cos 4φ`. The cubic term of the mode goes with `cos 3φ`.
     ripple: f64,
     /// Angle of `φ = 0` from the first mode of the pair.
@@ -242,53 +253,10 @@ impl LooseModes {
         // and is no reason to go without the derivatives.
         let noisy = !matches!(pes.independent_product(system.x_ts, &ahead), Ok(None));
         let mut short = Vec::new();
-        // Second difference of the gradient along a `direction` in every mode, and
-        // the fourth derivative along it.
         let along = |direction: &[(usize, f64)]| -> Result<Derivatives, SiError> {
-            let curvature = values[direction[0].0];
-            let length = |action: f64| (action / (PI * curvature.abs().sqrt())).sqrt();
-            let mut gradient = |shift: f64| -> Result<Vec<f64>, SiError> {
-                let mut moved = system.x_ts.to_vec();
-                for (k, part) in direction {
-                    for ((x, v), root) in moved.iter_mut().zip(&modes.vectors[*k]).zip(&root) {
-                        *x += shift * part * v / root;
-                    }
-                }
-                let (_, slope) = pes.settled(&moved)?;
-                Ok((modes.vectors.iter())
-                    .map(|vector| {
-                        let terms = vector.iter().zip(&slope).zip(&root);
-                        terms.map(|((v, g), root)| v * g / root).sum()
-                    })
-                    .collect())
-            };
-            // The sum of the gradients on both sides by modes, and the curvature last.
-            let mut both = |step: f64| -> Result<Vec<f64>, SiError> {
-                let (plus, minus) = (gradient(step)?, gradient(-step)?);
-                let mut sums: Vec<f64> = plus.iter().zip(&minus).map(|(a, b)| a + b).collect();
-                let slopes = (direction.iter()).map(|(k, part)| part * (plus[*k] - minus[*k]));
-                sums.push(slopes.sum::<f64>() / (2.0 * step));
-                Ok(sums)
-            };
-            let over = |step: f64, mut sums: Vec<f64>| -> Derivatives {
-                sums[values.len()] -= curvature;
-                split(sums.iter().map(|sum| sum / (step * step)).collect())
-            };
-            if noisy {
-                let mut levels = Vec::with_capacity(LADDER.len());
-                for (level, action) in LADDER.into_iter().enumerate() {
-                    match both(length(action)) {
-                        Ok(sums) => levels.push((length(action).powi(2), sums)),
-                        // The surface may end before the longest step.
-                        Err(error) if level < FEWEST => return Err(error),
-                        Err(_) => break,
-                    }
-                }
-                short.push(over(length(STEP), levels[SHORT].1.clone()));
-                Ok(split(settled(&levels)))
-            } else {
-                Ok(over(length(STEP), both(length(STEP))?))
-            }
+            let (found, of_short) = out.derivatives(pes, system, direction, noisy)?;
+            short.extend(of_short);
+            Ok(found)
         };
         let volumes = volumes(system, motion, &modes.vectors)?;
         let mut found = out.clone().with(unstable, &loose, &volumes, along)?;
@@ -302,6 +270,64 @@ impl LooseModes {
             found.short = Some(Box::new(out));
         }
         Ok(found)
+    }
+
+    /// Second difference of the gradient along a `direction` in every mode, and the fourth
+    /// derivative along it. On a `noisy` surface also those of the short step alone.
+    fn derivatives<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        direction: &[(usize, f64)],
+        noisy: bool,
+    ) -> Result<(Derivatives, Option<Derivatives>), SiError> {
+        let (values, vectors) = (&self.all.values, &self.all.vectors);
+        let curvature = values[direction[0].0];
+        let length = |action: f64| (action / (PI * curvature.abs().sqrt())).sqrt();
+        let mut gradient = |shift: f64| -> Result<Vec<f64>, SiError> {
+            let mut moved = system.x_ts.to_vec();
+            for (k, part) in direction {
+                for ((x, v), root) in moved.iter_mut().zip(&vectors[*k]).zip(&self.root) {
+                    *x += shift * part * v / root;
+                }
+            }
+            Ok(self.by_modes(&pes.settled(&moved)?.1))
+        };
+        // The sum of the gradients on both sides by modes, and the curvature last.
+        let mut both = |step: f64| -> Result<Vec<f64>, SiError> {
+            let (plus, minus) = (gradient(step)?, gradient(-step)?);
+            let mut sums: Vec<f64> = plus.iter().zip(&minus).map(|(a, b)| a + b).collect();
+            let slopes = (direction.iter()).map(|(k, part)| part * (plus[*k] - minus[*k]));
+            sums.push(slopes.sum::<f64>() / (2.0 * step));
+            Ok(sums)
+        };
+        let over = |step: f64, mut sums: Vec<f64>| -> Derivatives {
+            sums[values.len()] -= curvature;
+            split(sums.iter().map(|sum| sum / (step * step)).collect())
+        };
+        if !noisy {
+            return Ok((over(length(STEP), both(length(STEP))?), None));
+        }
+        let mut levels = Vec::with_capacity(LADDER.len());
+        for (level, action) in LADDER.into_iter().enumerate() {
+            match both(length(action)) {
+                Ok(sums) => levels.push((length(action).powi(2), sums)),
+                // The surface may end before the longest step.
+                Err(error) if level < FEWEST => return Err(error),
+                Err(_) => break,
+            }
+        }
+        let short = over(length(STEP), levels[SHORT].1.clone());
+        Ok((split(settled(&levels)), Some(short)))
+    }
+
+    /// The part of a Cartesian gradient along each vibration.
+    fn by_modes(&self, gradient: &[f64]) -> Vec<f64> {
+        let along = |vector: &Vec<f64>| {
+            let terms = vector.iter().zip(gradient).zip(&self.root);
+            terms.map(|((v, g), root)| v * g / root).sum()
+        };
+        self.all.vectors.iter().map(along).collect()
     }
 
     /// Fill in the modes `loose` from the derivatives `along` each direction that they
@@ -323,18 +349,18 @@ impl LooseModes {
         self.pull = pull.clone();
         // Third derivative along a direction, and the fourth with the modes across
         // it relaxed.
-        let mut relaxed = |direction: &[(usize, f64)]| -> Result<[f64; 2], SiError> {
+        let mut relaxed = |direction: &[(usize, f64)]| -> Result<([f64; 2], Vec<f64>), SiError> {
             let (second, own) = along(direction)?;
             let across: f64 = (0..values.len())
                 .filter(|&l| direction.iter().all(|(k, _)| *k != l))
                 .map(|l| second[l].powi(2) / values[l])
                 .sum();
             let cubic = direction.iter().map(|(k, part)| part * second[*k]).sum();
-            Ok([cubic, own - 3.0 * across])
+            Ok(([cubic, own - 3.0 * across], second))
         };
         for &k in loose {
             let Some(partner) = modes.partner(k) else {
-                let [cubic, quartic] = relaxed(&[(k, 1.0)])?;
+                let ([cubic, quartic], second) = relaxed(&[(k, 1.0)])?;
                 self.modes.push(Mode {
                     at: [Some(k), None],
                     curvature: values[k],
@@ -343,6 +369,7 @@ impl LooseModes {
                     taken: taken(k),
                     plane: None,
                     volume: volumes[k].clone(),
+                    second,
                 });
                 continue;
             };
@@ -351,16 +378,16 @@ impl LooseModes {
                 continue;
             }
             let mut at = |angle: f64| relaxed(&[(k, angle.cos()), (other, angle.sin())]);
-            let [first, quartic] = at(0.0)?;
+            let ([first, quartic], own) = at(0.0)?;
             let (cubic, quartic, ripple, start) = match partner.fold {
                 3 => {
-                    let [second, across] = at(0.5 * PI)?;
+                    let ([second, across], _) = at(0.5 * PI)?;
                     // `cos 3φ` and `sin 3φ` are 0 and -1 there.
                     let start = (-second).atan2(first) / 3.0;
                     (first.hypot(second), 0.5 * (quartic + across), 0.0, start)
                 }
                 4 => {
-                    let ([_, between], [_, diagonal]) = (at(PI / 8.0)?, at(PI / 4.0)?);
+                    let (([_, between], _), ([_, diagonal], _)) = (at(PI / 8.0)?, at(PI / 4.0)?);
                     let mean = 0.5 * (quartic + diagonal);
                     let (cos, sin) = (quartic - mean, between - mean);
                     (0.0, mean, cos.hypot(sin), sin.atan2(cos) / 4.0)
@@ -374,11 +401,13 @@ impl LooseModes {
                 quartic,
                 taken: 0.0,
                 plane: Some(Plane {
+                    fold: partner.fold,
                     ripple,
                     start,
                     volume: volumes[other].clone(),
                 }),
                 volume: volumes[k].clone(),
+                second: own,
             });
         }
         Ok(self)
@@ -426,6 +455,19 @@ impl LooseModes {
     /// Such a rate is far below the crossover, where the zero-point part of a mode
     /// that is mostly quartic is the larger one. It is in here.
     pub fn size_beside(&self, beta: f64, slope: &[f64], drop: Option<f64>) -> Result<f64, SiError> {
+        self.size_beside_with(beta, slope, drop, &mut |mode| {
+            finite(mode.quantum_shift(beta))
+        })
+    }
+
+    /// The same with the size that `of_mode` gives each mode.
+    fn size_beside_with(
+        &self,
+        beta: f64,
+        slope: &[f64],
+        drop: Option<f64>,
+        of_mode: &mut dyn FnMut(&Mode) -> Result<f64, SiError>,
+    ) -> Result<f64, SiError> {
         let Beside {
             moves,
             whole,
@@ -441,10 +483,14 @@ impl LooseModes {
             .map(|drop| (ratio - 1.0).powi(2) / (ratio * drop) * self.quartic_scale());
         let mut sum = 0.0;
         for (mode, share) in self.modes.iter().zip(shares) {
+            // The size of the integrated mode itself can be without a bound.
+            if share < ALONG_THE_INTEGRAL {
+                continue;
+            }
             let taken = share * mode.taken;
             let left = on_path.map_or(left, |path| left.max(path.min(taken)));
             let of_path = self.of_path(left, taken, beta)?;
-            sum += share * mode.quantum_shift(beta).abs() + of_path * mode.classical(beta);
+            sum += share * of_mode(mode)?.abs() + of_path * mode.classical(beta);
         }
         finite(sum)
     }
@@ -1106,11 +1152,13 @@ mod tests {
                 quartic,
                 taken: 0.0,
                 plane: pair.then(|| super::Plane {
+                    fold: 5,
                     ripple: ripple * quartic,
                     start: 0.0,
                     volume: Volume(Vec::new()),
                 }),
                 volume: Volume(Vec::new()),
+                second: Vec::new(),
             };
             let found = mode.quantum_shift(beta);
             assert!(
@@ -1194,11 +1242,13 @@ mod tests {
             quartic: 3e-9,
             taken: 0.0,
             plane: Some(super::Plane {
+                fold: 5,
                 ripple: 0.0,
                 start: 0.0,
                 volume: Volume(Vec::new()),
             }),
             volume: Volume(Vec::new()),
+            second: Vec::new(),
         };
         let beta = 900.0;
         let g = beta * mode.quartic / (24.0 * (beta * mode.curvature).powi(2));
@@ -1223,7 +1273,9 @@ mod tests {
             cubic: 0.0,
             quartic: 3e-9,
             taken: 0.0,
+            second: Vec::new(),
             plane: pair.then(|| super::Plane {
+                fold: 5,
                 ripple: 0.0,
                 start: 0.0,
                 volume: Volume(Vec::new()),
@@ -1267,6 +1319,7 @@ mod tests {
             taken: 0.0,
             plane: None,
             volume: Volume(Vec::new()),
+            second: Vec::new(),
         };
         let shift = mode.shift(1000.0);
         assert!(shift.is_finite() && shift.abs() < 1.0, "{shift}");
@@ -1401,6 +1454,7 @@ mod tests {
     fn a_molecule_that_is_turned_keeps_its_part_of_the_bar() {
         let motion = ExternalMotion::Molecule { linear: false };
         for positions in 3..=6 {
+            let mut measured = Vec::new();
             let sizes: Vec<[f64; 2]> = [0.0, 0.1, 0.26, 0.4, 0.5]
                 .iter()
                 .map(|&angle| {
@@ -1426,9 +1480,27 @@ mod tests {
                         .modes
                         .iter()
                         .any(|mode| mode.shift(own.beta_c).abs() > 1e-3));
-                    [0.7, 1.0].map(|ratio| own.size(ratio * own.beta_c).expect("a size"))
+                    let sizes =
+                        [0.7, 1.0].map(|ratio| own.size(ratio * own.beta_c).expect("a size"));
+                    // Beside an integral over the stiffest vibration, from the levels.
+                    let stiffest = (0..own.all.values.len())
+                        .max_by(|&i, &j| own.all.values[i].total_cmp(&own.all.values[j]))
+                        .expect("a vibration");
+                    let slope: Vec<f64> = (own.all.vectors[stiffest].iter().zip(&own.root))
+                        .map(|(v, root)| v * root)
+                        .collect();
+                    let beta = 1.5 * own.beta_c;
+                    let found = own.measured_beside(&mut pes, &system, beta, &slope, None);
+                    measured.push(found.ok().expect("a size"));
+                    sizes
                 })
                 .collect();
+            for size in &measured {
+                assert!(
+                    (size - measured[0]).abs() < 0.02 * measured[0],
+                    "{positions}: {measured:?}"
+                );
+            }
             for size in &sizes {
                 for (size, first) in size.iter().zip(&sizes[0]) {
                     assert!(
@@ -1451,11 +1523,13 @@ mod tests {
                 quartic: 3e-11,
                 taken: 0.0,
                 plane: Some(super::Plane {
+                    fold: 5,
                     ripple,
                     start: 0.3,
                     volume: Volume(vec![-0.004, 0.0, 0.0, 0.001]),
                 }),
                 volume: Volume(vec![0.002, 0.0, 0.0, 0.003]),
+                second: Vec::new(),
             };
             let beta = 900.0;
             let step = 0.05 / (beta * mode.curvature).sqrt();

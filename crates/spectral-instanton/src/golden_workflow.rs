@@ -44,6 +44,8 @@ mod unlisted_wells;
 pub(crate) mod valence;
 mod wide_bend;
 
+pub(crate) use noise::Signs;
+
 use std::fs;
 use std::path::Path;
 use std::time::Instant;

@@ -1071,7 +1071,7 @@ impl Search<'_> {
                 row.status = UNDECIDED;
             }
             if let Some(first_order) = &mut row.anharmonic {
-                first_order.leave_out(FIRST_ORDER);
+                first_order.leave_out(FIRST_ORDER, best.formula == Formula::BendAveraged);
             }
         }
         row.further_hill = Some(summary);

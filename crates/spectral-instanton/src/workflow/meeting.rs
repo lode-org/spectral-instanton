@@ -39,7 +39,7 @@ pub(super) fn mark(rows: &mut [RateRecord]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::crossover::{tests::row, Formula, Recommendation};
     use super::super::tests::{measurement_row, proton, report_of};
     use super::super::{run_generic, Geometry, KbConvention, WorkflowCommand, WorkflowReport};
@@ -47,24 +47,31 @@ mod tests {
     use crate::{converged_1d_scattering, Pes, PesDeriv, SiError, KB_DEFAULT};
 
     /// `H exp(-q² - f)` of one hydrogen atom with `q = x / L`, and beyond the corner
-    /// at `q = a`, with `p = q - a`, `f = c p² / (1 + p²)`.
+    /// at `q = a`, with `p = q - a`, `f = c p² / (1 + p²)`, or `f = c p²` where it does
+    /// not level off.
     #[derive(Clone, Copy)]
-    struct Cornered {
-        height: f64,
-        width: f64,
-        strength: f64,
-        corner: f64,
-        kelvin: f64,
+    pub(in super::super) struct Cornered {
+        pub height: f64,
+        pub width: f64,
+        pub strength: f64,
+        pub corner: f64,
+        pub kelvin: f64,
+        pub levels_off: bool,
+        /// The surface has no numbers from this `q` on.
+        pub ends: f64,
     }
 
     /// Two orbits meet on both. The first has its rate from the orbit of the row, and
-    /// the second from those next to the crossover.
+    /// the second from those next to the crossover. At 158.9127 K the two of the first
+    /// lie so close together that the orbit has no plain rate.
     const FAR: Cornered = Cornered {
         height: 0.007_699_497_045_925_516,
         width: 0.689_867_941_831_534_9,
         strength: 24.948_031_727_976_13,
         corner: 0.871_022_844_429_080_4,
-        kelvin: 158.912_735_220_903_44,
+        kelvin: 158.920_680_857_664_48,
+        levels_off: true,
+        ends: f64::INFINITY,
     };
     const NEAR: Cornered = Cornered {
         height: 0.015_236_754_001_381_704,
@@ -72,6 +79,8 @@ mod tests {
         strength: 1.061_507_830_074_788,
         corner: 0.443_463_282_337_821_1,
         kelvin: 315_775.024_804_07 / 826.539_695_035_250_8,
+        levels_off: true,
+        ends: f64::INFINITY,
     };
     /// Only an orbit next to that of the row is close enough to another one.
     const BESIDE: Cornered = Cornered {
@@ -80,6 +89,8 @@ mod tests {
         strength: 1.431_399_780_819_544_4,
         corner: 0.699_579_878_860_01,
         kelvin: 315_775.024_804_07 / 1_475.554_332_866_326_8,
+        levels_off: true,
+        ends: f64::INFINITY,
     };
     /// The orbit is close enough to another one for the bar and not for the rate.
     const SMALL: Cornered = Cornered {
@@ -88,19 +99,25 @@ mod tests {
         strength: 23.544_226_930_354_423,
         corner: 0.759_822_720_004_796_2,
         kelvin: 315_775.024_804_07 / 830.695_031_542_286_8,
+        levels_off: true,
+        ends: f64::INFINITY,
     };
     const MASS: f64 = 1.008 * 1_822.888_486;
 
     impl Cornered {
         fn at(&self, x: f64) -> [f64; 3] {
             let q = x / self.width;
+            if q >= self.ends {
+                return [f64::NAN; 3];
+            }
             let p = (q - self.corner).max(0.0);
-            let s = 1.0 + p * p;
+            let level = f64::from(u8::from(self.levels_off));
+            let s = 1.0 + level * p * p;
             let bent = f64::from(u8::from(q > self.corner)) * self.strength;
             let [f, f1, f2] = [
                 p * p / s,
                 2.0 * p / (s * s),
-                (2.0 - 6.0 * p * p) / s.powi(3),
+                (2.0 - 6.0 * level * p * p) / s.powi(3),
             ]
             .map(|part| bent * part);
             let slope = 2.0 * q + f1;
@@ -112,7 +129,7 @@ mod tests {
             ]
         }
 
-        fn run(&self, uniform: bool) -> WorkflowReport {
+        pub fn run(&self, uniform: bool) -> WorkflowReport {
             let geometry = Geometry {
                 symbols: vec!["H".to_string()],
                 coordinates_bohr: vec![0.0],
@@ -139,7 +156,7 @@ mod tests {
             report
         }
 
-        fn exact(&self) -> f64 {
+        pub fn exact(&self) -> f64 {
             let beta = 1.0 / (KB_DEFAULT * self.kelvin);
             let value = |x: f64| self.at(x)[0];
             converged_1d_scattering(&value, MASS, beta, 0.0, 0.0, self.height, 8.0)

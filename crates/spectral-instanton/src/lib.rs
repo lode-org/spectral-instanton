@@ -310,6 +310,7 @@ pub use potlibc::{PotlibcConfig, PotlibcStatesConfig, SurfaceCharge};
 pub mod workflow;
 pub mod any_coupling_workflow;
 pub mod golden_workflow;
+mod bend_average;
 mod fast_modes;
 mod degenerate_pair;
 mod loose_modes;

@@ -24,7 +24,7 @@ x(\tau) = \sum_{k=0}^{K-1} c_k \cos\!\left(\frac{2\pi k \tau}{\beta}\right).
 
 Every integral below covers the full period =β=. Reflection reconstructs the second half of a retracing orbit.
 
-The coefficients solve the Galerkin projection of =M ẍ = ∇V(x)=. Oversampling the nonlinear term on a Clenshaw--Curtis grid reduces aliasing of its projection. Newton's method solves for the coefficients; the number of cosines doubles until the action stops changing within the orbit's share of the tolerance. Where the curvature along the path has a corner, as on a surface made of splines, the integral of the force is worse than the cosines. The command compares it with the integral on every second point, which takes no call of the surface. Where the two differ by enough to matter, it takes the forces at two and four times the points on the same path and corrects the orbit for the difference. Colder temperatures are reached by continuation in =β= from an orbit just below the crossover,
+The coefficients solve the Galerkin projection of =M ẍ = ∇V(x)=. Oversampling the nonlinear term on a Clenshaw--Curtis grid reduces aliasing of its projection. Newton's method solves for the coefficients; the number of cosines doubles until the action stops changing within the orbit's share of the tolerance. Where the curvature along the path has a corner, as on a surface made of splines, the integral of the force is worse than the cosines. The command compares it with the integral on every second point, which takes no call of the surface. Where the two differ by enough to matter, it takes the forces at two, four and up to sixteen times the points on the same path, until what is left does not matter, and corrects the orbit for the difference. Next to a turning point the corrected orbit passes the corner at another time, so the forces between the points are taken again on its path, at most twice. Past a corner the path also has more of the higher cosines than the search sees. The forces at hand give them, and the orbit is corrected for them with twice the cosines. Colder temperatures are reached by continuation in =β= from an orbit just below the crossover,
 
 \[
 \beta_c = \frac{2\pi}{\omega_b},
@@ -274,7 +274,7 @@ $\kappa_G$ comes from the same solver as every other rate of the command. The tw
 The condition for bent stationary points, $9\gamma^2 \ge 16\kappa\lambda$, and the plane integral of the quartic form are those of the soft-doublet section of [[https://arxiv.org/abs/2612.20344][arXiv:2612.20344]].
 
 * A single soft direction across the orbit
-The rate of an orbit is Gaussian in every fluctuation. Where one direction across the path is soft, the ring moves far along it and the action there is no parabola. The =rate= command then integrates over this direction. It is the softest one that does not move the ring along its own path, and it has no partner of equal curvature, which would make it a bend.
+The rate of an orbit is Gaussian in every fluctuation. Where one direction across the path is soft, the ring moves far along it and the action there is no parabola. A wall beside a stiffer direction does the same. The =rate= command then integrates over this direction. It is the softest one that does not move the ring along its own path, and it has no partner of equal curvature, which would make it a bend.
 
 Rings are held at places $z$ along the direction with every other motion relaxed. Each gives the rise of the action $\Delta S(z)$ and the determinant $D(z)$ of the other motions. One integral over $z$ is not enough, because a soft direction still has fluctuations along the path when the orbit is long. So the direction becomes a particle that moves in imaginary time on the beads of the ring. With $\lambda$ the eigenvalue of the direction, $a_j$ its amplitude at bead $j$ and $h$ the time step, its own equation gives the curvature that the particle feels there:
 
@@ -288,13 +288,15 @@ What $\Delta S(z)$ has beyond the parabola, and $\tfrac12 \ln D(z)$ without the 
 \Delta \ln\kappa = \ln \operatorname{Tr} \prod_j e^{-hT} e^{-hV_j} - \ln \operatorname{Tr} \prod_j e^{-hT} e^{-hV_{0,j}} .
 \]
 
-The first trace is taken on a grid and the second one is known. The grid goes on until the lowest wave has fallen by $e^{10}$, which under a steep wall is beyond the last place. Neither calls the surface. For a direction with the same amplitude at every bead they are the quantum partition functions of $V$ and $V_0$.
+The first trace is taken on a grid and the second one is known. The grid goes on until the lowest wave has fallen by $e^{10}$, which under a steep wall is beyond the last place. Each time step $h$ is divided into eight, because $V$ changes too fast there for one step a bead. Neither trace calls the surface. For a direction with the same amplitude at every bead they are the quantum partition functions of $V$ and $V_0$.
 
-The first two places on each side decide whether the integral is needed. For the integral, places are added until the integrand has fallen by $e^{10}$ on both sides and no two neighbours are far apart. A ring that is lost on the way is tried again at half the way. The integral needs a fall of at least $e^{5}$ where the way ends. It is made once more on three quarters of the beads, and the difference is an error in the bar.
+The first two places on each side decide whether the integral is needed. For the integral, places are added until the integrand has fallen by $e^{10}$ and $\Delta S$ has risen by at least $4\hbar$ on both sides, and no two neighbours are far apart. The second condition matters at a steep wall. The determinant alone ends the integrand there while the action is still low, and beyond the last place $V$ goes on as a parabola, which is lower than the wall. A ring that is lost on the way is tried again at half the way. The integral needs a fall of at least $e^{5}$ where the way ends. It is made once more on three quarters of the beads, and the difference is an error in the bar.
 
-*What the bar has.* The potential is assigned to the beads by one rule, the same at every bead. That is an approximation, and a quarter of the change goes into the bar for it. The potential of the determinant can be spread over the beads by the square of the amplitude or by its fourth power, and the difference is in the bar too.
+*What the bar has.* The potential is assigned to the beads by one rule, the same at every bead. That is an approximation, and a part of the change goes into the bar for it: a quarter where the change is 4 or more, and less in proportion below. It is a quarter at every size where the other soft vibrations have no size of their own in the bar. The potential of the determinant can be spread over the beads by the square of the amplitude or by its fourth power, and the difference is in the bar too.
 
 *What the motion does to the orbit.* A direction whose motion takes energy from the barrier makes the orbit give way. The uniform rate has this to second order. The plain rate and the integral do not, so with =uniform = false= its size is in the bar and not in the rate.
+
+*Two directions.* The next direction is taken into account where its eigenvalue is below twice that of the softest one. There is one integral, over the direction that needs it, and the two are taken as independent. The other one keeps its Gaussian factor.
 
 *Where there is no integral.* A direction that leads over a ridge to another orbit is left out, because its integral would hold part of the rate of that other orbit. The ridge shows when the action falls again by more than 0.05 behind its largest value. Every place is checked for that, also those that are added between two others.
 
@@ -347,6 +349,17 @@ At $E_0$ the wave does what no orbit shows. It is reflected by the potential bes
 \]
 
 and at least 0.45, goes into the bar. Adding $\ln\Phi$ to the rate does not make it better: in 78 of 187 rows of known models it is farther from the exact rate with it.
+
+* A saddle that can become straight
+Between the crossover and 1.22 times below it the rate can also be averaged over the bend. The straight molecule is found first. The bend is then held at each amplitude $r$ from there outwards, every other coordinate relaxes, and
+
+\[
+\kappa = \frac{1}{Z}\int_0^\infty r\,J(r)\, e^{-\beta V(r)}\, \kappa(r) \prod_i \frac{1}{\omega_i(r)}\, dr .
+\]
+
+$J$ is the volume of the rotations over $r$, $\omega_i(r)$ are the vibrations with the bend held, and $Z$ is the same product for the harmonic saddle. $\kappa(r)$ is the uniform rate of the barrier that is left at this bend, with its fourth-order part and with how the other modes stiffen along it. The bend is quantum: $V - \ln\kappa/\beta$ is smeared with the width of its free fluctuations, by the variational effective potential of Feynman and Kleinert.
+
+No orbit is needed, so nothing diverges where one straightens. A path along the bend that ends early counts its whole length once more at the last weight. Where this is more than 0.3 of the integral the average is refused. It is refused too where the energy falls again along the bend, because the integral then has no end.
 
 * A rate integrated over an internal rotation
 In OH + CH4 the hydroxyl turns against the methyl group about the C--O axis. On the surface of Li and Guo the action of the orbit changes by less than $0.03\,\hbar$ over the whole turn between 300 and 60 K. The turn is then almost free, no orbit has a Gaussian neighbourhood in it, and the harmonic =κ= is too large by a factor of 3.4 to 4.3. This is so at every temperature, also where the orbit is stable.

@@ -1,8 +1,9 @@
-//! What one soft direction across the orbit changes in `ln κ` when its motion is
+//! What the softest direction across the orbit changes in `ln κ` when its motion is
 //! not harmonic.
 //!
 //! The rate of an orbit has every fluctuation Gaussian. Where a direction across the
-//! path is soft, the ring moves far along it and the action there is no parabola.
+//! path is soft or has a steep wall, the action along it is no parabola where the ring
+//! moves. The stiffness alone does not show that, so every direction is looked at.
 //! The rings are held at places along that direction with every other motion relaxed,
 //! as for a bend, and give three things: the action, the determinant of the other
 //! motions and the shape of the direction along the path.
@@ -13,6 +14,9 @@
 //! anharmonic part of the action and the determinant of the other motions are the
 //! same at every bead. The change is the logarithm of the trace of the ordered
 //! product over that of the harmonic particle. It takes no call of the surface.
+//!
+//! The places are at distances along a straight line. Where the motion goes round a circle
+//! the line ends after a quarter turn, so there is no integral for it.
 //!
 //! A pair of equal modes is a bend and has its own integral.
 
@@ -26,17 +30,13 @@ use crate::forcegate::WRONG_STATE;
 use crate::held_action::{self, Slopes, MISFIT};
 use crate::linalg;
 use crate::pes::Pes;
-use crate::spectral::ExternalMotion;
+use crate::spectral::{best_rotation, eckart_basis, ExternalMotion};
 use crate::step_error::Orbit;
 use crate::uniform_rate::crossover_beta_of;
 use crate::ColdSystem;
 
 use std::f64::consts::PI;
 
-/// Eigenvalue of the direction over that of the softest vibration of the saddle
-/// below which it is looked at. Above it the change was at most 0.2 on the models
-/// with an exact rate, and the look costs as much as the rate.
-pub(crate) const SOFT: f64 = 0.3;
 /// Change of `ln κ`, or part of it, above which the direction is integrated.
 const LARGE: f64 = 0.25;
 /// Harmonic action of the first place on either side.
@@ -55,6 +55,9 @@ const FIRST_GAP: f64 = 1.5;
 /// Fall where the integral ends, and the least at which it may.
 const END: f64 = 10.0;
 const LEAST_END: f64 = 5.0;
+/// The least that the action itself has risen there. Beside a steep wall the integrand
+/// falls by its determinant while the particle still moves on beyond the place.
+const RISE: f64 = 4.0;
 /// Most places that are put between two of them at a time.
 const MIDDLES: usize = 6;
 /// Most places on one side.
@@ -78,18 +81,34 @@ const BEADS: usize = 16;
 const COARSE: f64 = 0.75;
 /// Hessians of the whole ring that an integral may take.
 const HESSIANS: usize = 400;
+/// Share of the motion of two modes in one direction above which they are the same
+/// direction, once without and once with a node along the path.
+const SAME: f64 = 0.7;
+/// Eigenvalue of the next direction over that of the softest one below which it is looked
+/// at too where the softest one needs an integral. Where it needs none the next one is
+/// looked at whatever its stiffness, because nothing else sees a wall there.
+pub(crate) const CLOSE: f64 = 2.0;
 /// Parts of the way from one place to the next in the potential of the particle.
 const PARTS: usize = 6;
+/// Angle from the direction by which the way of the ring may turn. The distance along the
+/// direction grows with the way up to a quarter turn and has its largest value there.
+const TURN: f64 = 75.0 * PI / 180.0;
 /// Points of the grid that the particle moves on.
 const GRID: usize = 121;
 /// Fall of the logarithm of the lowest wave at the end of the grid.
 const DECAY: f64 = 10.0;
+/// Times that the step of the particle over one bead is halved. With one step a bead the
+/// change was off by up to 1.3 under a wall of 1 hartree/bohr⁴.
+const HALVINGS: usize = 3;
 
-/// A direction softer than [`SOFT`] or not, and what it changes.
+/// The softest direction and what it changes.
 #[derive(Clone, Debug)]
 pub(crate) struct Along {
     /// Eigenvalue over that of the softest vibration of the saddle.
     pub ratio: f64,
+    /// The same for the next motion that goes across the path in another direction.
+    /// `None` where none of the softest modes is one.
+    pub second: Option<f64>,
     /// `β/β_c`.
     pub over: f64,
     /// Change of `ln κ`, also where it is only an estimate.
@@ -104,17 +123,89 @@ pub(crate) struct Along {
     pub refusal: Option<String>,
     /// Another orbit lies behind a ridge beside this one. The change does not have it.
     pub ridge: bool,
+    /// The motion turns like an internal rotation, so `shift` is only the largest change
+    /// that the rest of the full turn can make.
+    pub turns: bool,
+    /// The directions beside the one of `shift` that were looked at.
+    pub beside: Option<Beside>,
+    /// `shift` belongs to the direction of `second` and [`Self::beside`] to the softer ones.
+    pub of_next: bool,
+    /// Gradient at the saddle of the coordinate that the integral is over, Cartesian.
+    pub gradient: Option<Vec<f64>>,
+}
+
+/// Mean over the beads.
+fn mean_bead(ring: &[f64], d: usize) -> Vec<f64> {
+    let share = d as f64 / ring.len() as f64;
+    (0..d)
+        .map(|i| share * ring.iter().skip(i).step_by(d).sum::<f64>())
+        .collect()
+}
+
+/// What the places say of the directions beside the one of [`Along`], together.
+#[derive(Clone, Debug)]
+pub(crate) struct Beside {
+    pub count: usize,
+    /// Change of `ln κ` by all of them.
+    pub shift: Option<f64>,
+    /// Sum of the sizes of their changes.
+    pub size: Option<f64>,
+    /// Why the look at the last one did not end.
+    pub refusal: Option<String>,
+    /// Sum of their [`Along::energies`]. Zero without `size`.
+    pub energies: f64,
+    pub ridge: bool,
+    pub turns: bool,
+    /// Both directions need an integral, and there is one for a single direction.
+    pub both: bool,
+}
+
+impl Along {
+    fn needs_integral(&self) -> bool {
+        self.integrated || self.shift.is_some_and(Change::is_large)
+    }
+
+    /// Whether the places leave nothing open that the ones along another direction could add to.
+    fn is_known(&self) -> bool {
+        self.shift.is_some() && !self.ridge
+    }
+}
+
+impl Beside {
+    /// `None` without a direction.
+    fn of(looked: &[Along], both: bool) -> Option<Self> {
+        let sum = |part: fn(Change) -> f64| -> Option<f64> {
+            looked.iter().map(|one| one.shift.map(part)).sum()
+        };
+        let size = sum(Change::size);
+        let energies = looked.iter().map(|one| one.energies).sum();
+        (!looked.is_empty()).then(|| Self {
+            count: looked.len(),
+            shift: sum(|shift| shift.whole),
+            size,
+            energies: size.map_or(0.0, |_| energies),
+            refusal: looked.iter().find_map(|one| one.refusal.clone()),
+            ridge: looked.iter().any(|one| one.ridge),
+            turns: looked.iter().any(|one| one.turns),
+            both,
+        })
+    }
 }
 
 /// What is taken of the softest direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Look {
     Ratio,
-    /// The ratio for an orbit whose own rate was refused. Without one the row cannot be
-    /// `ok`, so that is an error.
-    RatioOfRefused,
     /// Also places along it, and the integral where that is needed.
     Places,
+}
+
+/// Whose orbit it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Own {
+    Rated,
+    /// Its own rate was refused. More than one motion can be unstable there.
+    Refused,
 }
 
 /// What the direction changes in `ln κ`.
@@ -172,6 +263,39 @@ impl Place {
         self.action - self.prefactor
     }
 
+    /// How far the way has turned from the direction, and the radius of its circle. A way
+    /// to one side that is a chord of `moved` has gone `r` along the direction.
+    fn turn(&self) -> (f64, f64) {
+        let chord = dot(&self.moved, &self.moved).sqrt();
+        if chord <= self.r {
+            return (0.0, f64::INFINITY);
+        }
+        let half = (self.r / chord).acos();
+        (2.0 * half, chord / (2.0 * half.sin()))
+    }
+
+    /// Growth of the prefactor over what a turn on a circle gives it. The ring is free along
+    /// the circle, and the part of that across the direction has no curvature after a quarter
+    /// turn. A valley that bends as much has nothing of this.
+    fn growth_of_a_turn(&self) -> f64 {
+        self.prefactor / -self.turn().0.cos().abs().ln()
+    }
+
+    /// Whether the way has turned by `least` on a circle.
+    fn is_turned(&self, least: f64) -> bool {
+        self.turn().0 > least && self.growth_of_a_turn() > 0.1
+    }
+
+    /// Where a way on this circle has turned by [`TURN`].
+    fn end_of_turn(&self) -> f64 {
+        self.turn().1 * TURN.sin()
+    }
+
+    /// Whether the particle gets no further.
+    fn is_end(&self) -> bool {
+        self.fall() >= END && self.action >= RISE
+    }
+
     fn slope_of_z(&self) -> f64 {
         if self.z < 0.0 {
             -self.slope
@@ -182,7 +306,7 @@ impl Place {
 }
 
 /// The cubic with these values and slopes at the ends of a step, at the part `t` of it.
-fn cubic(from: (f64, f64), to: (f64, f64), wide: f64, t: f64) -> f64 {
+pub(crate) fn cubic(from: (f64, f64), to: (f64, f64), wide: f64, t: f64) -> f64 {
     let rest = 1.0 - t;
     let ends = from.0 * (1.0 + 2.0 * t) * rest * rest + to.0 * (3.0 - 2.0 * t) * t * t;
     ends + wide * (from.1 * t * rest * rest - to.1 * t * t * rest)
@@ -226,8 +350,7 @@ fn by_slopes(places: &[&Place]) -> Result<Vec<Place>, SiError> {
     Ok((places.iter())
         .map(|place| Place {
             action: slopes.work(place.z) - orbit,
-            moved: Vec::new(),
-            ..**place
+            ..(*place).clone()
         })
         .collect())
 }
@@ -292,13 +415,13 @@ impl Shape {
     }
 
     /// Eigenvalues and vectors of the full ring with these curvatures on one half.
-    fn ring(&self, curvatures: &[f64]) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    fn ring(curvatures: &[f64], step: f64) -> Result<(Vec<f64>, Vec<f64>), SiError> {
         let n = curvatures.len();
         let beads = 2 * n;
         let mut matrix = vec![0.0; beads * beads];
         for i in 0..beads {
             let k = curvatures[i.min(beads - 1 - i)];
-            matrix[i * beads + i] = 2.0 + self.step.powi(2) * k;
+            matrix[i * beads + i] = 2.0 + step.powi(2) * k;
             let next = (i + 1) % beads;
             matrix[i * beads + next] = -1.0;
             matrix[next * beads + i] = -1.0;
@@ -309,7 +432,7 @@ impl Shape {
     /// `½ ln|det A| + ½ ln|wᵀA⁻¹w|` of the ring with `curvatures` and the direction
     /// `w`: what the determinant with the direction held has of the particle itself.
     fn held(&self, curvatures: &[f64]) -> Result<Option<f64>, SiError> {
-        let (values, vectors) = self.ring(curvatures)?;
+        let (values, vectors) = Self::ring(curvatures, self.step)?;
         let beads = values.len();
         let (mut logarithm, mut sign, mut inverse) = (0.0, 1.0, 0.0);
         for (k, value) in values.iter().enumerate() {
@@ -410,7 +533,11 @@ impl Shape {
         }
         let beside = Potential::new(at[kept.clone()].to_vec(), rest.clone())?;
         let rest = Potential::new(near[kept].to_vec(), rest)?;
-        let (harmonic, _) = self.ring(&curvatures)?;
+        let parts = 1 << HALVINGS;
+        let fine: Vec<f64> = (curvatures.iter())
+            .flat_map(|k| std::iter::repeat_n(*k, parts))
+            .collect();
+        let (harmonic, _) = Self::ring(&fine, self.step / parts as f64)?;
         if harmonic.iter().any(|value| !(*value > 0.0)) {
             return Ok(None);
         }
@@ -445,15 +572,20 @@ impl Shape {
         let potential = |x: f64| potential.iter().map(|part| part.at(x)).sum::<f64>();
         let top = 30.0 / beta + 3.0 * stiffest.sqrt();
         let height = |x: f64| 0.5 * softest * x * x + potential(x).min(potential(-x));
-        // Under a steep wall the potential is high long before the wave has died out.
-        let (mut end, mut decay) = (0.0, 0.0);
-        for i in 1..=60 {
+        // Under a steep wall the potential is high long before the wave has died out. One that
+        // leads down has no such place, and going on would only make the grid coarser.
+        let (mut end, mut decay, mut last) = (0.0, 0.0, f64::INFINITY);
+        for i in 1..=2000 {
             end = 0.1 * f64::from(i) * range;
-            decay += 0.1 * range * (2.0 * height(end).max(0.0)).sqrt();
-            if i >= 10 && height(end) >= top && decay >= DECAY {
+            let here = height(end);
+            decay += 0.1 * range * (2.0 * here.max(0.0)).sqrt();
+            let falls = i >= 60 && here < 0.0 && here < last;
+            if falls || (i >= 10 && here >= top && decay >= DECAY) {
                 break;
             }
+            last = here;
         }
+        let step = self.step / f64::from(1 << HALVINGS);
         let spacing = 2.0 * end / (GRID - 1) as f64;
         let grid: Vec<f64> = (0..GRID).map(|i| -end + spacing * i as f64).collect();
         let mut kinetic = vec![0.0; GRID * GRID];
@@ -471,7 +603,7 @@ impl Shape {
         let mut free = vec![0.0; GRID * GRID];
         for i in 0..GRID {
             for (k, value) in values.iter().enumerate() {
-                let left = vectors[i * GRID + k] * (-self.step * value).exp();
+                let left = vectors[i * GRID + k] * (-step * value).exp();
                 for j in 0..GRID {
                     free[i * GRID + j] += left * vectors[j * GRID + k];
                 }
@@ -486,20 +618,15 @@ impl Shape {
         let mut logarithm = 0.0;
         for k in curvatures {
             let weight: Vec<f64> = (grid.iter().zip(&bent))
-                .map(|(x, bent)| (-0.5 * self.step * (0.5 * k * x * x + bent)).exp())
+                .map(|(x, bent)| (-0.5 * step * (0.5 * k * x * x + bent)).exp())
                 .collect();
-            let mut next = vec![0.0; GRID * GRID];
-            for (row, out) in half.chunks_exact(GRID).zip(next.chunks_exact_mut(GRID)) {
-                for ((value, w), free) in row.iter().zip(&weight).zip(free.chunks_exact(GRID)) {
-                    let value = value * w;
-                    for (out, free) in out.iter_mut().zip(free) {
-                        *out += value * free;
-                    }
-                }
-                for (out, w) in out.iter_mut().zip(&weight) {
-                    *out *= w;
-                }
+            let mut bead: Vec<f64> = (free.iter().enumerate())
+                .map(|(at, free)| weight[at / GRID] * free * weight[at % GRID])
+                .collect();
+            for _ in 0..HALVINGS {
+                bead = product(&bead, &bead);
             }
+            let mut next = product(&half, &bead);
             let largest = next.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
             next.iter_mut().for_each(|v| *v /= largest);
             logarithm += largest.ln();
@@ -507,6 +634,19 @@ impl Shape {
         }
         Ok(2.0 * logarithm + dot(&half, &half).ln())
     }
+}
+
+/// Product of two matrices on the grid of the particle.
+fn product(left: &[f64], right: &[f64]) -> Vec<f64> {
+    let mut product = vec![0.0; GRID * GRID];
+    for (row, out) in left.chunks_exact(GRID).zip(product.chunks_exact_mut(GRID)) {
+        for (value, right) in row.iter().zip(right.chunks_exact(GRID)) {
+            for (out, right) in out.iter_mut().zip(right) {
+                *out += value * right;
+            }
+        }
+    }
+    product
 }
 
 /// A part of the potential between the places, which goes on beyond the last ones with
@@ -565,6 +705,8 @@ enum Halt {
     Done,
     /// The action goes over a ridge, behind which another orbit lies.
     Ridge,
+    /// The way has turned by [`TURN`], as in an internal rotation.
+    Turned,
     Lost(String),
 }
 
@@ -597,7 +739,13 @@ impl Way {
         } else {
             wide
         };
-        last.r + step.clamp(0.2 * wide, 2.0 * wide)
+        let next = last.r + step.clamp(0.2 * wide, 2.0 * wide);
+        let on_circle = (0.7..1.3).contains(&last.growth_of_a_turn());
+        if on_circle && (0.3 * TURN..0.95 * TURN).contains(&last.turn().0) {
+            next.min(last.end_of_turn())
+        } else {
+            next
+        }
     }
 
     /// How many places lead up to the top of a ridge, where the action falls behind one.
@@ -739,16 +887,28 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
             match self.place(&mut side, at, guess.take()) {
                 Ok(place) => {
                     let way = &mut self.ways[way];
+                    if place.is_turned(1.02 * TURN) {
+                        way.losses += 1;
+                        at = place.end_of_turn().min(from + 0.9 * (at - from));
+                        if way.losses > LOSSES || at < 1.02 * from {
+                            way.end = Some(Halt::Turned);
+                            return Ok(());
+                        }
+                        continue;
+                    }
                     way.before = start;
                     way.side = side;
+                    let turned = place.is_turned(0.95 * TURN);
                     way.places.push(place);
                     let last = way.places.len() - 1;
                     way.places[last].open =
                         last > 0 && way.step_before(last) > WIDE * way.step_before(last - 1);
                     if way.up_to_the_ridge().is_some() {
                         way.end = Some(Halt::Ridge);
-                    } else if way.last().1 >= END {
+                    } else if way.places[last].is_end() {
                         way.end = Some(Halt::Done);
+                    } else if turned {
+                        way.end = Some(Halt::Turned);
                     }
                     return Ok(());
                 }
@@ -773,6 +933,20 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
         }
     }
 
+    /// A second place on a way that turns before the first one is far.
+    fn fill(&mut self, way: usize) -> Result<(), SiError> {
+        let own = &self.ways[way];
+        if let (Some(Halt::Turned), [only]) = (&own.end, own.places.as_slice()) {
+            let (mut side, middle) = (own.before.clone(), 0.5 * only.r);
+            match self.place(&mut side, middle, None) {
+                Ok(place) => self.ways[way].places.insert(0, place),
+                Err(Stop::Error(error)) => return Err(error),
+                Err(Stop::Lost { .. }) => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Places between two of them while the integrand falls too far from one to the
     /// next or the action between them is a guess. Those that are not needed behind the
     /// end only bend the potential.
@@ -795,13 +969,27 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
             let middle = 0.5 * (from + places[i].r);
             match self.place(&mut before.clone(), middle, None) {
                 Ok(mut place) => {
-                    let way = &mut self.ways[way];
-                    let agrees = (place.action - way.curve(i, 0.5)).abs() <= AGREES;
-                    place.open = way.places[i].open && !agrees;
-                    way.places[i].open = place.open;
-                    way.places.insert(i, place);
-                    if way.up_to_the_ridge().is_some() {
-                        way.end = Some(Halt::Ridge);
+                    let own = &mut self.ways[way];
+                    if place.is_turned(1.02 * TURN) {
+                        // The places from here on have left the circle.
+                        own.places.truncate(i);
+                        own.side = before.clone();
+                        own.end = None;
+                        own.losses += 1;
+                        let last = place.end_of_turn();
+                        if own.losses > LOSSES || last <= 1.02 * from {
+                            own.end = Some(Halt::Turned);
+                        } else {
+                            self.go(way, last, None)?;
+                        }
+                        continue;
+                    }
+                    let agrees = (place.action - own.curve(i, 0.5)).abs() <= AGREES;
+                    place.open = own.places[i].open && !agrees;
+                    own.places[i].open = place.open;
+                    own.places.insert(i, place);
+                    if own.up_to_the_ridge().is_some() {
+                        own.end = Some(Halt::Ridge);
                         return Ok(());
                     }
                 }
@@ -810,7 +998,7 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
             }
         }
         let places = &mut self.ways[way].places;
-        if let Some(end) = places.iter().position(|place| place.fall() >= END) {
+        if let Some(end) = places.iter().position(Place::is_end) {
             places.truncate(end + 1);
         }
         Ok(())
@@ -846,11 +1034,66 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
         }
     }
 
+    /// The largest change that a direction which turns too far can have, from all `places`
+    /// in the order of `z` and with the orbit among them. The part up to
+    /// there is known. The rest of the full turn has at least nothing, and at most the
+    /// integrand of the last place, as long as the action does not fall there. `None`
+    /// where one side ends for another reason.
+    fn change_of_a_turn(&self, places: &[&Place]) -> Result<Option<Change>, SiError> {
+        let mut rest = 0.0;
+        for (way, last) in self.ways.iter().zip([places.last(), places.first()]) {
+            match (&way.end, last.filter(|_| !way.places.is_empty())) {
+                (Some(Halt::Done), _) => {}
+                (Some(Halt::Turned), Some(last)) => {
+                    let (turn, radius) = last.turn();
+                    rest += (-last.fall()).exp() * turn.cos() * (PI - turn) * radius;
+                }
+                _ => return Ok(None),
+            }
+        }
+        if places.len() < 4 {
+            return Ok(None);
+        }
+        let known: f64 = (between(places)?.windows(2))
+            .map(|pair| {
+                let ends = (-pair[0].fall()).exp() + (-pair[1].fall()).exp();
+                0.5 * (pair[1].z - pair[0].z) * ends
+            })
+            .sum();
+        let harmonic = (2.0 * PI / self.bent.curvature).sqrt();
+        let ends = [known, known + rest].map(|integral| (integral / harmonic).ln());
+        let farthest = if ends[0].abs() > ends[1].abs() {
+            ends[0]
+        } else {
+            ends[1]
+        };
+        Ok(farthest.is_finite().then_some(Change {
+            whole: farthest,
+            action: farthest,
+            spread: 0.0,
+        }))
+    }
+
+    fn has_turned(&self) -> bool {
+        (self.ways.iter())
+            .any(|way| matches!(way.end, Some(Halt::Turned)) && way.last().1 < LEAST_END)
+    }
+
     /// What the bar needs where `shift` is not the one that the slopes of the action give.
-    fn energies(&self, shift: Change, beta: f64, from_saddle: f64) -> Result<f64, SiError> {
+    fn energies(
+        &self,
+        (shift, turns): (Change, bool),
+        beta: f64,
+        from_saddle: f64,
+    ) -> Result<f64, SiError> {
         let orbit = Place::orbit();
         let other = by_slopes(&self.kept(&orbit, false))?;
-        let other = self.change_of(&other.iter().collect::<Vec<_>>(), false)?;
+        let other: Vec<&Place> = other.iter().collect();
+        let other = if turns {
+            self.change_of_a_turn(&other)?
+        } else {
+            self.change_of(&other, false)?
+        };
         let other = other.ok_or_else(|| {
             SiError::runtime("the slopes of the action along the direction give no change")
         })?;
@@ -891,40 +1134,67 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
             Some(Halt::Lost(reason)) if short(way) => Some(format!(
                 "the ring ends before the integrand has fallen far enough: {reason}"
             )),
+            Some(Halt::Turned) if short(way) => Some(
+                "the motion turns away from the direction, as in an internal rotation. \
+                 [internal_rotation] integrates over a rotation where it is named"
+                    .to_string(),
+            ),
             _ => None,
         })
     }
 }
 
+/// Whether two modes move the beads in the same direction. The second can still have
+/// a node along the path. Where one of them rests the other has no say.
+fn is_same_direction(a: &[f64], b: &[f64], d: usize) -> bool {
+    let (mut shared, mut all) = (0.0, 0.0);
+    for (a, b) in a.chunks_exact(d).zip(b.chunks_exact(d)) {
+        shared += dot(a, b).abs();
+        all += (dot(a, a) * dot(b, b)).sqrt();
+    }
+    shared > SAME * all
+}
+
+/// Eigenvalue and mode of a direction across the path of a ring.
+type Direction = (f64, Vec<f64>);
+
 /// Lowest even mode of the ring `y` beside the motion through the barrier that is no
-/// rigid motion, is not along the path and is no pair: its eigenvalue and vector. The
-/// ring can be unstable against it. With `needed` a ring without one is an error.
+/// rigid motion, is not along the path and is no pair, and after it the next ones in other
+/// directions, each with its eigenvalue. The ring can be unstable against the first. With
+/// `needed` a ring without one is an error.
 fn softest_across<P: Pes>(
     ring: &mut super::Ring<'_, P>,
     y: &[f64],
     needed: bool,
-) -> Result<Option<(f64, Vec<f64>)>, SiError> {
+) -> Result<Option<Vec<Direction>>, SiError> {
     let rigid = orthonormal(&ring.generators(y), ring.rigid)?;
     let blocks = ring.blocks(y)?;
     let sector = ring.sector(&blocks, -1.0, &rigid, ring.rigid);
     let (values, vectors) = softest(&sector, &sector.factor()?)?;
     let velocity = ring.velocity(y);
     let takes = |(i, value): &(usize, &f64)| *i > 0 || **value > 0.0;
-    for (i, value) in values.iter().enumerate().filter(takes) {
-        let mode: Vec<f64> = vectors
-            .iter()
-            .skip(i)
-            .step_by(values.len())
-            .copied()
-            .collect();
+    let column = |i: usize| -> Vec<f64> {
+        let entries = vectors.iter().skip(i).step_by(values.len());
+        entries.copied().collect()
+    };
+    let is_across = |mode: &[f64]| {
         let along: f64 = (mode.chunks_exact(ring.d).zip(velocity.chunks_exact(ring.d)))
             .map(|(mode, v)| dot(mode, v).powi(2) / dot(v, v).max(f64::MIN_POSITIVE))
             .sum();
-        if along > 0.5 {
-            continue;
-        }
+        along <= 0.5
+    };
+    let mut modes = (values.iter().enumerate().filter(takes))
+        .map(|(i, value)| (i, *value, column(i)))
+        .filter(|(_, _, mode)| is_across(mode));
+    if let Some((i, value, mode)) = modes.next() {
         let pair = is_pair(&values, i) || (i > 0 && is_pair(&values, i - 1));
-        return Ok((!pair).then_some((*value, mode)));
+        let mut across = vec![(value, mode)];
+        for (_, value, mode) in modes {
+            if !(across.iter()).any(|(_, other)| is_same_direction(other, &mode, ring.d)) {
+                across.push((value, mode));
+            }
+        }
+        return Ok((!pair).then_some(across));
     }
     if needed {
         return Err(SiError::runtime(
@@ -947,7 +1217,7 @@ pub(crate) fn along_softest<P: Pes>(
     beta: f64,
     (orbit, from_saddle): (&Orbit, f64),
     saddle: &mut Option<Vec<f64>>,
-    look: Look,
+    (own, look): (Own, Look),
 ) -> Result<Option<Along>, SiError> {
     let rigid = match system_motion(system)? {
         ExternalMotion::Molecule { linear: false } => super::RIGID,
@@ -971,9 +1241,21 @@ pub(crate) fn along_softest<P: Pes>(
     if free {
         ring.gradient(&start)?;
     }
-    let needed = look == Look::RatioOfRefused;
-    let along = |ratio| Along {
-        ratio,
+    let needed = own == Own::Refused;
+    if softest_across(&mut ring, &start, needed)?.is_none() {
+        return Ok(None);
+    }
+    let y = ring.relax(start)?;
+    let Some(across) = softest_across(&mut ring, &y, needed)? else {
+        return Ok(None);
+    };
+    let mut across = across.into_iter().peekable();
+    let Some((value, mode)) = across.next() else {
+        return Ok(None);
+    };
+    let mut found = Along {
+        ratio: value / reference,
+        second: across.peek().map(|(second, _)| second / reference),
         over,
         shift: None,
         error: None,
@@ -981,21 +1263,12 @@ pub(crate) fn along_softest<P: Pes>(
         integrated: false,
         refusal: None,
         ridge: false,
+        turns: false,
+        beside: None,
+        of_next: false,
+        gradient: None,
     };
-    let Some((value, _)) = softest_across(&mut ring, &start, needed)? else {
-        return Ok(None);
-    };
-    // The ring is relaxed only where that can decide something. Beside a very soft
-    // direction it can be unstable until then.
-    if value > 1.5 * SOFT * reference {
-        return Ok(Some(along(value / reference)));
-    }
-    let y = ring.relax(start)?;
-    let Some((value, mode)) = softest_across(&mut ring, &y, needed)? else {
-        return Ok(None);
-    };
-    let mut found = along(value / reference);
-    if found.ratio >= SOFT || look != Look::Places {
+    if look == Look::Ratio {
         return Ok(Some(found));
     }
     if value <= 0.0 {
@@ -1003,50 +1276,136 @@ pub(crate) fn along_softest<P: Pes>(
         found.refusal = Some(reason.to_string());
         return Ok(Some(found));
     }
-    let first = (FIRST / (ring.step * value.max(LEAST * reference))).sqrt();
-    let valley = Bent::new(&mut ring, y, value, mode).map(|bent| Valley::new(bent, value));
-    let measured = valley.and_then(|mut valley| {
-        measure(&mut valley, first, &mut found)?;
-        count_energies(&valley, beta, from_saddle, &mut found);
-        let looks = valley.ways.map(|way| way.places);
-        Ok((looks, valley.shape, valley.bent.frame.plane))
-    });
-    let (looks, shape, plane) = match measured {
-        Ok(measured) => measured,
-        Err(error) => {
+    let step = ring.step;
+    let first = |value: f64| (FIRST / (step * value.max(LEAST * reference))).sqrt();
+    let mut explore = |value: f64, mode: Vec<f64>, found: &mut Along| {
+        let most = ring.hvps + (HESSIANS * n * ring.d) as u64;
+        ring.most_hvps = most;
+        let coarse = (COARSE * n as f64).ceil() as usize;
+        let coarse = (coarse, system, beta, (orbit, from_saddle), over, free);
+        if let Err(error) = explore(&mut ring, &y, (value, mode), first(value), coarse, found) {
             found.integrated = false;
             found.refusal = Some(error.to_string());
-            return Ok(Some(found));
         }
     };
+    let unknown = found.clone();
+    explore(value, mode, &mut found);
+    let mut looked = vec![found];
+    for (next, mode) in across {
+        let (first, last) = (&looked[0], &looked[looked.len() - 1]);
+        let goes_on = if first.needs_integral() {
+            looked.len() == 1 && next < CLOSE * value
+        } else {
+            !last.needs_integral()
+        };
+        // Where the last one already leaves the row uncertain the places add nothing.
+        if !(goes_on && last.is_known()) {
+            break;
+        }
+        let mut found = unknown.clone();
+        explore(next, mode, &mut found);
+        if !first.needs_integral() && found.integrated {
+            return Ok(Some(Along {
+                second: Some(next / reference),
+                beside: Beside::of(&looked, false),
+                of_next: true,
+                ..found
+            }));
+        }
+        looked.push(found);
+    }
+    let found = looked.remove(0);
+    let both = found.needs_integral() && looked.iter().any(Along::needs_integral);
+    Ok(Some(Along {
+        beside: Beside::of(&looked, both),
+        ..found
+    }))
+}
+
+/// Gradient at the saddle of the coordinate along `mode`, a mass-weighted mean over a
+/// ring with the mean Cartesian place `place`. The ring is turned to lie on the saddle, and
+/// what moves the whole molecule is left out.
+fn gradient_at_saddle(
+    system: &ColdSystem<'_>,
+    mut mode: Vec<f64>,
+    place: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let masses = system.masses;
+    if system_motion(system)? != ExternalMotion::None {
+        let centred = |x: &[f64]| -> Vec<f64> {
+            let total: f64 = masses.iter().step_by(3).sum();
+            let centre = [0, 1, 2].map(|axis| {
+                let each = x.iter().zip(masses).skip(axis).step_by(3);
+                each.map(|(x, mass)| mass * x).sum::<f64>() / total
+            });
+            (x.iter().zip(centre.iter().cycle()))
+                .map(|(x, centre)| x - centre)
+                .collect()
+        };
+        let turn = best_rotation(&centred(place), &centred(system.x_ts), masses)?;
+        for atom in mode.chunks_exact_mut(3) {
+            let at = [atom[0], atom[1], atom[2]];
+            for (row, v) in turn.chunks_exact(3).zip(atom) {
+                *v = row.iter().zip(&at).map(|(r, v)| r * v).sum();
+            }
+        }
+        let (rigid, _, _) = eckart_basis(system.x_ts, masses)?;
+        let width = rigid.len() / mode.len();
+        for k in 0..width {
+            let column = || rigid.iter().skip(k).step_by(width);
+            let part: f64 = column().zip(&mode).map(|(q, v)| q * v).sum();
+            for (v, q) in mode.iter_mut().zip(column()) {
+                *v -= part * q;
+            }
+        }
+    }
+    Ok((mode.iter().zip(masses))
+        .map(|(v, mass)| v * mass.sqrt())
+        .collect())
+}
+
+/// Places along one direction, and the error of the number of beads where it is
+/// integrated.
+fn explore<P: Pes>(
+    ring: &mut super::Ring<'_, P>,
+    y: &[f64],
+    (value, mode): (f64, Vec<f64>),
+    first: f64,
+    (coarse, system, beta, (orbit, from_saddle), over, free): (
+        usize,
+        &ColdSystem<'_>,
+        f64,
+        (&Orbit, f64),
+        f64,
+        bool,
+    ),
+    found: &mut Along,
+) -> Result<(), SiError> {
+    let rigid = ring.rigid;
+    let mut valley = Valley::new(Bent::new(ring, y.to_vec(), value, mode)?, value);
+    measure(&mut valley, first, found)?;
+    count_energies(&valley, beta, from_saddle, found);
+    let (looks, shape) = (valley.ways.map(|way| way.places), valley.shape);
+    let plane = valley.bent.frame.plane;
     if let (true, Some(shift), Some(shape)) = (found.integrated, found.shift, shape) {
         // Where the smaller ring gives nothing, the part of the change that its error
         // was never above stands in for it.
-        let beads = error_of_beads(
-            thrifty_ring(
-                ring.pes,
-                system,
-                beta,
-                (COARSE * n as f64).ceil() as usize,
-                free,
-            ),
-            rigid,
-            (orbit, over),
-            &looks,
-            (&shape, &plane),
-        );
+        let smaller = thrifty_ring(ring.pes, system, beta, coarse, free);
+        let beads = error_of_beads(smaller, rigid, (orbit, over), &looks, (&shape, &plane));
         let beads = beads.ok().flatten().unwrap_or(LARGE * shift.size());
         found.error = found.error.map(|error| error + beads);
+        let d = ring.d;
+        let place = mean_bead(&ring.cartesian(y), d);
+        found.gradient = Some(gradient_at_saddle(system, mean_bead(&plane, d), &place)?);
     }
-    Ok(Some(found))
+    Ok(())
 }
 
-/// Looks along the direction and integrates over it where that is needed.
-fn measure<P: Pes>(
+/// Two places on each side. Gives the change where these show that it is small.
+fn look_along<P: Pes>(
     valley: &mut Valley<'_, '_, P>,
     first: f64,
-    found: &mut Along,
-) -> Result<(), SiError> {
+) -> Result<Option<Change>, SiError> {
     let curvature = 0.5 * valley.bent.curvature;
     valley.go(0, first, None)?;
     let guess = (valley.ways[0].places.first()).map(|_| {
@@ -1063,21 +1422,33 @@ fn measure<P: Pes>(
         let most = action.abs().max(place.prefactor.abs());
         most.max((action - place.prefactor).abs()) > LARGE
     });
-    let halted = |valley: &Valley<'_, '_, P>| valley.ways.iter().any(|way| way.end.is_some());
-    if !large && !halted(valley) {
-        for way in 0..2 {
-            let fall = (SECOND - valley.ways[way].last().1).max(0.5);
-            let r = valley.ways[way].next(fall);
-            valley.go(way, r, None)?;
-            if valley.ways[way].has_open() {
-                valley.refine(way)?;
-            }
+    if large || valley.ways.iter().any(|way| way.end.is_some()) {
+        return Ok(None);
+    }
+    for way in 0..2 {
+        let fall = (SECOND - valley.ways[way].last().1).max(0.5);
+        let r = valley.ways[way].next(fall);
+        valley.go(way, r, None)?;
+        if valley.ways[way].has_open() {
+            valley.refine(way)?;
         }
-        found.shift = valley.change(false, false)?;
-        let settled = (valley.ways.iter()).all(|way| way.end.is_none() && way.is_known());
-        if settled && found.shift.is_some_and(|shift| !shift.is_large()) {
-            return Ok(());
-        }
+    }
+    if !(valley.ways.iter()).all(|way| way.end.is_none() && way.is_known()) {
+        return Ok(None);
+    }
+    let shift = valley.change(false, false)?;
+    Ok(shift.filter(|shift| !shift.is_large()))
+}
+
+/// Looks along the direction and integrates over it where that is needed.
+fn measure<P: Pes>(
+    valley: &mut Valley<'_, '_, P>,
+    first: f64,
+    found: &mut Along,
+) -> Result<(), SiError> {
+    found.shift = look_along(valley, first)?;
+    if found.shift.is_some() {
+        return Ok(());
     }
     for way in 0..2 {
         valley.refine(way)?;
@@ -1093,8 +1464,12 @@ fn measure<P: Pes>(
             break;
         }
     }
+    for way in 0..2 {
+        valley.fill(way)?;
+    }
     found.refusal = valley.refusal();
     found.ridge = valley.has_ridge();
+    found.turns = valley.has_turned() && !found.ridge && !valley.has_open();
     if found.refusal.is_none() {
         if let Some(shift) = valley.change(true, false)? {
             let few = valley.change(false, true)?;
@@ -1121,12 +1496,14 @@ fn measure<P: Pes>(
         };
         found.refusal = Some(reason.to_string());
     }
-    let known = valley.ways.iter().all(Way::is_known);
-    if !(found.ridge || known) {
-        found.shift = None;
-        return Ok(());
-    }
-    let size = valley.change(false, false)?;
+    let size = if found.turns {
+        let orbit = Place::orbit();
+        valley.change_of_a_turn(&valley.kept(&orbit, false))?
+    } else if found.ridge || valley.ways.iter().all(Way::is_known) {
+        valley.change(false, false)?
+    } else {
+        None
+    };
     // What the look has said of a ridge goes past its top.
     if size.is_some() || found.ridge {
         found.shift = size;
@@ -1160,7 +1537,7 @@ fn count_energies<P: Pes>(
             )))
         }
         (Ok(false), None) => return,
-        (Ok(false), Some(shift)) => valley.energies(shift, beta, from_saddle),
+        (Ok(false), Some(shift)) => valley.energies((shift, found.turns), beta, from_saddle),
     };
     match energies {
         Ok(energies) => found.energies = energies,
@@ -1193,7 +1570,14 @@ fn error_of_beads<P: Pes>(
     widen(&mut start, d, widening(n, over));
     let y = ring.relax(start)?;
     let softest = softest_across(&mut ring, &y, false)?;
-    let Some((value, mut mode)) = softest.filter(|(value, _)| *value > 0.0) else {
+    let Some(across) = softest.filter(|across| across[0].0 > 0.0) else {
+        return Ok(None);
+    };
+    // Directions can change places on the smaller ring.
+    let alike =
+        |mode: &[f64]| dot(&mode[..d], &plane[..d]).abs() / dot(&mode[..d], &mode[..d]).sqrt();
+    let nearest = |a: &Direction, b: &Direction| alike(&a.1).total_cmp(&alike(&b.1));
+    let Some((value, mut mode)) = across.into_iter().max_by(nearest) else {
         return Ok(None);
     };
     if dot(&mode[..d], &plane[..d]) < 0.0 {
@@ -1317,11 +1701,52 @@ mod tests {
                 + 6.0 * held * (end * beyond).powi(2)
         };
         let whole = levels(walled) - levels(|x| 0.5 * SQUARE * x * x);
-        let found = change(held, 0.0, 256, 0.15);
-        assert!(
-            (found.whole - whole).abs() < 0.02 * whole.abs(),
-            "{found:?} {whole}"
-        );
+        // With one step a bead the 32 beads are off by 7 % of the change.
+        for beads in [256, 32] {
+            let found = change(held, 0.0, beads, 0.15);
+            assert!(
+                (found.whole - whole).abs() < 0.02 * whole.abs(),
+                "{beads}: {found:?} {whole}"
+            );
+        }
+    }
+
+    /// The wave of a stiff motion reaches far beyond places that hold its warm ring.
+    #[test]
+    fn a_stiff_harmonic_motion_has_no_change() {
+        let (n, step, eigenvalue) = (32, BETA / 64.0, 400.0 * SQUARE);
+        let shape = Shape {
+            step,
+            eigenvalue,
+            amplitude: vec![1.0 / (n as f64).sqrt(); n],
+        };
+        let places = [-1.0, -0.5, 0.0, 0.5, 1.0].map(|part| {
+            let z = part * (0.5 / (step * eigenvalue)).sqrt();
+            Place {
+                r: z.abs(),
+                z,
+                action: step * eigenvalue * z * z,
+                slope: 2.0 * step * eigenvalue * z.abs(),
+                ..Place::orbit()
+            }
+        });
+        let places: Vec<&Place> = places.iter().collect();
+        let change = shape.change(&places, false).expect("a sum");
+        let change = change.expect("a change");
+        assert!(change.whole.abs() < 1e-3, "{change:?}");
+    }
+
+    /// The integrand falls by the determinant alone while the wall is still low.
+    #[test]
+    fn a_way_goes_on_while_the_action_is_low() {
+        let place = |action: f64, prefactor: f64| Place {
+            action,
+            prefactor,
+            ..Place::orbit()
+        };
+        assert!(!place(0.8, -9.4).is_end());
+        assert!(!place(9.0, 0.0).is_end());
+        assert!(place(4.0, -6.0).is_end());
     }
 
     #[test]
@@ -1343,6 +1768,73 @@ mod tests {
         let places: Vec<&Place> = places.iter().collect();
         assert_eq!(shape.change(&places, true).expect("a sum"), None);
         assert!(shape.change(&places, false).expect("a sum").is_some());
+    }
+
+    /// Both have moved as far, but only on the circle the ring gets free across the direction.
+    #[test]
+    fn a_turn_on_a_circle_is_told_from_a_valley_that_bends_as_much() {
+        let place = |turn: f64, growth: f64| Place {
+            r: 600.0 * turn.sin(),
+            prefactor: growth * -turn.cos().ln(),
+            moved: vec![600.0 * turn.sin(), 0.0, 600.0 * (1.0 - turn.cos())],
+            ..Place::orbit()
+        };
+        let far = place(1.4, 1.0);
+        let (turn, radius) = far.turn();
+        assert!((turn - 1.4).abs() < 1e-9 && (radius - 600.0).abs() < 1e-6);
+        assert!((far.end_of_turn() - 600.0 * TURN.sin()).abs() < 1e-6);
+        assert!(far.is_turned(TURN) && !place(1.2, 1.0).is_turned(TURN));
+        assert!(!place(1.4, -2.4).is_turned(TURN));
+        assert!(!Place::orbit().is_turned(TURN));
+    }
+
+    /// Water on a ring that lies turned and moved against the saddle.
+    #[test]
+    fn the_gradient_of_a_direction_is_in_the_frame_of_the_saddle() {
+        let saddle = [0.0, 0.0, 0.0, 1.4, 1.1, 0.0, -1.4, 1.1, 0.0];
+        let masses = [16.0, 16.0, 16.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let system = ColdSystem {
+            x_ts: &saddle,
+            masses: &masses,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let (c, s) = (0.6, 0.8);
+        let turned = |x: &[f64], by: f64| -> Vec<f64> {
+            (x.chunks_exact(3))
+                .flat_map(|x| [c * x[0] - s * x[1] + by, s * x[0] + c * x[1], x[2] - by])
+                .collect()
+        };
+        // The bond of the second atom gets longer. Its mass-weighted direction has a part that
+        // moves the whole molecule, and the gradient of an internal coordinate has none.
+        let length = f64::hypot(1.4, 1.1);
+        let along = [1.4 / length, 1.1 / length, 0.0];
+        let bond: Vec<f64> = [along.map(|v| -v), along, [0.0; 3]].concat();
+        let mode: Vec<f64> = bond
+            .iter()
+            .zip(&masses)
+            .map(|(g, m)| g / m.sqrt())
+            .collect();
+        let place = turned(&saddle, 3.0);
+        let found = gradient_at_saddle(&system, turned(&mode, 0.0), &place).expect("a gradient");
+        for (found, right) in found.iter().zip(&bond) {
+            assert!((found - right).abs() < 1e-9, "{found} {right}");
+        }
+        let shifted: Vec<f64> = (mode.iter().zip(&masses).enumerate())
+            .map(|(i, (v, m))| v + if i % 3 == 1 { 0.3 * m.sqrt() } else { 0.0 })
+            .collect();
+        let found = gradient_at_saddle(&system, turned(&shifted, 0.0), &place).expect("a gradient");
+        assert!(found.iter().zip(&bond).all(|(a, b)| (a - b).abs() < 1e-9));
+    }
+
+    #[test]
+    fn a_node_along_the_path_makes_no_other_direction() {
+        let bends = [0.9, 0.1, 1.0, 0.0, 0.9, -0.1];
+        let node = [0.9, 0.1, 0.0, 0.0, -0.9, 0.1];
+        let other = [-0.1, 0.9, 0.0, 1.0, 0.1, 0.9];
+        assert!(is_same_direction(&bends, &node, 2));
+        assert!(!is_same_direction(&bends, &other, 2));
     }
 
     #[test]

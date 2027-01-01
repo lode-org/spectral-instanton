@@ -1676,10 +1676,20 @@ It is not good for these:
 - *A coupling that is zero near the crossing and changes its sign there.* The two sides take away from each other, and the correlation function decays slowly. The rate has a large error then, often between 0.4 and 1 in $\ln k$ and sometimes above.
 - *Two states whose difference hardly changes near the minimum,* as in a molecule with two equal ends where it is largest in the middle. The correlation function turns many times before it is gone, and the error can be larger than 1 in $\ln k$.
 - *A product that holds the molecule with few levels.* See [[*The window of energies][below]].
-- *A molecule that comes back to the crossing.* The paths seldom reach the time when it is back. What lies after them is a part of the error, and this part can be as large as a factor of 100. Such a rate is of little use. The part comes from waves on a grid in two directions at the crossing, with any number of atoms. The part is often much larger than what really comes back. This happens most for bent molecules of three light atoms, and the error can then be above 1. In the heavier molecules that were tried, whose product falls far, the part is small.
+- *A light molecule that the product holds together.* It comes back to the crossing, and the paths seldom reach the time when it is back. What lies after them is a part of the error, because its phase is not known. The table below says how large the error gets. [[*Three atoms: the sum over the quantum states][The sum over the quantum states]] is the better choice for three such atoms.
 - *Surfaces that are hard to learn.* This happens with four atoms when a group turns nearly freely. The row then has no rate, and =refusal= says that the surfaces do not settle. More =engine_calls= seldom help there.
 - *Surfaces that are far from every quadratic pair.* The paths start from such a pair, and only some of them may go where those of the molecule go. When fewer than one in a thousand of them would count, =refusal= says that no pair was found.
-- *A minimum that changes into its mirror image while the molecule waits.* The equal crossings are counted for a molecule that stays in its well, see [[*Equivalent crossings][there]].
+- *A minimum of four atoms that changes into its mirror image while the molecule waits.* A path counts for the well and the crossing that it is next to, and equal ones are counted [[*Equivalent crossings][once]]. This gives the exact rate for three atoms with two equal wells, also with a hill of only 1.4 kcal/mol between them. Four atoms with a mirror image were not tried.
+
+Errors of the molecules that were tried, at 200 to 500 K:
+
+| Molecule                                                                       | Rates | =ln_rate_error= | In the middle | Above 1 |
+|--------------------------------------------------------------------------------+-------+-----------------+---------------+---------|
+| Three light atoms, up to the mass of carbon, and a product that keeps both bonds |    18 | 0.33 to 3.7     |           0.8 |       5 |
+| A straight molecule with a hydrogen atom                                       |     9 | 0.18 to 0.58    |          0.31 |       0 |
+| Heavier molecules and molecules at a heavy surface, whose product falls far    |     8 | 0.09 to 0.41    |          0.13 |       0 |
+
+All 35 exact rates lie within these errors. Three more molecules, two of them in the first group, had no rate. In the first group the part =returns= makes most of the error. It comes from waves on a grid in two directions at the crossing. Waves in all three directions of such a molecule gave a tenth of it in one case, and no less in another, which really comes back.
 
 ** How it works
 The command starts with a few energies and gradients at both structures and one step away from them. A Gaussian process in the inverse distances of the atoms makes a surface of them for each state, and for a coupling that depends on the geometry. Closed paths then run over these surfaces, with the thermal time divided between the two states. The engine is called at places where these paths go and the surfaces are least certain. This is repeated until two rounds one after the other change $\ln k$ by less than 0.04 each. The places of one temperature also serve the next one, so the later rows need fewer calls.

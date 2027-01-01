@@ -1,0 +1,1 @@
+`any-coupling` keeps its estimate of the rate on the lower surface where this leaves less than 0.04 open in ln k, and looks for no orbit there. The limit was 0.01. The search took up to minutes for a bond at 100 K and found no orbit, so the row had the estimate all the same.

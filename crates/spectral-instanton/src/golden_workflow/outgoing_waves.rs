@@ -46,6 +46,7 @@ use crate::workflow::Refusal;
 mod coupled;
 
 pub(super) use coupled::AllOrders;
+pub use coupled::LevelsNotFound;
 use coupled::Both;
 
 /// Largest error of `ln k` with which a rate is given.
@@ -433,6 +434,7 @@ pub(super) struct WaveRate {
     once: f64,
     /// By how much the rate changes when a level that is in several solutions counts in each of them.
     shared: f64,
+    pub not_found: Option<LevelsNotFound>,
 }
 
 impl WaveRate {
@@ -468,6 +470,8 @@ pub struct OutgoingWavesRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ln_shared_levels: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub levels_not_found: Option<LevelsNotFound>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
 }
 
@@ -493,6 +497,7 @@ impl OutgoingWavesRecord {
             share_of_unsettled: rate.map(|rate| rate.passes),
             ln_sum_over_once: rate.map(|rate| rate.once),
             ln_shared_levels: rate.map(|rate| rate.shared),
+            levels_not_found: rate.and_then(|rate| rate.not_found),
             ..Self::new(found)
         }
     }
@@ -597,6 +602,7 @@ impl AllWidths {
             passes: 0.0,
             once: 0.0,
             shared: 0.0,
+            not_found: None,
         };
         let error = rate.log_error();
         // Also refuses one that is not a number.

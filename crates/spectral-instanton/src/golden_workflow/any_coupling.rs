@@ -1123,6 +1123,7 @@ impl JoinedRecord {
             let beta = 1.0 / (KB_HARTREE * self.temperature_k);
             let reduced = (rate.log + ln_certified(beta)) / LN_10;
             let error = rate.log_error() / LN_10;
+            let not_found = rate.not_found.map(|levels| levels.to_string());
             if error <= LARGEST_ERROR {
                 self.status = "ok";
                 self.rate_method = Some(rate.known().source);
@@ -1130,13 +1131,17 @@ impl JoinedRecord {
                 self.log10_reduced_rate = Some(reduced);
                 self.log10_error = Some(error);
                 self.errors = None;
-                self.warning = Some(CLOSED_WELL.to_string());
+                let warnings = [CLOSED_WELL.to_string()].into_iter().chain(not_found);
+                self.warning = Some(warnings.collect::<Vec<_>>().join("; "));
                 self.refusal = None;
             } else {
-                record.refusal = Some(refused(&SiError::value(format!(
+                let error = format!(
                     "the estimated error of the log10 of the rate is {error:.2}, and above \
                      {LARGEST_ERROR} the rate would say too little"
-                ))));
+                );
+                let reasons = [error].into_iter().chain(not_found);
+                let reasons = reasons.collect::<Vec<_>>().join("; ");
+                record.refusal = Some(refused(&SiError::value(reasons)));
                 self.compare_with(reduced);
             }
         }

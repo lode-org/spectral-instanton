@@ -781,18 +781,42 @@ pub(crate) fn invariant_columns<P: Pes + ?Sized>(
     gradient: &[f64],
     products: &mut u64,
 ) -> Result<Vec<f64>, SiError> {
-    let d = x.len();
-    let (basis, mut images) = invariant_directions(x, gradient)?;
-    let asked = basis.iter().skip(images.len());
+    let directions = invariant_directions(x, gradient)?;
+    let asked = directions.0.iter().skip(directions.1.len());
     pes.expect_products(&mut asked.map(|v| (x.to_vec(), v.clone())));
-    for v in basis.iter().skip(images.len()) {
+    matrix_along(directions, |v| {
         let image = pes.product(x, v)?;
-        if image.len() != d {
-            return Err(SiError::value("directional product length"));
-        }
         *products = products
             .checked_add(1)
             .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+        Ok(image)
+    })
+}
+
+/// [`invariant_hessian`] from any map that is linear in its direction. With a
+/// zero `gradient` the rigid motions have no image.
+pub(crate) fn invariant_matrix(
+    x: &[f64],
+    gradient: &[f64],
+    product: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+) -> Result<Vec<f64>, SiError> {
+    let mut hessian = matrix_along(invariant_directions(x, gradient)?, product)?;
+    symmetrize(&mut hessian, x.len());
+    Ok(hessian)
+}
+
+/// The matrix of a linear map from its images of the basis of
+/// [`invariant_directions`]. `product` gives those that are not known.
+fn matrix_along(
+    (basis, mut images): (Vec<Vec<f64>>, Vec<Vec<f64>>),
+    mut product: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+) -> Result<Vec<f64>, SiError> {
+    let d = basis.len();
+    for v in basis.iter().skip(images.len()) {
+        let image = product(v)?;
+        if image.len() != d {
+            return Err(SiError::value("directional product length"));
+        }
         images.push(image);
     }
     let mut hessian = vec![0.0; d * d];
@@ -1179,6 +1203,88 @@ mod tests {
             Ok(_) => "Ok".to_string(),
             Err(error) => format!("{error:?}"),
         }
+    }
+
+    /// Springs between all pairs of three atoms, away from their rest lengths.
+    struct Springs;
+
+    impl Springs {
+        /// Gradient at `x` and what the Hessian there makes of `v`.
+        fn at(x: &[f64], v: &[f64]) -> (Vec<f64>, Vec<f64>) {
+            let (mut gradient, mut image) = (vec![0.0; 9], vec![0.0; 9]);
+            for (i, j, stiffness, rest) in [(0, 1, 0.3, 1.6), (1, 2, 0.2, 1.9), (0, 2, 0.1, 3.0)] {
+                let apart = |w: &[f64]| [0, 1, 2].map(|c| w[3 * i + c] - w[3 * j + c]);
+                let (r, w) = (apart(x), apart(v));
+                let length = dot(&r, &r).sqrt();
+                let across = stiffness * (1.0 - rest / length);
+                let along = (stiffness - across) * dot(&r, &w) / (length * length);
+                for c in 0..3 {
+                    let (force, bent) = (across * r[c], across * w[c] + along * r[c]);
+                    gradient[3 * i + c] += force;
+                    gradient[3 * j + c] -= force;
+                    image[3 * i + c] += bent;
+                    image[3 * j + c] -= bent;
+                }
+            }
+            (gradient, image)
+        }
+    }
+
+    impl Pes for Springs {
+        fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> crate::PesDeriv {
+            unreachable!("only products are asked for")
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(Self::at(x, v).1)
+        }
+    }
+
+    /// Rounding puts a turned line of atoms off its axis, the more the farther it is from the
+    /// origin. Taken for a rotation, that would divide the error of the gradient by almost
+    /// nothing. Every molecule that counts as linear needs the product, and so does one that is
+    /// almost linear.
+    #[test]
+    fn a_line_of_atoms_is_straight_in_every_direction_and_place() -> Result<(), SiError> {
+        let directions = [
+            0.0, 1.0e-16, 1.0e-15, 1.0e-14, 1.0e-12, 1.0e-10, 1.0e-6, 1.0e-3, 0.5,
+        ];
+        for turned in directions {
+            for off in [0.0, 1.0e-15, 1.0e-9, 3.0e-6, 1.0e-4] {
+                for far in [0.0, 1.0, 2.0e2, 1.0e4] {
+                    let (sine, cosine) = f64::sin_cos(turned);
+                    let x: Vec<f64> = [(-1.7, off), (0.1, -off), (1.8, off)]
+                        .iter()
+                        .flat_map(|(s, off)| {
+                            [
+                                s * cosine + 0.3 * far,
+                                s * sine + off - 0.7 * far,
+                                0.6 * far,
+                            ]
+                        })
+                        .collect();
+                    let case = format!("turned by {turned:e}, off by {off:e}, {far:e} away");
+                    let linear = crate::spectral::molecule_is_linear(&x, &[1.0; 9])?;
+                    assert_eq!(linear, off < 1.0e-4, "{case}");
+                    let (mut gradient, _) = Springs::at(&x, &x);
+                    for (i, value) in gradient.iter_mut().enumerate() {
+                        *value += 1.0e-6 * (((5 * i + 1) % 7) as f64 / 3.0 - 1.0);
+                    }
+                    let mut products = 0;
+                    let hessian = invariant_hessian(&mut Springs, &x, &gradient, &mut products)?;
+                    assert_eq!(products, 4, "{case}");
+                    for b in 0..9 {
+                        let mut one = vec![0.0; 9];
+                        one[b] = 1.0;
+                        for (a, exact) in Springs::at(&x, &one).1.iter().enumerate() {
+                            let error = hessian[9 * a + b] - exact;
+                            assert!(error.abs() < 1.0e-5, "{case}: {error:e}");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

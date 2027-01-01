@@ -11,6 +11,7 @@
 //! instanton.
 
 pub mod any_coupling;
+mod bend_integral;
 mod bond;
 mod bound_to_bound;
 mod bound_to_free;
@@ -21,6 +22,7 @@ mod diabatic;
 mod effective;
 mod fitted_surfaces;
 mod fixed_energy;
+mod flat_seam;
 mod fourth_order;
 mod general;
 mod harmonic_orders;
@@ -40,7 +42,7 @@ mod shared_wells;
 mod three_atoms;
 mod turning;
 mod unlisted_wells;
-mod valence;
+pub(crate) mod valence;
 mod wide_bend;
 
 use std::fs;
@@ -76,8 +78,8 @@ pub use fixed_energy::EnergyRecord;
 pub use lowest_levels::{SharpLevel, SmoothPart};
 use fixed_energy::FixedEnergy;
 pub use molecule::{
-    ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, StatesSource, SurfaceFitRecord,
-    SurfacesConfig,
+    ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, StatesSource,
+    StraightLevelsRecord, SurfaceFitRecord, SurfacesConfig,
 };
 pub use fourth_order::FourthOrders;
 pub use near_line::{AlmostStraight, NearLine};
@@ -86,7 +88,7 @@ pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 pub use general::{GeneralConfig, GeneralErrors, GeneralRecord};
 pub use real_time::TimeIntegralRecord;
-pub use three_atoms::{StateSum, StateSumError};
+pub use three_atoms::{PassRecord, StateSum, StateSumError};
 
 /// Hartree per kcal/mol, with the thermochemical calorie and CODATA 2018.
 const KCAL_MOL: f64 = 1.0 / 627.509_474_063_1;
@@ -292,6 +294,22 @@ trait ThermalPaths {
     /// Whether the refusal of the path at `beta` stays on every finer mesh.
     fn is_settled(&self, _beta: f64) -> bool {
         false
+    }
+
+    /// What the searches at `beta` met, for the refusal of a path that stays too coarse.
+    fn met(&self, _beta: f64) -> Option<&'static str> {
+        None
+    }
+
+    /// Forgets the last path and, when `keeps`, takes at every later temperature the one next to the
+    /// path before. `false` when no search has met another path, and then nothing changes.
+    fn keeps_to_one_path(&self, _keeps: bool) -> bool {
+        false
+    }
+
+    /// The inverse temperature at which the one path was last looked for and is lost.
+    fn beyond_the_end(&self) -> Option<f64> {
+        None
     }
 
     /// Whether a search without a stationary point on the first mesh is the last one. A finer
@@ -730,6 +748,10 @@ pub struct GoldenRecord {
     /// `None` when a molecule comes back to the crossing point, because the rate has the first
     /// pass only. An integral over real time keeps the error of the first pass then.
     pub ln_rate_error: Option<f64>,
+    /// Lowest and highest `ln k` by the error, where the line from the minimum to the hop adds to
+    /// one side only. `ln_rate_error` is the distance to the farther one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ln_rate_range: Option<[f64; 2]>,
     /// Whether `ln_rate_error` is at most a factor of 2 and no molecule comes back, for a row with an
     /// integral over real time.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -769,6 +791,9 @@ pub struct GoldenRecord {
     /// The instanton of two atoms, whose rate is the mean over the levels of their bond.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub level_mean: Option<LevelMeanRecord>,
+    /// The instanton beside the rate of a straight molecule of three atoms from its levels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub straight_levels: Option<StraightLevelsRecord>,
     /// What the rate leaves out, for the states of a potlibc surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<ReachRecord>,
@@ -846,10 +871,12 @@ pub struct InstantonRecord {
 impl GoldenRecord {
     /// Puts the sum over quantum states in the place of the instanton. A sum without a rate
     /// leaves the row as it is. A rate with the warning of a wide bend of the reactant has no
-    /// error.
+    /// error. One of `light` atoms over the harmonic partition function of the reactant is not sure
+    /// and keeps its error.
     fn with_state_sum(
         self,
         sum: Option<Result<(StateSum, Option<String>), SiError>>,
+        light: Option<String>,
         started: Instant,
     ) -> Self {
         let wall_seconds = started.elapsed().as_secs_f64();
@@ -873,19 +900,14 @@ impl GoldenRecord {
             }
         };
         let rate = exp_certified(sum.ln_rate);
-        let error = (!sum.is_sure()).then(|| {
-            format!(
-                "the sum over quantum states has an error of {:.2} in ln k",
-                sum.ln_rate_error
-            )
-        });
+        let harmonic = self.reach.as_ref().filter(|_| !sum.reactant_levels);
         let warning = joined(
-            error
-                .into_iter()
+            (sum.warning().into_iter())
                 .chain(bend.clone())
-                .chain(self.reach.as_ref().and_then(harmonic_reactant)),
+                .chain(light.filter(|_| !sum.reactant_levels))
+                .chain(harmonic.and_then(harmonic_reactant)),
         );
-        let ln_rate_error = Some(sum.ln_rate_error).filter(|_| bend.is_none());
+        let ln_rate_error = sum.ln_rate_error.filter(|_| bend.is_none());
         Self {
             status: if warning.is_none() {
                 "ok"
@@ -926,7 +948,7 @@ const HARMONIC: f64 = 0.25;
 /// Why the partition function of the reactant is not the harmonic one that a sum over quantum
 /// states is divided by.
 fn harmonic_reactant(reach: &ReachRecord) -> Option<String> {
-    let found = reach.reactant.as_ref()?;
+    let found = reach.reactant_of_sum.as_ref()?;
     let harmonic = found
         .excess_over_kt
         .is_some_and(|excess| excess.abs() <= HARMONIC);
@@ -980,9 +1002,11 @@ fn path_on(
         if rate.error.path.is_finite() {
             Ok(rate)
         } else {
-            Err(SiError::runtime(
-                "the path is too coarse for an estimate of its error",
-            ))
+            let coarse = "the path is too coarse for an estimate of its error";
+            Err(SiError::runtime(match model.met(beta) {
+                Some(met) => format!("{coarse}, and {met}"),
+                None => coarse.to_string(),
+            }))
         }
     });
     (found, finer)
@@ -1207,6 +1231,8 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         paths: None,
         time_integral: None,
         level_mean: None,
+        ln_rate_range: None,
+        straight_levels: None,
         target_met: None,
         reach: None,
         state_sum: None,
@@ -1226,11 +1252,14 @@ fn thermal_rows(
         Model::SpinBoson(bath) => {
             GoldenResults::Temperatures(kelvin.map(|at| row(bath, at, coupling)).collect())
         }
-        Model::Molecule(molecule) => GoldenResults::Temperatures(
-            kelvin
-                .map(|at| molecule.thermal_row(at, coupling))
-                .collect(),
-        ),
+        Model::Molecule(molecule) => {
+            molecule.expect_rows_at(temperatures);
+            GoldenResults::Temperatures(
+                kelvin
+                    .map(|at| molecule.thermal_row(at, coupling))
+                    .collect(),
+            )
+        }
         Model::CrossingPoint(crossing) => GoldenResults::CrossingTemperatures(
             kelvin
                 .map(|at| crossing.thermal_row(at, coupling))
@@ -1428,11 +1457,15 @@ impl Table {
         };
         let mut table = Self { columns, rows };
         if let GoldenResults::Temperatures(records) = results {
-            if records.iter().any(|row| row.level_mean.is_some()) {
+            let beside = |row: &GoldenRecord| match (&row.level_mean, &row.straight_levels) {
+                (Some(mean), _) => Some(mean.ln_instanton_rate),
+                (_, Some(levels)) if levels.refusal.is_none() => Some(levels.ln_instanton_rate),
+                _ => None,
+            };
+            if records.iter().any(|row| beside(row).is_some()) {
                 table.columns.push("ln_instanton_rate");
                 for (cells, record) in table.rows.iter_mut().zip(records) {
-                    let beside = record.level_mean.as_ref();
-                    cells.push(optional(beside.and_then(|mean| mean.ln_instanton_rate)));
+                    cells.push(optional(beside(record).flatten()));
                 }
             }
         }
@@ -1591,8 +1624,41 @@ mod tests {
             Ok(rate)
         }
 
+        fn met(&self, _beta: f64) -> Option<&'static str> {
+            self.gives_up.then_some("the search went away")
+        }
+
         fn gives_up(&self) -> bool {
             self.gives_up
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_too_coarse_says_what_its_search_met() {
+        for (gives_up, end) in [
+            (false, "its error"),
+            (true, "its error, and the search went away"),
+        ] {
+            let model = Unconverged {
+                lines: Lines {
+                    lines: CrossedLines::new(AMU_TO_AU, [0.03, -0.02]).unwrap(),
+                    attempt: None,
+                },
+                meshes: 0..0,
+                refusal: GoldenRefusal::StationaryTau {
+                    residual: 1.0,
+                    tolerance: 1e-10,
+                    iterations: 60,
+                },
+                coarse: true,
+                gives_up,
+                solved: Default::default(),
+            };
+            let beta = model.lines.start(-5.0 * KCAL_MOL).unwrap();
+            let options = model.options(beta);
+            let mesh = ElementLengths::of(&options);
+            let refusal = path_on(&model, beta, 5e-5, &mesh, options).0.err().unwrap();
+            assert!(refusal.to_string().ends_with(end), "{refusal}");
         }
     }
 

@@ -1754,6 +1754,8 @@ impl Diabatic {
                 None => self.records_over_time(wells, log_unit, beta),
             },
             level_mean: None,
+            ln_rate_range: None,
+            straight_levels: None,
             reach: None,
             state_sum: None,
             level_average: checked.levels.map(|(levels, _)| levels),

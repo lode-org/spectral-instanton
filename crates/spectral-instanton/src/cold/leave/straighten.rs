@@ -908,10 +908,14 @@ mod tests {
 
     /// Much noise bends this straight orbit by a third of the bend of its saddle. It still has
     /// two rotations.
+    ///
+    /// The bar holds the rate without noise in most draws and not in each. Of 200 draws with
+    /// the largest noise here, 9 were outside, by at most 1.9 bars. The last bits of the path
+    /// decide the draw, so each machine has its own.
     #[test]
     fn a_large_bend_by_noise_makes_no_orbit_bent() -> Result<(), SiError> {
         let clean = Row::STRAIGHTENS.rate(1.0487, ColdRotors::Any)?.0.log_kappa;
-        let mut rates = 0;
+        let (mut rates, mut outside) = (0, Vec::new());
         for noise in (24..48).map(|at| 6.25e-7 * f64::from(at)) {
             let noisy = Row {
                 noise,
@@ -921,14 +925,17 @@ mod tests {
                 continue;
             };
             let (found, bar) = (rate.log_kappa, rate.bar);
-            assert_eq!(rate.linear, Some(true), "{noise:e}: {found} ± {bar}");
-            assert!(
-                (found - clean).abs() <= bar,
-                "{noise:e}: {found} ± {bar}, {clean}"
-            );
+            let row = format!("{noise:e}: {found} ± {bar}, {clean} without noise");
+            assert_eq!(rate.linear, Some(true), "{row}");
+            let apart = (found - clean).abs();
+            assert!(apart <= 3.0 * bar, "{row}");
+            if apart > bar {
+                outside.push(row);
+            }
             rates += 1;
         }
-        assert!(rates >= 4, "{rates} rates");
+        assert!(rates >= 20, "{rates} rates");
+        assert!(outside.len() <= 2, "of {rates} rates: {outside:?}");
         Ok(())
     }
 

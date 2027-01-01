@@ -356,7 +356,7 @@ const REFUSED: (&str, &str) = ("modes = 12", "modes = 6");
 #[test]
 fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
     let change = [("[300.0]", "[300.0, 1.0]"), REFUSED];
-    let config = bath("mixed", &change);
+    let config = bath("refused-in-part", &change);
     let output = golden_rule(&config, &[]);
     assert_eq!(output.status.code(), Some(0));
     let report = report(&output);
@@ -958,7 +958,10 @@ fn the_error_at_a_fixed_energy_has_the_exact_rate_at_the_thermal_width() {
         let error = number(row, "ln_error");
         let ratios = values(row, "ratios_to_exact");
         let distance = ratios[0].ln().abs();
-        assert!(distance <= error && error < distance + 0.15, "{row:#}");
+        assert!(
+            error > distance + 0.07 && error < distance + 0.22,
+            "{row:#}"
+        );
         let most = ratios
             .iter()
             .fold(0.0, |most, ratio: &f64| ratio.ln().abs().max(most));
@@ -1065,6 +1068,40 @@ fn a_fixed_energy_can_contain_the_rotation() {
     assert!(turning.get("angular_momentum").is_none());
 }
 
+/// Atoms this heavy are classical. The exact rate is the microcanonical integral over the whole
+/// surfaces of the model, from an independent program. The files have their second order only.
+#[test]
+fn the_error_at_a_fixed_energy_holds_what_the_instanton_misses() {
+    let files = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/heavy_triatomic");
+    let config = changed(
+        &format!(
+            r#"
+schema_version = 1
+energies_kcal_mol = [18.455777288065146]
+[system]
+name = "heavy"
+[model]
+kind = "molecule"
+rotation = true
+masses_amu = [1960000.0, 4210000.0, 9473000.0]
+coupling_cm1 = 21.947463136319698
+[model.surfaces]
+kind = "quadratic"
+minimum = "{files}_minimum.json"
+reactant = "{files}_reactant.json"
+product = "{files}_product.json"
+"#
+        ),
+        "heavy-triatomic",
+        &[],
+    );
+    let found = report(&golden_rule(&config, &[]));
+    let row = &found["results"][0];
+    let off = (number(row, "rate_per_s").ln() - 22.923_896).abs();
+    assert_eq!(row["status"], "ok", "{row:#}");
+    assert!(off > 0.03 && off < number(row, "ln_error"), "{row:#}");
+}
+
 /// The exact values are the first pass of the golden rule of these surfaces with the kinetic
 /// energy of the atoms in space, which has the coupling of the vibrations to the rotation. The
 /// rate has the counted levels of the reactant. The molecule comes back to the crossing point, so
@@ -1161,6 +1198,55 @@ fn a_crossing_that_is_not_above_the_minimum_is_an_error_that_names_the_key() {
     let output = golden_rule(&config, &[]);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("is -19.18 kcal/mol above"));
+}
+
+/// The crossing point with the energy of the minimum and no force, which looks like a minimum. Its
+/// place and its axes in space do not matter, and neither do the last decimals.
+#[test]
+fn a_minimum_that_is_a_copy_of_the_crossing_point_exits_two_with_what_to_do() {
+    let error = |name: &str, change: &dyn Fn(&mut Vec<f64>, &mut Vec<f64>)| {
+        let copy = changed_point("reactant", name, |point| {
+            let list = |key: &str| serde_json::from_value(point[key].clone()).unwrap();
+            let (mut place, mut slope) = (list("coordinates_bohr"), list("gradient_hartree_bohr"));
+            change(&mut place, &mut slope);
+            point["coordinates_bohr"] = json!(place);
+            point["gradient_hartree_bohr"] = json!(slope);
+            point["energy_hartree"] = json!(0.0);
+        });
+        let shipped = "../../testdata/model_pyramid_minimum.json";
+        let output = golden_rule(&molecule(name, &[(shipped, &copy)]), &[]);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert!(output.stdout.is_empty(), "{name}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let same = "model.surfaces.minimum and model.surfaces.reactant have the same geometry";
+    let texts = [
+        error("copied", &|_, slope| slope.fill(0.0)),
+        error("copied-with-few-decimals", &|place, slope| {
+            place[3] += 1e-4;
+            slope.fill(0.0);
+        }),
+        error("copied-and-turned", &|place, slope| {
+            for atom in place.chunks_mut(3) {
+                atom.rotate_right(1);
+                atom[0] += 2.0;
+            }
+            slope.fill(0.0);
+        }),
+    ];
+    for text in texts {
+        assert!(text.contains(same), "{text}");
+        assert!(text.contains("9.9e-2 in the second"), "{text}");
+        assert!(text.contains("Optimize the geometry"), "{text}");
+    }
+    let own_force = error("copied-with-its-force", &|_, _| {});
+    assert!(!own_force.contains(same), "{own_force}");
+    let elsewhere = error("no-copy", &|place, slope| {
+        place[3] += 1e-2;
+        slope[0] = 0.0;
+        slope[3] = 0.0;
+    });
+    assert!(!elsewhere.contains(same), "{elsewhere}");
 }
 
 /// The rate leaves out what moves or turns the whole molecule.

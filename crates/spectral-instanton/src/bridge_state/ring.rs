@@ -64,6 +64,8 @@ pub(crate) struct Ring<'a, S> {
     pub reach: f64,
     /// Newton steps after which a path is lost.
     pub newton_steps: usize,
+    /// Whether a piece may have a negative time.
+    pub inverted: bool,
 }
 
 /// One element of a solved path.
@@ -139,6 +141,7 @@ impl<'a, S: Surface> Ring<'a, S> {
             ],
             reach,
             newton_steps: grid.newton_steps,
+            inverted: false,
         })
     }
 
@@ -173,6 +176,18 @@ impl<'a, S: Surface> Ring<'a, S> {
         self.count(&pieces[..=piece]) % self.count(pieces)
     }
 
+    /// Part of the whole time that each point of a path stands for.
+    pub fn shares_of_time(&self, pieces: &[usize], times: &[f64]) -> Vec<f64> {
+        let whole: f64 = times.iter().sum();
+        let mut shares = vec![0.0; self.count(pieces)];
+        for element in self.elements(pieces) {
+            for (point, weight) in element.points.iter().zip(&self.weights) {
+                shares[*point] += 0.5 * weight * element.share * times[element.piece] / whole;
+            }
+        }
+        shares
+    }
+
     /// The path with these times. With `moving` time goes from the first of the two pieces to the
     /// second until the action is stationary.
     pub fn solve(
@@ -187,7 +202,7 @@ impl<'a, S: Surface> Ring<'a, S> {
         let mut x = start.to_vec();
         let mut times = times.to_vec();
         for _ in 0..self.newton_steps {
-            if !times.iter().all(|time| *time > 0.0) {
+            if !self.inverted && !times.iter().all(|time| *time > 0.0) {
                 break;
             }
             let mut action = Vec::with_capacity(2 * elements.len());

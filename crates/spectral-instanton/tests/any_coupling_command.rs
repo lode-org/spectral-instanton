@@ -418,7 +418,7 @@ fn biased_wells_at_medium_coupling_have_their_exact_rate_beside_them() {
         assert!(close(number(&row, "projected_rate_zr"), 2.731e-4, 0.002));
         row
     };
-    let found = strong("strong", "[output]");
+    let found = strong("strong-biased", "[output]");
     assert!(
         close(number(&found, "ratio_to_projected"), 1.0, 0.05),
         "{found}"

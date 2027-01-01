@@ -81,6 +81,31 @@ fn inverted(steeper: f64, minimum: f64, crossing: f64, bends: [[f64; 2]; 2]) -> 
     }
 }
 
+/// In the normal regime, with the bend of the reactant given by the slope and the curvature in the
+/// cosine on the line. A falling bend leaves the minimum off the line.
+fn normal([slope, curvature]: [f64; 2], of_product: [f64; 2]) -> Model {
+    let on_line = [2.1, 2.3, -1.0];
+    let crossing = [2.3, 2.35, -1.0];
+    let reactant = State {
+        energy: 0.0,
+        at: on_line,
+        slope: [0.0, 0.0, slope],
+        curvature: [0.45, 0.5, curvature],
+    };
+    let product = State {
+        energy: reactant.energy(crossing),
+        at: crossing,
+        slope: [-0.072, -0.02, of_product[0]],
+        curvature: [0.4, 0.45, of_product[1]],
+    };
+    let bent = if slope < 0.0 { slope / curvature } else { 0.0 };
+    Model {
+        states: [reactant, product],
+        minimum: [2.1, 2.3, -1.0 - bent],
+        crossing,
+    }
+}
+
 impl Model {
     /// Sum over the first bond and the cosine. The second bond is the same in both states here, or
     /// it has its own grid.
@@ -236,6 +261,62 @@ fn an_inverted_linear_crossing_of_a_bent_molecule_has_the_classical_rate() {
             off < 0.26 && off < number(&row, "ln_rate_error"),
             "{key} {off}: {row:#}"
         );
+    }
+}
+
+/// The harmonic bend has no width from a slope of zero on, and is wrong up to several `k_B T`. The
+/// first of the slopes is one of 3e-4 `k_B T`, the others are 0.57 and 4.1.
+#[test]
+fn a_reactant_with_a_flat_bend_has_the_classical_rate() {
+    for (name, bend) in [
+        ("flat", [1e-6, 0.1]),
+        ("soft", [0.0018, 0.1]),
+        ("wide", [0.013, 0.0]),
+    ] {
+        let model = normal(bend, [0.02, 0.083]);
+        let expected = model.classical_rate(1000.0);
+        let row = model.row(name);
+        assert_eq!(row["status"], "ok", "{name}: {row:#}");
+        assert_eq!(row["channels"][0]["near_line"]["over_all_angles"], true);
+        for key in ["rate_per_s", "classical_rate_per_s"] {
+            let off = (number(&row, key) / expected).ln().abs();
+            let within = off < number(&row, "ln_rate_error") && off < 0.03;
+            assert!(within, "{name}, {key}: {off} {row:#}");
+        }
+    }
+}
+
+/// The minimum leaves the line where the force constant changes its sign, and the rate must not
+/// notice.
+#[test]
+fn a_reactant_that_becomes_bent_has_no_step_in_its_rate() {
+    for (name, slope) in [
+        ("bent", -3e-3),
+        ("hardly-bent", -1e-5),
+        ("hardly-straight", 1e-5),
+        ("straight-again", 3e-3),
+    ] {
+        let model = normal([slope, 0.1], [0.02, 0.083]);
+        let expected = model.classical_rate(1000.0);
+        let row = model.row(name);
+        let off = (number(&row, "rate_per_s") / expected).ln();
+        assert!(off.abs() < 0.03, "{name}: {off} {row:#}");
+    }
+}
+
+/// The bend of the crossing is flat between a reactant and a product with opposite slopes.
+#[test]
+fn a_crossing_with_a_flat_bend_has_the_classical_rate() {
+    for (name, share) in [("flat-crossing", 0.0), ("soft-crossing", 1.0)] {
+        // By the slopes along the bonds the crossing has 4/9 of the bend of the reactant and 5/9 of
+        // that of the product.
+        let slope = 0.01;
+        let model = normal([slope, 0.05], [-0.8 * slope + 0.0032 * share, 0.12]);
+        let expected = model.classical_rate(1000.0);
+        let row = model.row(name);
+        let off = (number(&row, "rate_per_s") / expected).ln();
+        assert!(off.abs() < 0.03, "{name}: {off} {row:#}");
+        assert!(row["channels"][0]["near_line"]["crossing"].is_object());
     }
 }
 

@@ -1,18 +1,16 @@
-//! Chirped cosine Hill operator, desingularized turning-point quadrature,
-//! deep-tunnelling endpoint tails and the fixed-energy Goswami factor.
+//! Chirped cosine Hill operator and desingularized turning-point quadrature.
 //!
 //! A chirp schedule `u -> tau(u)` reparametrises the half orbit so that the
 //! cosine basis resolves the slow approach to the turning points. The Hill
-//! operator of the fluctuation determinant is evaluated on that grid, and the
-//! Goswami factor corrects the fixed-energy rate from the action and period of
-//! a family of orbits.
+//! operator of the fluctuation determinant is evaluated on that grid.
+//! The fixed-energy Goswami factor, its orbit family and the endpoint tail
+//! are the rginstanton items of the same names. This module keeps no second copy.
 
-use crate::log_domain::softplus;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
-use rgsafemath_core::{exact_sum_f64, expm1_certified, log1mexp, log_sinh_positive};
+use rgsafemath_core::expm1_certified;
 use std::fmt;
 
-/// Errors of the chirped Hill operator and the Goswami factor.
+/// Errors of the chirped Hill operator and the turning-point quadrature.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SaddleError {
     /// An array or geometry has the wrong dimensions.
@@ -1728,42 +1726,10 @@ pub(crate) fn symmetric_eigenvalues_only(
     Ok(d)
 }
 
-// ============================================================================
-// Goswami Factor for Fixed-Energy LI-NEB & Instanton Paths
-// ============================================================================
-
-/// Semiclassical orbit family classified by the Goswami factor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OrbitFamily {
-    /// `E ≤ V_R`: below the reactant zero-point/electronic floor; closed channel.
-    BelowThreshold,
-    /// Deep-tunnelling regime (`E` near the reactant well bottom or large `S_0 / ℏ`).
-    DeepTunnelling,
-    /// Intermediate curved-barrier tunnelling governed by Dunham anharmonicity.
-    ShallowCurvedTunnelling,
-    /// Near-top barrier regime (`ΔE_‡ = V_‡ − E ≪ ΔV_‡`) where primitive WKB
-    /// overpredicts transmission by up to `2×` and Kemble+Dunham saturates smoothly.
-    NearTopThreshold,
-    /// `E ≥ V_‡`: above-barrier regime.
-    AboveBarrier,
-}
-
-/// Desingularized turning-point quadrature result on `[s_L, s_R]`.
-#[derive(Clone, Copy, Debug)]
-pub struct TurningQuadrature {
-    /// One-way abbreviated action `W(E) = ∫_{s_L}^{s_R} √(2(V(s) − E)) ds`.
-    pub one_way_action: f64,
-    /// Round-trip bounce action `S_0(E) = 2 W(E)`.
-    pub bounce_action: f64,
-    /// Half period `τ_half(E) = −∂W/∂E = ∫_{s_L}^{s_R} ds / √(2(V(s) − E))`.
-    pub half_period: f64,
-    /// Second-order Abel–WKB action moment `I_3(E) = ∫_{s_L}^{s_R} [2(V(s) − E)]^{3/2} ds`,
-    /// satisfying the exact differential hierarchy `dI_3/dE = −3 W(E)`.
-    pub moment_i3: f64,
-    /// Third-order Abel–WKB action moment `I_5(E) = ∫_{s_L}^{s_R} [2(V(s) − E)]^{5/2} ds`,
-    /// satisfying `dI_5/dE = −5 I_3(E)`.
-    pub moment_i5: f64,
-}
+pub use rginstanton::{
+    deep_tunnelling_endpoint_tail, goswami_factor, goswami_factor_two_moment, GoswamiFactor,
+    GoswamiInput, OrbitFamily, TurningQuadrature,
+};
 
 /// Evaluate `W(E)`, `τ_half(E)`, `I_3(E)`, and `I_5(E)` across a turning bracket `[s_left, s_right]`
 /// (`V(s_left) = V(s_right) = E`) using the midpoint trigonometric substitution
@@ -1779,404 +1745,12 @@ pub fn desingularized_turning_quadrature(
     samples: usize,
     potential: impl Fn(f64) -> f64,
 ) -> Result<TurningQuadrature, SaddleError> {
-    let quad =
-        rginstanton::desingularized_turning_quadrature(s_left, s_right, energy, samples, potential)
-            .map_err(|error| match error {
-                rginstanton::SaddleError::NonFinite(name) => SaddleError::NonFinite(name),
-                rginstanton::SaddleError::Invalid(reason) => SaddleError::Invalid(reason),
-                other => SaddleError::Invalid(other.to_string()),
-            })?;
-    Ok(TurningQuadrature {
-        one_way_action: quad.one_way_action,
-        bounce_action: quad.bounce_action,
-        half_period: quad.half_period,
-        moment_i3: quad.moment_i3,
-        moment_i5: quad.moment_i5,
-    })
-}
-
-/// Analytical regularized action and half-period tail `(ΔW_tail, Δτ_half_tail)`
-/// for an endpoint that terminates at `V_end > E` (e.g. near a deep-tunnelling
-/// well bottom or finite-tolerance endpoint).
-///
-/// Exact on a linear turning ramp (`ΔW = √2 / (3 |g_∥|) δV^{3/2}`,
-/// `Δτ_half = √(2 δV) / |g_∥|`) and smoothly bounded when `|g_∥| → 0` at a
-/// stationary reactant minimum via `g_eff = √(g_∥² + (4/9) κ_well δV + g_floor²)`.
-pub fn deep_tunnelling_endpoint_tail(
-    end_energy_gap: f64,
-    parallel_force: f64,
-    well_curvature: f64,
-    floor_gradient: f64,
-) -> Result<(f64, f64), SaddleError> {
-    if !(end_energy_gap.is_finite()
-        && parallel_force.is_finite()
-        && well_curvature.is_finite()
-        && floor_gradient.is_finite()
-        && floor_gradient >= 0.0)
-    {
-        return Err(SaddleError::Invalid(
-            "endpoint tail parameters must be finite with non-negative floor_gradient".into(),
-        ));
-    }
-    if end_energy_gap <= 0.0 {
-        return Ok((0.0, 0.0));
-    }
-    let curv_term = (4.0 / 9.0) * well_curvature.max(0.0) * end_energy_gap;
-    let g_eff =
-        (parallel_force * parallel_force + curv_term + floor_gradient * floor_gradient).sqrt();
-    if !(g_eff.is_finite() && g_eff > 0.0) {
-        return Err(SaddleError::Invalid(
-            "effective endpoint slope vanishes without a positive floor or curvature".into(),
-        ));
-    }
-    let dw_tail = (2.0_f64.sqrt() / 3.0) * end_energy_gap.powf(1.5) / g_eff;
-    let dtau_tail = (2.0 * end_energy_gap).sqrt() / g_eff;
-    Ok((dw_tail, dtau_tail))
-}
-
-/// Inputs to [`goswami_factor`].
-#[derive(Clone, Copy, Debug)]
-pub struct GoswamiInput {
-    /// Tunnelling energy `E`.
-    pub energy: f64,
-    /// Barrier top (saddle) energy `V_‡`.
-    pub barrier_energy: f64,
-    /// Reactant well minimum energy `V_R`.
-    pub reactant_energy: f64,
-    /// Measured one-way abbreviated action `W_raw(E) = ∫ √(2(V − E)) ds`.
-    pub one_way_action: f64,
-    /// Measured half period `τ_half_raw(E) = −∂W/∂E`.
-    pub half_period: f64,
-    /// Optional second-order Abel–WKB action moment `I_3(E) = ∫ [2(V(s) − E)]^{3/2} ds`.
-    /// When provided, activates the two-moment conformal Abel–Dunham reconstruction
-    /// that eliminates `O(ε)` non-Eckart anharmonicity errors for arbitrary `(a_4, a_6)`.
-    pub moment_i3: Option<f64>,
-    /// Reduced Planck constant `ℏ`.
-    pub hbar: f64,
-    /// Optional endpoint energy gaps `δV_end = max(V_end − E, 0)` at the two ends.
-    pub endpoint_gaps: [f64; 2],
-    /// Parallel gradient magnitudes `|g_∥|` at the two ends.
-    pub endpoint_parallel_forces: [f64; 2],
-    /// Local well curvatures `κ_well` at the two ends.
-    pub endpoint_curvatures: [f64; 2],
-    /// Deep-tunnelling gradient floor `g_floor = 0.1 |f_neighbour|`.
-    pub floor_gradient: f64,
-}
-
-impl GoswamiInput {
-    pub fn new(
-        energy: f64,
-        barrier_energy: f64,
-        reactant_energy: f64,
-        one_way_action: f64,
-        half_period: f64,
-        hbar: f64,
-    ) -> Self {
-        Self {
-            energy,
-            barrier_energy,
-            reactant_energy,
-            one_way_action,
-            half_period,
-            moment_i3: None,
-            hbar,
-            endpoint_gaps: [0.0; 2],
-            endpoint_parallel_forces: [1.0; 2],
-            endpoint_curvatures: [0.0; 2],
-            floor_gradient: 0.0,
-        }
-    }
-
-    /// Construct a [`GoswamiInput`] directly from a [`TurningQuadrature`], including
-    /// the higher-order Abel–WKB moment `I_3(E)` for two-moment Dunham reconstruction.
-    pub fn from_turning_quadrature(
-        energy: f64,
-        barrier_energy: f64,
-        reactant_energy: f64,
-        quad: &TurningQuadrature,
-        hbar: f64,
-    ) -> Self {
-        Self::new(
-            energy,
-            barrier_energy,
-            reactant_energy,
-            quad.one_way_action,
-            quad.half_period,
-            hbar,
-        )
-        .with_moment_i3(quad.moment_i3)
-    }
-
-    /// Attach the second-order Abel–WKB moment `I_3(E) = ∫ [2(V − E)]^{3/2} ds`.
-    pub fn with_moment_i3(mut self, moment_i3: f64) -> Self {
-        self.moment_i3 = Some(moment_i3);
-        self
-    }
-
-    pub fn with_endpoint_tails(
-        mut self,
-        endpoint_gaps: [f64; 2],
-        endpoint_parallel_forces: [f64; 2],
-        endpoint_curvatures: [f64; 2],
-        floor_gradient: f64,
-    ) -> Self {
-        self.endpoint_gaps = endpoint_gaps;
-        self.endpoint_parallel_forces = endpoint_parallel_forces;
-        self.endpoint_curvatures = endpoint_curvatures;
-        self.floor_gradient = floor_gradient;
-        self
-    }
-}
-
-/// Non-parametric Goswami factor `G(E) = exp(ln G(E))` and associated invariants.
-///
-/// Multiplying the primitive WKB transmission `exp(−2 W_raw(E) / ℏ)` by `G(E)`
-/// gives the uniform anharmonic transmission probability
-/// `P_Goswami(E) = exp(−2 W_raw(E) / ℏ) · G(E) = 1 / (1 + exp(σ_eff(E)))`.
-#[derive(Clone, Copy, Debug)]
-pub struct GoswamiFactor {
-    /// Dimensionless log correction `ln G(E) = S_0^raw / ℏ − ln(1 + exp(σ_eff))`.
-    pub log_g: f64,
-    /// Multiplicative Goswami factor `G(E) = exp(ln G(E))`.
-    pub g: f64,
-    /// Uniform anharmonic transmission probability `P_Goswami(E) = 1 / (1 + exp(σ_eff))`.
-    pub transmission: f64,
-    /// Primitive WKB transmission `exp(−S_0^raw / ℏ)`.
-    pub primitive_wkb: f64,
-    /// Raw round-trip bounce action `S_0^raw = 2 W_raw`.
-    pub bounce_action_raw: f64,
-    /// Endpoint-tail-corrected round-trip bounce action `S_0^corr = 2 (W_raw + ΔW_tail)`.
-    pub bounce_action_corrected: f64,
-    /// Endpoint-tail-corrected half period `τ_half^corr = τ_half_raw + Δτ_tail`.
-    pub half_period_corrected: f64,
-    /// Dimensionless shape invariant `η_shape = S_0^corr / (2 ΔE_‡ τ_half^corr)`
-    /// (`1/2` for a parabolic top, `< 1/2` for softening barriers such as Eckart/Gaussian).
-    pub eta_shape: f64,
-    /// Optional second-order dimensionless Abel–WKB shape invariant
-    /// `η_2 = I_3 / (3 ΔE_‡ W)` (`1/2` on a parabola, `(2r + 1)/(3(r + 1))` on Eckart).
-    pub eta2_shape: Option<f64>,
-    /// Eckart-null two-moment residual `d_1 − 3 d_2 = ((17 a_4² + 20 a_6)/128) ε² + O(ε³)`,
-    /// which vanishes identically to all orders in `ε` on both Parabolic and Eckart barriers.
-    pub eckart_null_residual: f64,
-    /// Effective barrier shape exponent `p_eff = 2 η_shape / (1 − η_shape)`.
-    pub effective_exponent: f64,
-    /// Derivative-free anharmonicity weight `w_anh` (`0` on a parabola,
-    /// `1` on an Eckart barrier, `3/4` on a Gaussian barrier near the top).
-    pub anharmonic_weight: f64,
-    /// Dunham / Eckart exponent shift `Δσ_Dunham(E)`.
-    pub delta_sigma_dunham: f64,
-    /// Effective reduced barrier action `σ_eff(E) = S_0^corr / ℏ + Δσ_Dunham(E)`.
-    pub sigma_eff: f64,
-    /// Classified semiclassical orbit family.
-    pub orbit_family: OrbitFamily,
-    /// Whether `action_consistency` passed all Legendre and convexity bounds.
-    pub action_consistency: bool,
-}
-
-/// Compute the Goswami factor `G(E) = exp(ln G(E))` and verify `action_consistency`.
-pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError> {
-    if !(input.energy.is_finite()
-        && input.barrier_energy.is_finite()
-        && input.reactant_energy.is_finite()
-        && input.one_way_action.is_finite()
-        && input.half_period.is_finite()
-        && input.hbar.is_finite()
-        && input.hbar > 0.0)
-    {
-        return Err(SaddleError::Invalid(
-            "goswami_factor requires finite energies, action, half_period, and positive hbar"
-                .into(),
-        ));
-    }
-    let delta_v_barrier = input.barrier_energy - input.reactant_energy;
-    if !(delta_v_barrier > 0.0) {
-        return Err(SaddleError::Invalid(
-            "goswami_factor requires barrier_energy > reactant_energy".into(),
-        ));
-    }
-    if input.one_way_action < 0.0 || input.half_period <= 0.0 {
-        return Err(SaddleError::Invalid(
-            "goswami action_consistency failed: negative action or non-positive half_period".into(),
-        ));
-    }
-
-    // Handle closed channel (E ≤ V_R) and above-barrier (E ≥ V_‡) limits cleanly.
-    if input.energy <= input.reactant_energy {
-        return Err(SaddleError::Invalid(
-            "goswami action_consistency failed: energy lies at or below reactant_energy".into(),
-        ));
-    }
-    if input.energy >= input.barrier_energy {
-        return Err(SaddleError::Invalid(
-            "goswami action_consistency failed: sub-barrier path requires energy < barrier_energy"
-                .into(),
-        ));
-    }
-
-    let mut dw_tail_total = 0.0;
-    let mut dtau_tail_total = 0.0;
-    for end in 0..2 {
-        if input.endpoint_gaps[end] > 0.0 {
-            let (dw, dt) = deep_tunnelling_endpoint_tail(
-                input.endpoint_gaps[end],
-                input.endpoint_parallel_forces[end],
-                input.endpoint_curvatures[end],
-                input.floor_gradient,
-            )?;
-            dw_tail_total += dw;
-            dtau_tail_total += dt;
-        }
-    }
-
-    let one_way_action_corr = input.one_way_action + dw_tail_total;
-    let bounce_action_raw = 2.0 * input.one_way_action;
-    let bounce_action_corrected = 2.0 * one_way_action_corr;
-    let half_period_corrected = input.half_period + dtau_tail_total;
-    let delta_e_top = input.barrier_energy - input.energy;
-    let delta_e_reactant = input.energy - input.reactant_energy;
-    let eps = (delta_e_top / delta_v_barrier).clamp(1e-15, 1.0);
-
-    // Dimensionless shape index η_shape = S_0 / (2 ΔE_‡ τ_full) = W / (2 ΔE_‡ τ_half).
-    let eta_shape = bounce_action_corrected / (4.0 * delta_e_top * half_period_corrected);
-    // By Cauchy–Schwarz and barrier convexity, η_shape ∈ (0, 1) for any single-peaked barrier.
-    if !(eta_shape.is_finite() && eta_shape > 0.05 && eta_shape < 0.98) {
-        return Err(SaddleError::Invalid(format!(
-            "goswami action_consistency failed: shape invariant eta_shape = {eta_shape:.4} is outside the physical convexity window (0.05, 0.98)"
-        )));
-    }
-    let effective_exponent = 2.0 * eta_shape / (1.0 - eta_shape);
-
-    // Derivative-free Dunham / Eckart invariants (with full bounce period τ_full = 2 τ_half):
-    // r = √(ΔE_R / ΔV_‡), α_E = ΔE_R τ_full / ℏ = 2 ΔE_R τ_half / ℏ, B_0 = S_0 / (2ℏ) + α_E.
-    let r = (delta_e_reactant / delta_v_barrier).clamp(0.0, 1.0).sqrt();
-    let alpha_e = 2.0 * delta_e_reactant * half_period_corrected / input.hbar;
-    let b0 = 0.5 * bounce_action_corrected / input.hbar + alpha_e;
-    let d1 = 1.0 - 2.0 * eta_shape;
-    // (1 − r)/(1 + r) without the cancellation of 1 − r at the top.
-    let zeta = delta_e_top / delta_v_barrier / ((1.0 + r) * (1.0 + r));
-
-    let (eta2_shape, eckart_null_residual, anharmonic_weight) = if let Some(i3) = input.moment_i3 {
-        if !(i3.is_finite() && i3 > 0.0 && one_way_action_corr > 0.0) {
-            return Err(SaddleError::Invalid(
-                "goswami_factor requires finite positive moment_i3 and action".into(),
-            ));
-        }
-        let eta2 = i3 / (3.0 * delta_e_top * one_way_action_corr);
-        if !(eta2.is_finite() && eta2 > 0.05 && eta2 < 0.98) {
-            return Err(SaddleError::Invalid(format!(
-                "goswami action_consistency failed: second shape invariant eta2_shape = {eta2:.4} is outside (0.05, 0.98)"
-            )));
-        }
-        let d2 = 1.0 - 2.0 * eta2;
-        let eckart_null = d1 - 3.0 * d2;
-        if zeta > 1e-12 {
-            // Two-moment conformal Abel–Dunham reconstruction:
-            //   q_1 = 3(4 d_2 − d_1) = x + 2 x² + O(ε³) with x = (3/8) a_4 ε,
-            //   ζ = (1 − r)/(1 + r) = z_0 + 2 z_0² + O(ε³) with z_0 = (1/4) ε,
-            //   d_1 − 3 d_2 = ((17 a_4² + 20 a_6)/128) ε² + O(ε³) (identically 0 on Parabola & Eckart).
-            let q1 = 3.0 * (4.0 * d2 - d1);
-            let x_inv = ((1.0 + 8.0 * q1).max(0.0).sqrt() - 1.0) / 4.0;
-            let z0_inv = ((1.0 + 8.0 * zeta).max(0.0).sqrt() - 1.0) / 4.0;
-            let w_2mom = if z0_inv > f64::EPSILON {
-                // Exact ratio (5/16) / (1/128) = 40 canceling (17 a_4^2 + 20 a_6)
-                const TWO_MOMENT_SEXTIC_RATIO: f64 = (5.0 / 16.0) / (1.0 / 128.0);
-                (x_inv / z0_inv) + TWO_MOMENT_SEXTIC_RATIO * (eckart_null / eps)
-            } else {
-                0.0
-            };
-            (Some(eta2), eckart_null, w_2mom.clamp(0.0, 4.0))
-        } else {
-            (Some(eta2), eckart_null, 0.0)
-        }
-    } else {
-        // The weight multiplies a relative error of the action or the half
-        // period by 1 / ζ. At this cut the rounding of exact inputs reaches 1e-3.
-        let w_1mom = if zeta > 1e-12 {
-            (d1 / zeta).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        (None, 0.0, w_1mom)
-    };
-
-    // The Eckart shift ln[cosh²(½√(4 b_0² − π²)) / sinh²(α_E)] − S_0/ℏ.
-    let delta_sigma_dunham = if alpha_e > 0.0 && anharmonic_weight > 0.0 {
-        let pi = std::f64::consts::PI;
-        let disc = 4.0 * b0 * b0 - pi * pi;
-        let shift = if disc >= 0.0 {
-            let d_eff = disc.sqrt();
-            exact_sum_f64(&[
-                -(pi * pi) / (d_eff + 2.0 * b0),
-                2.0 * (-d_eff).exp().ln_1p(),
-                -2.0 * log1mexp(2.0 * alpha_e),
-            ])
-        } else {
-            // cosh becomes the cosine of ½√(π² − 4 b_0²). The sine of the
-            // complement keeps its digits as b_0 → 0, where the cosine cancels.
-            let cosine = (2.0 * b0 * b0 / (pi + (-disc).sqrt())).sin();
-            exact_sum_f64(&[
-                2.0 * cosine.ln(),
-                -2.0 * log_sinh_positive(alpha_e),
-                -bounce_action_corrected / input.hbar,
-            ])
-        };
-        anharmonic_weight * shift
-    } else {
-        0.0
-    };
-
-    let s0_raw_over_hbar = bounce_action_raw / input.hbar;
-    let s0_corr_over_hbar = bounce_action_corrected / input.hbar;
-    let sigma_eff = s0_corr_over_hbar + delta_sigma_dunham;
-
-    let log_one_plus_exp = softplus(sigma_eff);
-
-    let log_g = s0_raw_over_hbar - log_one_plus_exp;
-    let g = log_g.exp();
-    let transmission = (-log_one_plus_exp).exp();
-    let primitive_wkb = (-s0_raw_over_hbar).exp();
-
-    let orbit_family = if delta_e_top <= 0.1 * delta_v_barrier || sigma_eff <= 1.5 {
-        OrbitFamily::NearTopThreshold
-    } else if delta_e_reactant <= 0.15 * delta_v_barrier || dw_tail_total > 0.0 || sigma_eff >= 12.0
-    {
-        OrbitFamily::DeepTunnelling
-    } else {
-        OrbitFamily::ShallowCurvedTunnelling
-    };
-
-    Ok(GoswamiFactor {
-        log_g,
-        g,
-        transmission,
-        primitive_wkb,
-        bounce_action_raw,
-        bounce_action_corrected,
-        half_period_corrected,
-        eta_shape,
-        eta2_shape,
-        eckart_null_residual,
-        effective_exponent,
-        anharmonic_weight,
-        delta_sigma_dunham,
-        sigma_eff,
-        orbit_family,
-        action_consistency: true,
-    })
-}
-
-/// Evaluate the two-moment Abel–Dunham Goswami factor directly from a
-/// [`TurningQuadrature`] that includes `W(E)`, `τ_half(E)`, and `I_3(E)`.
-pub fn goswami_factor_two_moment(
-    energy: f64,
-    barrier_energy: f64,
-    reactant_energy: f64,
-    quad: &TurningQuadrature,
-    hbar: f64,
-) -> Result<GoswamiFactor, SaddleError> {
-    let input =
-        GoswamiInput::from_turning_quadrature(energy, barrier_energy, reactant_energy, quad, hbar);
-    goswami_factor(&input)
+    rginstanton::desingularized_turning_quadrature(s_left, s_right, energy, samples, potential)
+        .map_err(|error| match error {
+            rginstanton::SaddleError::NonFinite(name) => SaddleError::NonFinite(name),
+            rginstanton::SaddleError::Invalid(reason) => SaddleError::Invalid(reason),
+            other => SaddleError::Invalid(other.to_string()),
+        })
 }
 
 #[cfg(test)]
@@ -2532,7 +2106,7 @@ mod tests {
         // Violating convexity (η_shape > 1) must be rejected by action_consistency.
         let bad = GoswamiInput::new(0.5, 1.0, 0.0, 5.0, 1.0, 1.0);
         let err = goswami_factor(&bad).unwrap_err();
-        assert!(matches!(err, SaddleError::Invalid(_)), "{err}");
+        assert!(matches!(err, rginstanton::SaddleError::Invalid(_)), "{err}");
     }
 
     #[test]
@@ -2828,6 +2402,99 @@ mod tests {
         assert!(
             err2_q * 100.0 < err1_q,
             "Quartic 2-moment error {err2_q:.3e} should be >100x smaller than 1-moment error {err1_q:.3e}"
+        );
+    }
+
+    #[test]
+    fn the_endpoint_tail_matches_the_linear_ramp_integral() {
+        // The one-way tail is the integral of sqrt(2(δV − g r)) from the
+        // endpoint to the turning point, which is (2 √2 / 3) δV^{3/2} / g.
+        // The half-period tail is √(2 δV) / g. The values are from mpmath
+        // at 50 decimal digits, rounded to the nearest f64.
+        let (action, period) = deep_tunnelling_endpoint_tail(0.25, 1.8, 0.0, 0.0)
+            .expect("a linear ramp has a finite tail");
+        let want_action = 0.065_472_850_109_865_5;
+        let want_period = 0.392_837_100_659_193_1;
+        assert!(
+            (action - want_action).abs() <= 1e-12,
+            "linear action tail {action} vs {want_action}"
+        );
+        assert!(
+            (period - want_period).abs() <= 1e-12,
+            "linear period tail {period} vs {want_period}"
+        );
+    }
+
+    #[test]
+    fn goswami_factor_adds_the_endpoint_tails_to_the_second_moment() {
+        // On V(s) = 1 − |s| at E = 1/2, a ramp of gap d has
+        // W = (2 √2 / 3) d^{3/2}, τ = √(2 d) and I_3 = (4 √2 / 5) d^{5/2}.
+        // I_3 / (3 ΔE W) is 2/5 once both tails are restored.
+        let ramp = |d: f64| {
+            let root = std::f64::consts::SQRT_2;
+            (
+                2.0 * root / 3.0 * d.powf(1.5),
+                root * d.sqrt(),
+                4.0 * root / 5.0 * d.powf(2.5),
+            )
+        };
+        let (gap, depth) = (0.05_f64, 0.5_f64);
+        let (w, tau, i3) = ramp(depth);
+        let (dw, dtau, di3) = ramp(gap);
+        let input = GoswamiInput::new(0.5, 1.0, 0.0, 2.0 * (w - dw), 2.0 * (tau - dtau), 1.0)
+            .with_moment_i3(2.0 * (i3 - di3))
+            .with_endpoint_tails([gap; 2], [1.0; 2], [0.0; 2], 0.0);
+        let got = goswami_factor(&input)
+            .expect("the linear ramp stays inside the shape window")
+            .eta2_shape
+            .expect("the ramp supplies I_3");
+        assert!(
+            (got - 0.4).abs() <= 1e-13,
+            "eta2_shape with endpoint tails is {got}, expected 0.4"
+        );
+    }
+
+    #[test]
+    fn the_endpoint_tail_matches_the_curved_well_integral() {
+        // V(r) = E + 0.25 − 1.8 r + r², integrated from the endpoint to the
+        // turning point. mpmath at 50 digits gives the action and the period.
+        let (action, period) = deep_tunnelling_endpoint_tail(0.25, 1.8, 2.0, 0.0)
+            .expect("a curved well with a positive slope has a finite tail");
+        let want_action = 0.070_163_638_266_056_5;
+        let want_period = 0.44291859512123194;
+        assert!(
+            (action - want_action).abs() <= 1e-12,
+            "curved action tail {action} vs {want_action}"
+        );
+        assert!(
+            (period - want_period).abs() <= 1e-12,
+            "curved period tail {period} vs {want_period}"
+        );
+        let turn = 0.5_f64.sqrt();
+        let quad = desingularized_turning_quadrature(-turn, turn, 0.75, 64, |s| 1.0 - 0.5 * s * s)
+            .unwrap();
+        let factor = goswami_factor(
+            &GoswamiInput::new(0.75, 1.0, 0.0, quad.one_way_action, quad.half_period, 1.0)
+                .with_endpoint_tails([0.25, 0.0], [1.8, 1.0], [2.0, 0.0], 0.0),
+        )
+        .expect("the curved tail stays inside the shape window");
+        let action_gap = factor.bounce_action_corrected - factor.bounce_action_raw - 2.0 * action;
+        let period_gap = factor.half_period_corrected - quad.half_period - period;
+        assert!(
+            action_gap.abs() <= 1e-12 && period_gap.abs() <= 1e-12,
+            "factor tails action {action_gap} period {period_gap}"
+        );
+    }
+
+    #[test]
+    fn the_endpoint_tail_refuses_a_well_that_misses_a_sloped_turning_point() {
+        // g² = 2 κ δV meets E again with slope 0. g² < 2 κ δV never meets E.
+        // Both need a positive floor gradient.
+        let reached = deep_tunnelling_endpoint_tail(0.25, 1.0, 2.0, 0.0);
+        let missed = deep_tunnelling_endpoint_tail(0.25, 0.0, 2.0, 0.0);
+        assert!(
+            reached.is_err() && missed.is_err(),
+            "without a positive floor_gradient the tail accepted a well that reaches the turning point with no slope ({reached:?}) or never reaches it ({missed:?})"
         );
     }
 }

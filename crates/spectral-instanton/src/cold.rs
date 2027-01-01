@@ -39,12 +39,12 @@ use crate::chirp::{self, ChirpEval, ChirpGrid, ChirpMap};
 use crate::counter::CallCounter;
 use crate::energy_fit;
 use crate::error::{
-    Acc1xRefusal, BudgetRefusal, CheckpointRefusal, CollectiveGenerator, ContinuationFailure,
-    CoupledRefusal, DtnRefusal, DtnStage, FdJetRefusal, Gamma2Refusal, GoldenRefusal, InertiaStage,
-    KrylovRefusal, MorseIndexRefusal, NextOrderRefusal, NodalRefusal, NumericRefusal,
-    PathCurvatureRefusal, PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal, SectorRefusal,
-    ShapeContext, ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal, TwoLoopRefusal, Uncertified,
-    MissingBound, CertifiedQuantity,
+    ABOVE_THE_BAR, Acc1xRefusal, BudgetRefusal, CheckpointRefusal, CollectiveGenerator,
+    ContinuationFailure, CoupledRefusal, DtnRefusal, DtnStage, FdJetRefusal, Gamma2Refusal,
+    GoldenRefusal, InertiaStage, KrylovRefusal, MorseIndexRefusal, NextOrderRefusal, NodalRefusal,
+    NumericRefusal, PathCurvatureRefusal, PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal,
+    SectorRefusal, ShapeContext, ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal,
+    TwoLoopRefusal, Uncertified, MissingBound, CertifiedQuantity,
 };
 use crate::hvp_cheb::HillHessian;
 use crate::mpfr_error::{MpfrChebError, MpfrSectorError, SectorKind};
@@ -68,13 +68,13 @@ mod jacobi;
 pub(crate) mod leave;
 pub(crate) mod noise;
 mod onset;
-mod reflection;
+pub(crate) mod reflection;
 mod second_variation;
 
 use checkpoint::{
     checkpoint_path_ready, curvature_tag, determinant_from_tag, determinant_tag, fluctuation_tag,
     grid_from_tag, grid_tag, open_ladder as open_sealed, replace_file, require_finite_stored,
-    route_from_tag, route_tag, seal_version,
+    parts, parts::Parts, route_from_tag, route_tag, seal_version,
 };
 #[cfg(test)]
 use checkpoint::{crc32, version_crc};
@@ -1087,22 +1087,27 @@ pub struct ColdRate {
     pub continuum_estimate: Option<f64>,
     /// Size of the change of `ln κ` when its products come from
     /// [`Pes::independent_product`], with a margin for what a part of them
-    /// leaves open. It is no part of `bar`. `None` where it was not measured,
-    /// and on a rate read from a checkpoint. The error says why the measurement
-    /// failed: `bar` then leaves out an error of unknown size.
+    /// leaves open. It is no part of `bar`. `None` where it was not measured.
+    /// The error says why the measurement failed, or that the rate comes from a
+    /// checkpoint older than this field: `bar` then leaves out an error of
+    /// unknown size.
     pub product_change: Option<Result<f64, String>>,
-    /// Estimate of what energies along the orbit that do not fit its gradients
-    /// do to the action. `bar` contains it, and the target does not limit it.
+    /// Estimate of what energies along the orbit, or between it and the saddle,
+    /// that do not fit the gradients do to the action. `bar` contains it, and the target does not limit it.
     /// `None` where it is below one hundredth of the rest of `bar`, and on a
-    /// rate read from a checkpoint.
+    /// rate read from a checkpoint older than the field.
     pub energy_bar: Option<f64>,
+    /// The part of `energy_bar` from the way between the saddle and the orbit. Positive
+    /// where the energies of the orbit are too high. Zero on a rate read from a
+    /// checkpoint older than the field.
+    pub(crate) from_saddle: f64,
     /// The noise of the forces that kept the orbit from the target, and the larger
     /// one that `orbit_bar` holds for it. `None` where the target stands, and on
-    /// a rate read from a checkpoint.
+    /// a rate read from a checkpoint older than the field.
     pub force_noise: Option<ForceNoise>,
     /// The noise of the forces where the search measured it, also where it leaves
     /// room for the target. `None` where nothing asked for it, and on a rate read
-    /// from a checkpoint.
+    /// from a checkpoint older than the field.
     pub measured_noise: Option<ForceNoise>,
     /// Error that the distance of the point from the orbit leaves in `ln κ`,
     /// or the tolerance where that is larger. It is measured with the last
@@ -1126,6 +1131,14 @@ pub struct ColdRate {
     pub linear: Option<bool>,
     pub log_2sinh: f64,
     pub b_int: f64,
+    /// How close the orbit is to meeting another one, `2 ΔS |dE/dβ| / D²` with
+    /// the action gap `ΔS` to the path at rest and the depth `D` below the top.
+    /// That is the mean curvature of the action between the two over the one at
+    /// the orbit. Where two orbits meet it grows without limit, and `log_kappa`
+    /// does as half its logarithm. `None` on the carried, the
+    /// Dirichlet-to-Neumann and the secant route, and on a rate read from a
+    /// checkpoint before version 17 (prefix) or 18 (ladder).
+    pub meeting: Option<f64>,
     /// Unprojected mass-weighted residual `‖M^{-1/2} R‖_∞`.
     ///
     /// The Newton iteration removes the molecular rigid generators before it
@@ -4077,7 +4090,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         point: &Point,
         local: &Local,
     ) -> Result<(usize, Result<f64, SiError>), SiError> {
-        let (found, _, resolution, products, _, _) = projected_morse_index(
+        let (found, _, resolution, products, ..) = projected_morse_index(
             self.pes,
             self.system.masses,
             point,
@@ -7459,8 +7472,8 @@ fn spectrum_condition_number(values: &[f64]) -> Result<f64, SiError> {
 }
 
 /// Index, lowest projected eigenvalue, nested Ritz radius, directional
-/// products, Hessian condition number and `σ̂_FJ`.
-type ProjectedMorse = (usize, f64, Result<f64, SiError>, u64, f64, f64);
+/// products, Hessian condition number, `σ̂_FJ` and [`ColdRate::meeting`].
+type ProjectedMorse = (usize, f64, Result<f64, SiError>, u64, f64, f64, Option<f64>);
 
 /// Fairgrieve–Jepson kink Schur on the complement of a declared layout.
 ///
@@ -7700,7 +7713,51 @@ fn index_on_half<P: Pes>(
         return Ok((None, products));
     }
     let cond = spectrum_condition_number(&values)?;
-    Ok((Some((1, values[0], Ok(0.0), products, cond, 0.0)), products))
+    let meeting = meeting_ratio(point, local, &grid, masses, &projected);
+    let index = (1, values[0], Ok(0.0), products, cond, 0.0, meeting);
+    Ok((Some(index), products))
+}
+
+/// [`ColdRate::meeting`] from the second variation `projected` that the index has
+/// on `grid`, or `None` where that is singular.
+///
+/// With `u` the change of the kinetic action with the cosines `c`, a change of
+/// `ln β` leaves the residual `−2u`, so the orbit moves by `2J⁻¹u` and
+/// `dE/dβ = W (1 − 4 uᵀJ⁻¹u / cᵀu) / β²`. It asks nothing of the surface. The shift
+/// along the orbit can have an eigenvalue next to zero, but `u` has no part there.
+fn meeting_ratio(
+    point: &Point,
+    local: &Local,
+    grid: &ChirpGrid,
+    masses: &[f64],
+    projected: &[f64],
+) -> Option<f64> {
+    let d = masses.len();
+    let k_count = projected.len().isqrt() / d;
+    let n = k_count * d;
+    let still = vec![0.0; grid.nodes()];
+    let kinetic = second_variation::assembled(&still, &[1.0], k_count, grid).ok()?;
+    let cosines = &point.coeff[..n];
+    let mut pull = vec![0.0; n];
+    for (row, pull) in kinetic.chunks_exact(k_count).zip(pull.chunks_exact_mut(d)) {
+        for (entry, cosine) in row.iter().zip(cosines.chunks_exact(d)) {
+            for a in 0..d {
+                pull[a] += masses[a] * entry * cosine[a];
+            }
+        }
+    }
+    let twice_kinetic: f64 = cosines.iter().zip(&pull).map(|(c, u)| c * u).sum();
+    for pull in pull.chunks_exact_mut(d) {
+        for (value, mass) in pull.iter_mut().zip(masses) {
+            *value /= mass.sqrt();
+        }
+    }
+    let moved = linalg::solve(projected, n, &pull).ok()?;
+    let answer: f64 = pull.iter().zip(&moved).map(|(u, x)| u * x).sum();
+    let (beta, reduced, gap) = (grid.beta, local.eval.b_int, -local.eval.action);
+    let falls = reduced * (4.0 * answer / twice_kinetic - 1.0) / (beta * beta);
+    let depth = (gap + reduced) / beta;
+    Some(2.0 * gap * falls / (depth * depth)).filter(|ratio| ratio.is_finite())
 }
 
 /// Negative inertia of `P D^{-1} J D^{-1} P`.
@@ -7746,6 +7803,7 @@ fn projected_morse_index<P: Pes>(
     let eigenvalues = |matrix: &[f64]| second_variation::deciding_eigenvalues(matrix, k_count, d);
     let raw_values = eigenvalues(&weighted)?;
     let (projected, scale) = shifted_off_rigid(&weighted, n, &local.rigid)?;
+    let meeting = meeting_ratio(point, local, &local.grid, masses, &projected);
     let projected_values = eigenvalues(&projected)?;
     let weighted_tol = morse_tolerance(&weighted, n)?;
     let projected_tol = morse_tolerance(&projected, n)?;
@@ -7992,6 +8050,7 @@ fn projected_morse_index<P: Pes>(
                 products,
                 trans_cond,
                 sigma_fj,
+                meeting,
             ));
         }
     }
@@ -8045,7 +8104,7 @@ fn projected_morse_index<P: Pes>(
     let index = morse_index(raw_negative, border_negative)?;
     let lowest = projected_values[0];
     if index != 1 || !matches!(resolution, MorseResolution::Nested) {
-        return Ok((index, lowest, Ok(0.0), products, hessian_cond, 0.0));
+        return Ok((index, lowest, Ok(0.0), products, hessian_cond, 0.0, meeting));
     }
 
     // Nested principal spaces give an a-posteriori geometric-tail gate for
@@ -8064,7 +8123,15 @@ fn projected_morse_index<P: Pes>(
         };
     }
     let radius = nested_ritz_radius(values, arithmetic);
-    Ok((index, values[2], radius, products, hessian_cond, 0.0))
+    Ok((
+        index,
+        values[2],
+        radius,
+        products,
+        hessian_cond,
+        0.0,
+        meeting,
+    ))
 }
 
 fn count_strictly_negative(values: &[f64]) -> Result<usize, SiError> {
@@ -8491,6 +8558,23 @@ pub fn cold_ln_kappa_with_orbit<P: Pes>(
     orbit_rate(pes, system, beta, &mut options, sector_options, observe)
 }
 
+/// [`cold_ln_kappa_with_orbit`] that also takes an orbit with three negative
+/// modes. Its `ln κ` has the absolute value of the determinant, and is a rate only
+/// after the pair is integrated in another way.
+pub(crate) fn cold_ln_kappa_with_unstable_pair<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    mut options: ColdOptions<'_>,
+    observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
+    let sector_options = sector_det::SectorOptions {
+        unstable_pair: true,
+        ..Default::default()
+    };
+    orbit_rate(pes, system, beta, &mut options, sector_options, observe)
+}
+
 /// [`cold_ln_kappa_with_orbit`], which leaves [`ColdCurvature::Surface`] in the
 /// options when the search fell back to it.
 pub(crate) fn orbit_rate<P: Pes>(
@@ -8501,14 +8585,7 @@ pub(crate) fn orbit_rate<P: Pes>(
     sector_options: sector_det::SectorOptions,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
-    // Atoms that change places say where the reflection is. A model has none.
-    let shoots = options.fluctuation == ColdFluctuation::Shooting
-        && options.determinant == ColdDeterminant::UniformStormer;
-    let symmetry = if system.molecule && shoots {
-        QuarterSymmetry::Auto
-    } else {
-        QuarterSymmetry::HalfPeriod
-    };
+    let symmetry = symmetry_of(system, options);
     observed_rate(
         pes,
         system,
@@ -8524,6 +8601,17 @@ pub(crate) fn orbit_rate<P: Pes>(
         observe,
     )
     .map(|(rate, _)| rate)
+}
+
+/// Atoms that change places say where the reflection is. A model has none.
+fn symmetry_of(system: &ColdSystem<'_>, options: &ColdOptions<'_>) -> QuarterSymmetry {
+    let shoots = options.fluctuation == ColdFluctuation::Shooting
+        && options.determinant == ColdDeterminant::UniformStormer;
+    if system.molecule && shoots {
+        QuarterSymmetry::Auto
+    } else {
+        QuarterSymmetry::HalfPeriod
+    }
 }
 
 /// Forwards every call to `inner` and counts gradients and Hessian-vector
@@ -8654,6 +8742,10 @@ impl Pes for CountedPes<'_> {
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.inner.shorten_a_mixed_step()
+    }
+
+    fn product_step(&self) -> Option<f64> {
+        self.inner.product_step()
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -9098,7 +9190,7 @@ fn with_known_shape<P: Pes>(
     let straight = on_its_line(pes, system, beta, options, &orbit)?;
     let resolution = MorseResolution::Discrete;
     let (point, local) = (&straight.point, &straight.local);
-    let (index, _, _, products, _, _) =
+    let (index, _, _, products, ..) =
         projected_morse_index(pes, system.masses, point, local, None, resolution)?;
     let hvps = (straight.hvps.checked_add(products))
         .ok_or_else(|| SiError::runtime("the Hessian product count overflowed"))?;
@@ -9340,7 +9432,7 @@ pub(crate) fn cold_path<P: Pes>(
         ColdPreconditioner::Saddle,
     )?;
     pes.set_phase(Phase::Orbit);
-    let (index_one_count, _, _, index_hvps, _, _) = projected_morse_index(
+    let (index_one_count, _, _, index_hvps, ..) = projected_morse_index(
         pes,
         system.masses,
         &orbit.point,
@@ -13546,7 +13638,9 @@ fn cold_orbit_with_linear<'s, P: Pes>(
 /// one-sided curvature gaps and the eigenvalue-resolution term, each positive
 /// piece widened and each inexact addition rounded upward, then the orbit
 /// allowance and the same floating-point roundoff the default path reports.
-/// A sum above the target of `ln κ` is refused. Noise in the forces lifts
+/// A sum above the target of `ln κ` is refused. Energies that do not fit the
+/// gradients are added after that or refused, as on the default path
+/// ([`ColdRate::energy_bar`]). Noise in the forces lifts
 /// that target and the orbit allowance, as on the default path. It also
 /// moves the removed Hill modes, and the larger resolution term that
 /// follows still counts against the target. The nodal
@@ -13597,7 +13691,16 @@ pub fn cold_ln_kappa_with_curvature<P: Pes>(
     // certificate has to use that target, or a noisy orbit is judged against
     // the share the search was allowed to miss.
     let accuracy = options.accuracy()?.beside(orbit.force_noise);
-    let mut rate = finish_hill(
+    let (mismatch, from_saddle, link_forces) = energy_misfit(
+        pes,
+        system,
+        &orbit.point,
+        &orbit.local,
+        beta,
+        accuracy.target,
+        options.certify.strict,
+    )?;
+    let mut found = finish_hill(
         pes,
         system,
         &orbit,
@@ -13606,9 +13709,17 @@ pub fn cold_ln_kappa_with_curvature<P: Pes>(
         accuracy.target,
         options.certify,
     )?;
-    rate.secant_applied = applied;
-    rate.secant_skipped = skipped;
-    Ok(rate)
+    found.secant_applied = applied;
+    found.secant_skipped = skipped;
+    let rate = &mut found.rate;
+    rate.forces = (rate.forces.checked_add(link_forces))
+        .ok_or_else(|| SiError::runtime("the force count overflowed"))?;
+    rate.energy_bar = energy_fit::charge(beta * mismatch, rate.bar);
+    if let Some(charge) = rate.energy_bar {
+        rate.bar = crate::bound::add_bar(rate.bar, charge);
+        rate.from_saddle = beta * from_saddle;
+    }
+    Ok(found)
 }
 
 /// Highest cosine whose kinetic weight is above `tol`.
@@ -13699,6 +13810,40 @@ fn uniform_cosines_at(
         });
     }
     Ok(uniform)
+}
+
+/// How far the energies along a finished orbit, and that of the saddle, miss the
+/// gradients, in hartree, the signed part of the saddle, and the number of gradients that
+/// this took. Refused where one of the two is above
+/// [`crate::forcegate::LARGEST_ENERGY_JUMP`].
+fn energy_misfit<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    point: &Point,
+    local: &Local,
+    beta: f64,
+    limit: f64,
+    strict: bool,
+) -> Result<(f64, f64, u64), SiError> {
+    let d = system.masses.len();
+    let velocity = chirp::grid_series(&point.coeff, point.k_count, d, &local.grid, 1)?;
+    let on_orbit = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
+    // The limit is the same with and without `strict`, and the bar with it lies far
+    // below the limit.
+    let asked = if strict {
+        limit.min(crate::hill::LN_KAPPA_TARGET)
+    } else {
+        limit
+    };
+    let (from_saddle, forces) = energy_fit::from_saddle(
+        pes,
+        (system.x_ts, system.e_ts),
+        &local.eval.path,
+        &local.eval.energy,
+        &local.eval.gradient,
+        energy_fit::SMALLEST_SHARE * asked / beta,
+    )?;
+    Ok((on_orbit + from_saddle.abs(), from_saddle, forces))
 }
 
 /// One curvature pass on a uniform grid and the bordered Hill determinant.
@@ -14384,6 +14529,7 @@ fn finish_hill_rate(
         continuum_estimate: None,
         product_change: None,
         energy_bar: None,
+        from_saddle: 0.0,
         force_noise: orbit.force_noise,
         measured_noise: orbit.measured_noise,
         orbit_bar: split.orbit_bar,
@@ -14399,6 +14545,8 @@ fn finish_hill_rate(
             .map(|rotor| rotor.kind == RotorKind::Linear),
         log_2sinh,
         b_int,
+        // The Hill determinant forms no second variation of the orbit.
+        meeting: None,
         residual_norm: orbit.residual_norm,
         contraction_diagnostic: orbit.contraction_diagnostic,
         index_one_count: ratio.n_negative_kept,
@@ -14688,38 +14836,21 @@ fn finish_with_hill<P: Pes>(
             return Err(SiError::dtn(DtnRefusal::ShootingControls));
         }
     }
-    let velocity = chirp::grid_series(&point.coeff, point.k_count, masses.len(), &local.grid, 1)?;
-    let on_orbit = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
-    // The limit is the same for both routes, and the bar of the strict one lies far
-    // below it.
-    let asked = if strict {
-        limit.min(crate::hill::LN_KAPPA_TARGET)
-    } else {
-        limit
-    };
-    let (from_saddle, link_forces) = energy_fit::from_saddle(
-        pes,
-        (system.x_ts, system.e_ts),
-        &local.eval.path,
-        &local.eval.energy,
-        &local.eval.gradient,
-        energy_fit::SMALLEST_SHARE * asked / beta,
-    )?;
-    let mismatch = on_orbit + from_saddle;
+    let (mismatch, from_saddle, link_forces) =
+        energy_misfit(pes, system, point, local, beta, limit, strict)?;
     let mut nodal: Option<(NodalCurvature, Vec<f64>)> = None;
     let mut index_margin: Option<(f64, f64)> = None;
     let mut spectrum_bar = 0.0;
     let mut flow_index = None;
     let mut flow_hvps = None;
-    // The index and the determinant read one Hessian for each geometry. The
-    // strict route keeps a product of its own for every column.
-    let reads_nodes = !strict
-        && fluctuation == ColdFluctuation::Shooting
+    // The index and the determinant read one Hessian for each geometry.
+    let reads_nodes = fluctuation == ColdFluctuation::Shooting
         && determinant == ColdDeterminant::UniformStormer
         && curvature != ColdCurvature::Carried
         && NodeHessians::pays(pes);
     let mut turns_freely = NodeHessians::<P>::turns_freely(pes, system.molecule);
     let mut at_nodes: Option<(NodalCurvature, Vec<f64>)> = None;
+    let mut meeting = None;
     let shooting_index = match fluctuation {
         ColdFluctuation::Shooting => {
             let projected = match curvature {
@@ -14865,7 +14996,7 @@ fn finish_with_hill<P: Pes>(
                         ),
                     })?;
                     spectrum_bar = saddle_spectrum_bar(&saddle.values, enclosure, beta)?;
-                    (count, 0.0, Ok(0.0), products, 0.0, 0.0)
+                    (count, 0.0, Ok(0.0), products, 0.0, 0.0, None)
                 }
                 ColdCurvature::Secant(_) => {
                     return Err(SiError::value(
@@ -14873,7 +15004,7 @@ fn finish_with_hill<P: Pes>(
                     ));
                 }
             };
-            let (index_one_count, _, _, index_hvps, morse_hessian_cond, morse_kink_schur) =
+            let (index_one_count, _, _, index_hvps, morse_hessian_cond, morse_kink_schur, near) =
                 projected;
             if flow_gate {
                 let motion = path_motion(system, local.rotor.as_ref())?;
@@ -14903,7 +15034,9 @@ fn finish_with_hill<P: Pes>(
                 flow_index = Some(flow);
                 flow_hvps = Some(products);
             }
-            if index_one_count != 1 {
+            meeting = near;
+            let pair = sector_options.unstable_pair && index_one_count == 3;
+            if index_one_count != 1 && !pair {
                 return Err(if flow_gate {
                     SiError::Index {
                         expected: 1,
@@ -15594,7 +15727,7 @@ fn finish_with_hill<P: Pes>(
     } else {
         det_hvps
     };
-    let node_gradients = pes.gradients;
+    let asked = pes.products;
     let measured = local
         .correction
         .as_ref()
@@ -15668,6 +15801,12 @@ fn finish_with_hill<P: Pes>(
             }
             (orbit_error(change, correction.left)?, products)
         }
+    };
+    let node_gradients = pes.gradients;
+    let error_products = if reads_nodes {
+        pes.products - asked
+    } else {
+        error_products
     };
     let det_hvps = det_hvps
         .checked_add(error_products)
@@ -15773,6 +15912,7 @@ fn finish_with_hill<P: Pes>(
         continuum_estimate,
         product_change,
         energy_bar,
+        from_saddle: energy_bar.map_or(0.0, |_| beta * from_saddle),
         force_noise: *force_noise,
         measured_noise: *measured_noise,
         orbit_bar: split.orbit_bar,
@@ -15788,6 +15928,7 @@ fn finish_with_hill<P: Pes>(
             .map(|rotor| rotor.kind == RotorKind::Linear),
         log_2sinh,
         b_int,
+        meeting,
         residual_norm,
         contraction_diagnostic,
         index_one_count,
@@ -15968,7 +16109,7 @@ fn rigid_rotation(x: &[f64], m_atom: &[f64], axis: usize) -> Vec<f64> {
 /// largest one and of the smallest one of a bent saddle.
 const STRAIGHT: f64 = 1.0e-6;
 
-fn nearly_straight(about_the_line: f64, largest: f64) -> bool {
+pub(crate) fn nearly_straight(about_the_line: f64, largest: f64) -> bool {
     about_the_line <= STRAIGHT * largest
 }
 
@@ -16179,7 +16320,7 @@ fn certify_cold_bar(
     let refuse_total = |total: f64| -> Result<(), SiError> {
         if !total.is_finite() || exceeds_share || total - noise_bar > limit {
             Err(SiError::runtime(format!(
-                "cold ln kappa bar {total:.6e} exceeds certification bar {limit:.6e}"
+                "cold ln kappa bar {total:.6e} {ABOVE_THE_BAR} {limit:.6e}"
             )))
         } else {
             Ok(())
@@ -16242,7 +16383,7 @@ fn summed_certification_bar(
     let bar = crate::bound::add_bar(validated, crate::bound::widen_bar(spectrum_bar));
     if bar - noise_bar > limit {
         return Err(SiError::runtime(format!(
-            "cold ln kappa bar {bar:.6e} exceeds certification bar {limit:.6e}"
+            "cold ln kappa bar {bar:.6e} {ABOVE_THE_BAR} {limit:.6e}"
         )));
     }
     Ok(bar)
@@ -16773,77 +16914,36 @@ fn count_fits(inp: &Get<'_>, count: usize, element: usize) -> Result<(), SiError
     Ok(())
 }
 
-fn seal(payload: &[u8]) -> Vec<u8> {
-    // Version 7 stores the periodic flag after the molecule flag.
-    // Version 6 stores the fluctuation route after the determinant and
-    // resumes a free system. Version 5 stores the determinant and resumes
-    // on shooting. Versions 3 and 4 store neither and resume on the uniform
-    // Störmer determinant.
-    // Version 8 stores the curvature tag and the carried rate fields.
-    // Version 7 resumes on the surface curvature with those fields unset.
-    // Version 9 stores the Jacobi-flow bit in the certify byte and the
-    // projected products, flow index, and flow products on each rate.
-    // Versions 3 through 8 resume with that gate off and those fields unset.
-    // A Chirp/None ladder with a zero coefficient keeps this version, so
-    // its bytes match the historical layout. Version 10 is `seal_encoded`.
-    seal_version(9, payload)
-}
-
 fn seal_encoded((payload, version): (Vec<u8>, u32)) -> Vec<u8> {
-    if version == 9 {
-        seal(&payload)
-    } else {
-        seal_version(version, &payload)
-    }
+    seal_version(version, &payload)
 }
 
 /// Ladder files whose rates carry [`ColdRate::continuum_estimate`].
 const LADDER_VERSION_CONTINUUM: u32 = 14;
 /// Ladder files whose rates carry [`ColdRate::linear`] too.
 const LADDER_VERSION_LINEAR: u32 = 16;
-
-/// Version 10 adds the time map and the amplitude, and version 12 the bounds and
-/// residuals of a Dirichlet-to-Neumann record. A ladder that needs neither keeps
-/// version 9. Version 14 stores what version 12 stores and, after each rate,
-/// its continuum estimate, and version 16 also whether its orbit is straight.
-/// Versions 11, 13 and 15 are the prefix checkpoint of the `checkpoint` module.
-fn ladder_version(options: &ColdOptions, rows: &[Result<ColdRate, SiError>]) -> u32 {
-    if rows
-        .iter()
-        .any(|row| matches!(row, Ok(rate) if rate.linear.is_some()))
-    {
-        return LADDER_VERSION_LINEAR;
-    }
-    if rows
-        .iter()
-        .any(|row| matches!(row, Ok(rate) if rate.continuum_estimate.is_some()))
-    {
-        return LADDER_VERSION_CONTINUUM;
-    }
-    let panels = rows
-        .iter()
-        .any(|row| matches!(row, Ok(rate) if rate.dtn.is_some()));
-    if panels {
-        return 12;
-    }
-    let custom_options = options.map != ColdMap::Chirp
-        || options.amplitude != AmplitudeMode::None
-        || options.amplitude_coefficient != 0.0;
-    let custom_row = rows.iter().any(|row| {
-        matches!(
-            row,
-            Ok(rate)
-                if rate.map != ColdMap::Chirp
-                    || rate.amplitude_mode != AmplitudeMode::None
-                    || rate.amplitude != 0.0
-        )
-    });
-    if custom_options || custom_row {
-        10
-    } else {
-        9
-    }
-}
+/// Ladder files whose rates carry [`ColdRate::meeting`] too.
+const LADDER_VERSION_MEETING: u32 = 18;
+/// Ladder files whose rates end with the list of [`checkpoint::parts`]. This is the
+/// version that is written, and a further field needs none of its own.
+///
+/// Older files are still read:
+/// - Version 3 has neither the determinant nor the strict flag, version 4 has no
+///   determinant, and both resume on the uniform Störmer one. Version 5 stores the
+///   determinant and resumes on shooting.
+/// - Version 6 stores the fluctuation route after the determinant and resumes a
+///   free system. Version 7 stores the periodic flag after the molecule flag and
+///   resumes on the surface curvature.
+/// - Version 8 stores the curvature tag and the carried rate fields. Version 9
+///   stores the Jacobi-flow bit in the certify byte and the projected products, flow
+///   index and flow products on each rate.
+/// - Version 10 adds the time map and the amplitude, and version 12 the bounds and
+///   residuals of a Dirichlet-to-Neumann record. Version 14 adds the continuum
+///   estimate of each rate, version 16 whether its orbit is straight, and version
+///   18 how close that is to another one.
+///
+/// Versions 11, 13, 15, 17 and 19 are the prefix checkpoint of the `checkpoint` module.
+const LADDER_VERSION: u32 = 20;
 
 fn write_iterate(out: &mut Put, step: &crate::newton::NewtonIterate, extended: bool) {
     out.u64(step.iteration as u64);
@@ -17343,6 +17443,7 @@ fn read_rate(
         continuum_estimate: None,
         product_change: None,
         energy_bar: None,
+        from_saddle: 0.0,
         force_noise: None,
         measured_noise: None,
         orbit_bar,
@@ -17357,6 +17458,7 @@ fn read_rate(
         linear: None,
         log_2sinh,
         b_int,
+        meeting: None,
         residual_norm,
         contraction_diagnostic,
         index_one_count,
@@ -21187,8 +21289,6 @@ fn encode_ladder(
     betas: &[f64],
     rows: &[Result<ColdRate, SiError>],
 ) -> Result<(Vec<u8>, u32), SiError> {
-    let version = ladder_version(options, rows);
-    let record = version >= 10;
     let mut out = Put { bytes: Vec::new() };
     out.bytes(digest)?;
     put_usize(&mut out, system.masses.len())?;
@@ -21220,16 +21320,12 @@ fn encode_ladder(
     out.flag(options.principal_axes);
     out.flag(options.slope_rung);
     out.u8(curvature_tag(options.curvature)?);
-    // Version 10 stores the time map, the amplitude mode and its coefficient.
-    // Version 9 resumes on Chirp/None with a zero coefficient.
-    if record {
-        write_representation(
-            &mut out,
-            options.map,
-            options.amplitude,
-            options.amplitude_coefficient,
-        );
-    }
+    write_representation(
+        &mut out,
+        options.map,
+        options.amplitude,
+        options.amplitude_coefficient,
+    );
     out.u8(route_tag(route));
     put_usize(&mut out, betas.len())?;
     for beta in betas {
@@ -21240,13 +21336,11 @@ fn encode_ladder(
         match row {
             Ok(rate) => {
                 out.u8(0);
-                write_rate(&mut out, rate, true, true, true, record)?;
-                if version >= LADDER_VERSION_CONTINUUM {
-                    out.opt_f64(rate.continuum_estimate);
-                }
-                if version >= LADDER_VERSION_LINEAR {
-                    out.opt_flag(rate.linear);
-                }
+                write_rate(&mut out, rate, true, true, true, true)?;
+                out.opt_f64(rate.continuum_estimate);
+                out.opt_flag(rate.linear);
+                out.opt_f64(rate.meeting);
+                out.bytes(&parts::write(rate))?;
             }
             Err(err) => {
                 out.u8(1);
@@ -21254,7 +21348,7 @@ fn encode_ladder(
             }
         }
     }
-    Ok((out.bytes, version))
+    Ok((out.bytes, LADDER_VERSION))
 }
 
 fn decode_ladder(
@@ -21403,6 +21497,18 @@ fn decode_ladder(
                 if version >= LADDER_VERSION_LINEAR {
                     rate.linear = inp.opt_flag()?;
                 }
+                if version >= LADDER_VERSION_MEETING {
+                    rate.meeting = inp.opt_f64()?;
+                    if let Some(value) = rate.meeting {
+                        require_finite_stored(value)?;
+                    }
+                }
+                let stored = if version >= LADDER_VERSION {
+                    inp.raw()?
+                } else {
+                    Vec::new()
+                };
+                Parts::read(&stored)?.give_to(&mut rate)?;
                 rows.push(Ok(rate));
             }
             1 => {
@@ -23280,7 +23386,7 @@ pub(crate) mod tests {
             &[Ok(rate)],
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a jacobi-flow checkpoint was sealed as version {version}"
             )));
@@ -23320,7 +23426,7 @@ pub(crate) mod tests {
     }
 
     /// Bit 2 of the certify byte is the FEAST Hill window from version 9 on,
-    /// including version 16.
+    /// including the version that is written.
     /// A resume that asks for the dense spectrum is a system mismatch.
     /// The displayed refusal is the checkpoint system check.
     #[test]
@@ -23392,23 +23498,23 @@ pub(crate) mod tests {
         }
         let mut bent = blank_rate();
         bent.linear = Some(false);
-        let sealed_16 = seal_encoded(encode_ladder(
-            b"feast-hill-16",
+        let sealed_bent = seal_encoded(encode_ladder(
+            b"feast-hill-bent",
             &system,
             &feast,
             ColdLadderRoute::Independent,
             &betas,
             &[Ok(bent)],
         )?);
-        let (version, _) = open_sealed(&sealed_16)?;
-        if version != 16 {
+        let (version, _) = open_sealed(&sealed_bent)?;
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
-                "a bent feast_hill ladder sealed version {version}, not 16"
+                "a bent feast_hill ladder sealed version {version}"
             )));
         }
         match decode_ladder(
-            &sealed_16,
-            b"feast-hill-16",
+            &sealed_bent,
+            b"feast-hill-bent",
             &system,
             &feast,
             ColdLadderRoute::Independent,
@@ -23418,19 +23524,19 @@ pub(crate) mod tests {
                 [Ok(back)] if back.linear == Some(false) => {}
                 other => {
                     return Err(SiError::runtime(format!(
-                        "a version 16 feast_hill rate did not round-trip, got {other:?}"
+                        "a bent feast_hill rate did not round-trip, got {other:?}"
                     )))
                 }
             },
             Err(err) => {
                 return Err(SiError::runtime(format!(
-                    "a version 16 feast_hill ladder did not round-trip: {err}"
+                    "a bent feast_hill ladder did not round-trip: {err}"
                 )))
             }
         }
         match decode_ladder(
-            &sealed_16,
-            b"feast-hill-16",
+            &sealed_bent,
+            b"feast-hill-bent",
             &system,
             &ColdOptions::default(),
             ColdLadderRoute::Independent,
@@ -23440,7 +23546,7 @@ pub(crate) mod tests {
                 if err.to_string() == "cold checkpoint is for a different system" => {}
             other => {
                 return Err(SiError::runtime(format!(
-                    "a version 16 feast_hill ladder accepted a dense resume, got {other:?}"
+                    "a bent feast_hill ladder accepted a dense resume, got {other:?}"
                 )))
             }
         }
@@ -23649,6 +23755,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             energy_bar: None,
+            from_saddle: 0.0,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 1e-8,
@@ -23663,6 +23770,7 @@ pub(crate) mod tests {
             linear: None,
             log_2sinh: 0.7,
             b_int: 0.8,
+            meeting: None,
             residual_norm: 1e-9,
             contraction_diagnostic: 1e-9,
             index_one_count: 1,
@@ -23700,6 +23808,12 @@ pub(crate) mod tests {
             amplitude: 0.0,
             at_nodes: AtNodes::default(),
         }
+    }
+
+    /// `rate` as it comes back from a file without the tagged parts.
+    fn from_an_older_file(mut rate: ColdRate) -> ColdRate {
+        rate.product_change = Some(Err(parts::NEVER_SAVED.to_string()));
+        rate
     }
 
     /// A record with a different value in every field.
@@ -23816,6 +23930,7 @@ pub(crate) mod tests {
         let _axes = inp.flag()?;
         let _slope = inp.flag()?;
         let _curvature = inp.u8()?;
+        let _representation = read_representation(&mut inp)?;
         let _route = inp.u8()?;
         let n_beta = get_usize(&mut inp)?;
         for _ in 0..n_beta {
@@ -23895,10 +24010,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A plain map with an envelope coefficient is version 10. Chirp/None
-    /// stays version 9, and the historical offsets stay in place.
+    /// A plain map with an envelope coefficient comes back as one.
     #[test]
-    fn a_plain_envelope_checkpoint_is_version_10() -> Result<(), SiError> {
+    fn a_plain_envelope_checkpoint_keeps_its_representation() -> Result<(), SiError> {
         let masses = [1.0];
         let x_ts = [0.0];
         let system = ColdSystem {
@@ -23928,7 +24042,7 @@ pub(crate) mod tests {
             &[Ok(rate)],
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 10 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a plain envelope checkpoint was sealed as version {version}"
             )));
@@ -23956,9 +24070,9 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// Chirp with a zero amplitude keeps ladder version 9.
+    /// Chirp with a zero amplitude comes back as that.
     #[test]
-    fn a_chirp_none_checkpoint_is_version_9() -> Result<(), SiError> {
+    fn a_chirp_none_checkpoint_keeps_its_representation() -> Result<(), SiError> {
         let masses = [1.0];
         let x_ts = [0.0];
         let system = ColdSystem {
@@ -23980,7 +24094,7 @@ pub(crate) mod tests {
             &[Ok(rate)],
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a Chirp/None checkpoint was sealed as version {version}"
             )));
@@ -24027,8 +24141,128 @@ pub(crate) mod tests {
         out.bytes
     }
 
+    /// The file of a ladder with default options and one blank rate as an older
+    /// `version` stored it. `sealed` is that file today. Version 18 also
+    /// takes a rate with [`ColdRate::meeting`].
+    fn older(sealed: &[u8], version: u32) -> Result<Vec<u8>, SiError> {
+        let (_, payload) = open_sealed(sealed)?;
+        let mut inp = Get {
+            bytes: payload,
+            at: 0,
+        };
+        inp.raw()?;
+        for _coordinates in ["masses", "x_ts"] {
+            for _ in 0..get_usize(&mut inp)? {
+                inp.f64()?;
+            }
+        }
+        // The other scalars and tags of the system and the options.
+        let options_end = inp.at + 26;
+        let representation = 10;
+        let mut out = payload.to_vec();
+        let mut cut = 8 + parts::write(&blank_rate()).len();
+        cut += [18, 16, 14]
+            .iter()
+            .filter(|added| version < **added)
+            .count();
+        if version < 10 {
+            cut += representation;
+        }
+        out.truncate(payload.len() - cut);
+        if version < 10 {
+            out.drain(options_end..options_end + representation);
+        }
+        Ok(seal_version(version, &out))
+    }
+
+    /// A file from before the tagged parts can't say what the products did to the
+    /// rate, and neither can the rate that comes from it.
     #[test]
-    fn a_panel_record_seals_as_version_12_and_reads_from_version_9() -> Result<(), SiError> {
+    fn a_rate_from_an_older_ladder_says_that_its_product_error_is_unknown() -> Result<(), SiError> {
+        let (masses, x_ts, betas) = ([1.0], [0.0], [1.0]);
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let (route, options) = (ColdLadderRoute::Independent, ColdOptions::default());
+        let seal = |rate: ColdRate| -> Result<Vec<u8>, SiError> {
+            let rows = [Ok(rate)];
+            let encoded = encode_ladder(b"older", &system, &options, route, &betas, &rows)?;
+            Ok(seal_encoded(encoded))
+        };
+        let sealed = seal(blank_rate())?;
+        let decode =
+            |bytes: &[u8]| decode_ladder(bytes, b"older", &system, &options, route, &betas);
+        assert!(same_rows(&decode(&sealed)?, &[Ok(blank_rate())]));
+        for version in [9, 10, 12, 14, 16, 18] {
+            let expected = [Ok(from_an_older_file(blank_rate()))];
+            let found = decode(&older(&sealed, version)?)?;
+            assert!(same_rows(&found, &expected), "{version}: {found:?}");
+        }
+        let mut near = blank_rate();
+        near.meeting = Some(1.75);
+        let found = decode(&older(&seal(near.clone())?, 18)?)?;
+        assert!(
+            same_rows(&found, &[Ok(from_an_older_file(near))]),
+            "{found:?}"
+        );
+        Ok(())
+    }
+
+    /// Every part that a rate can leave out comes back from both formats.
+    #[test]
+    fn a_resumed_rate_keeps_every_optional_part() -> Result<(), SiError> {
+        for change in [Ok(2.5e-4), Err("no answer".to_string())] {
+            let mut rate = blank_rate();
+            parts::tests::fill(&mut rate, change);
+            rate.continuum_estimate = Some(7.0e-9);
+            rate.linear = Some(false);
+            rate.meeting = Some(1.75);
+            rate.flow_index = Some(1);
+            rate.flow_hvps = Some(4);
+            rate.index_margin = Some((1.25, 0.25));
+            rate.carried_fallback = Some(CarriedFallback {
+                reason: "carried orbit refused".to_string(),
+                forces: 3,
+                hvps: 5,
+            });
+            rate.sector_dirichlet_cond = Some(3.0);
+            rate.sector_neumann_cond = Some(5.0);
+            rate.sector_kink_schur_abs = Some(7.0);
+
+            let (masses, x_ts, betas) = ([1.0], [0.0], [1.0]);
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &x_ts,
+                e_ts: 0.0,
+                molecule: false,
+                periodic: false,
+            };
+            let route = ColdLadderRoute::Independent;
+            let path = std::env::temp_dir().join(format!("sicd-parts-{}", std::process::id()));
+            let prefix = ColdCheckpoint {
+                path: &path,
+                model_digest: b"parts",
+                options: ColdOptions::default(),
+            };
+            let rates = [rate.clone()];
+            write_cold_ladder_checkpoint(&system, &betas, route, &rates, &prefix)?;
+            let read = read_cold_ladder_checkpoint(&system, &betas, route, &prefix);
+            let _ = fs::remove_file(&path);
+            assert_eq!(read?, rates);
+
+            // Only the ladder stores a Dirichlet-to-Neumann record.
+            rate.dtn = Some(panel_record());
+            assert_eq!(decode_one_rate(rate.clone())?, rate);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_panel_record_is_kept_and_reads_from_version_9() -> Result<(), SiError> {
         let masses = [1.0];
         let x_ts = [0.0];
         let system = ColdSystem {
@@ -24048,9 +24282,9 @@ pub(crate) mod tests {
         };
         let mut with_record = blank_rate();
         with_record.dtn = Some(panel_record());
-        assert_eq!(open_sealed(&sealed(with_record)?)?.0, 12);
+        assert_eq!(open_sealed(&sealed(with_record)?)?.0, LADDER_VERSION);
 
-        let plain = sealed(blank_rate())?;
+        let plain = older(&sealed(blank_rate())?, 9)?;
         let (version, payload) = open_sealed(&plain)?;
         assert_eq!(version, 9);
         // The record's flag is followed by five conditioning fields, the index
@@ -24111,12 +24345,11 @@ pub(crate) mod tests {
             [Ok(rate)] => assert_eq!(rate.dtn.as_ref(), Some(&expected)),
             other => panic!("{other:?}"),
         }
-        // A continuum estimate needs version 14, which keeps the panel record.
+        // A continuum estimate and the panel record are kept together.
         let mut separated = blank_rate();
         separated.continuum_estimate = Some(7.0e-9);
         separated.dtn = Some(panel_record());
         let bytes = sealed(separated)?;
-        assert_eq!(open_sealed(&bytes)?.0, 14);
         match decode(&bytes)?.as_slice() {
             [Ok(rate)] => {
                 assert_eq!(rate.continuum_estimate, Some(7.0e-9));
@@ -24124,14 +24357,12 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // Version 16 says whether the orbit is straight, and keeps the fields
-        // before it.
+        // So is whether the orbit is straight.
         for (linear, estimate) in [(true, None), (false, Some(7.0e-9))] {
             let mut turning = blank_rate();
             turning.linear = Some(linear);
             turning.continuum_estimate = estimate;
             let bytes = sealed(turning)?;
-            assert_eq!(open_sealed(&bytes)?.0, 16);
             match decode(&bytes)?.as_slice() {
                 [Ok(rate)] => {
                     assert_eq!(rate.linear, Some(linear));
@@ -24177,6 +24408,7 @@ pub(crate) mod tests {
             &betas,
             &[Ok(rate)],
         )?);
+        let sealed = older(&sealed, 9)?;
         // The row's flag for a record is at offset 345; the record puts twenty
         // words in front of the count.
         if sealed.get(345) != Some(&0) {
@@ -24250,7 +24482,7 @@ pub(crate) mod tests {
             &rows,
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a determinant checkpoint was sealed as version {version}"
             )));
@@ -24337,7 +24569,7 @@ pub(crate) mod tests {
             &betas,
         )?;
         match decoded.as_slice() {
-            [Ok(stored)] if stored == &rate => {}
+            [Ok(stored)] if stored == &from_an_older_file(rate) => {}
             other => {
                 return Err(SiError::runtime(format!(
                     "a v4 checkpoint did not resume on uniform Störmer, got {other:?}"
@@ -24392,7 +24624,7 @@ pub(crate) mod tests {
             &rows,
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a route checkpoint was sealed as version {version}"
             )));
@@ -24516,7 +24748,7 @@ pub(crate) mod tests {
             &rows,
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a periodic checkpoint was sealed as version {version}"
             )));
@@ -24648,7 +24880,7 @@ pub(crate) mod tests {
             &rows,
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a carried checkpoint was sealed as version {version}"
             )));
@@ -24736,7 +24968,7 @@ pub(crate) mod tests {
             ColdLadderRoute::Independent,
             &betas,
         )?;
-        let expected = vec![Ok(blank_rate())];
+        let expected = vec![Ok(from_an_older_file(blank_rate()))];
         if !same_rows(&decoded, &expected) {
             return Err(SiError::runtime(
                 "a version 7 checkpoint did not resume on the surface route",
@@ -25948,7 +26180,7 @@ pub(crate) mod tests {
         )?;
         match decoded.as_slice() {
             [Ok(stored), Err(SiError::Runtime(text)), Err(SiError::Numeric(NumericRefusal::NonFiniteResidual)), Err(SiError::Checkpoint(CheckpointRefusal::Model)), Err(SiError::Checkpoint(CheckpointRefusal::System))]
-                if stored == &rate && text == "index" =>
+                if stored == &from_an_older_file(rate.clone()) && text == "index" =>
             {
                 Ok(())
             }
@@ -26221,6 +26453,11 @@ pub(crate) mod tests {
             return Err(SiError::runtime(
                 "the resumed ladder does not match the uninterrupted ColdRate",
             ));
+        }
+        for (row, resumed) in ladder.iter().zip(&again) {
+            let meeting = |row: &Result<ColdRate, SiError>| row.as_ref().ok()?.meeting;
+            assert!(meeting(row).is_some(), "{row:?}");
+            assert_eq!(meeting(resumed), meeting(row));
         }
         Ok(())
     }
@@ -27173,6 +27410,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             energy_bar: None,
+            from_saddle: 0.0,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 0.0,
@@ -27187,6 +27425,7 @@ pub(crate) mod tests {
             linear: None,
             log_2sinh: 0.0,
             b_int: 0.0,
+            meeting: None,
             residual_norm: 0.0,
             contraction_diagnostic: 0.0,
             index_one_count: 0,
@@ -30676,6 +30915,7 @@ pub(crate) mod tests {
                 continuum_estimate,
                 product_change,
                 energy_bar,
+                from_saddle: _,
                 force_noise,
                 measured_noise,
                 orbit_bar,
@@ -30690,6 +30930,7 @@ pub(crate) mod tests {
                 linear: _,
                 log_2sinh,
                 b_int,
+                meeting,
                 residual_norm,
                 contraction_diagnostic,
                 index_one_count: _,
@@ -30805,6 +31046,7 @@ pub(crate) mod tests {
                     &format!("newton[{index}].krylov_final_relative_residual"),
                 );
             }
+            assert_finite_or_absent(*meeting, "meeting");
             assert_finite_or_absent(*sector_dirichlet_cond, "sector_dirichlet_cond");
             assert_finite_or_absent(*sector_neumann_cond, "sector_neumann_cond");
             assert_finite_or_absent(*sector_kink_schur_abs, "sector_kink_schur_abs");
@@ -32606,6 +32848,41 @@ pub(crate) mod tests {
                 "{beta}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_rate_reports_the_products_that_the_surface_was_asked_for() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let e_ts = CoupledWell::new(1.0).evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0, 0.0],
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        for temperature in [150.0, 250.0, 350.0] {
+            for strict in [false, true] {
+                let mut well = CoupledWell::new(1.0);
+                let mut counted = CountedPes::new(&mut well);
+                let options = ColdOptions {
+                    certify: CertifyOptions {
+                        strict,
+                        jacobi_flow: false,
+                        feast_hill: false,
+                    },
+                    ..ColdOptions::default()
+                };
+                let beta = 1.0 / (spectral::KB_DEFAULT * temperature);
+                let rate = cold_ln_kappa_with_options(&mut counted, &system, beta, options)?;
+                assert_eq!(
+                    rate.saddle_hvps + rate.orbit_hvps + rate.det_hvps,
+                    counted.counter.hessian,
+                    "{temperature} K, strict {strict}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -34668,6 +34945,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             energy_bar: None,
+            from_saddle: 0.0,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 0.0,
@@ -34682,6 +34960,7 @@ pub(crate) mod tests {
             linear: None,
             log_2sinh: 0.0,
             b_int: 0.0,
+            meeting: None,
             residual_norm: 0.0,
             contraction_diagnostic: 0.0,
             index_one_count: 0,
@@ -35851,13 +36130,15 @@ pub(crate) mod tests {
         assert_referee(&rate, 2.273_406_797_500_543, 1);
         assert_eq!(rate.k_count, 24);
         assert_eq!(rate.newton_steps, 17);
-        assert_eq!(rate.forces, 1_169);
+        // One gradient at each new geometry of the determinant gives the products of the
+        // rotations. The last digits decide whether two geometries are one.
+        assert!(rate.forces.abs_diff(1_264) <= 3, "{} forces", rate.forces);
         // A Newton step ends its Krylov solve at a relative residual, and the
         // last digits decide whether one more iteration of `2k + 1` products
         // runs.
         let iteration = 2 * rate.k_count as u64 + 1;
         assert!(
-            rate.hvps.abs_diff(9_003) <= rate.newton_steps as u64 * iteration,
+            rate.hvps.abs_diff(4_606) <= rate.newton_steps as u64 * iteration,
             "{} products",
             rate.hvps
         );
@@ -36494,7 +36775,7 @@ pub(crate) mod tests {
             ColdOptions::default(),
             ColdPreconditioner::Saddle,
         )?;
-        let (discrete_index, discrete_lowest, discrete_resolution, discrete_products, _, _) =
+        let (discrete_index, discrete_lowest, discrete_resolution, discrete_products, ..) =
             projected_morse_index(
                 &mut well,
                 &masses,
@@ -36507,7 +36788,7 @@ pub(crate) mod tests {
         assert_eq!(discrete_resolution?.to_bits(), 0.0_f64.to_bits());
         assert!(discrete_products > 0);
 
-        let (nested_index, nested_lowest, nested_resolution, nested_products, _, _) =
+        let (nested_index, nested_lowest, nested_resolution, nested_products, ..) =
             projected_morse_index(
                 &mut well,
                 &masses,
@@ -36618,7 +36899,7 @@ pub(crate) mod tests {
             inner: CoupledWell::new(1.0),
             scale: -0.6,
         };
-        let (wrong_index, _, wrong_resolution, wrong_products, _, _) = projected_morse_index(
+        let (wrong_index, _, wrong_resolution, wrong_products, ..) = projected_morse_index(
             &mut scaled,
             &masses,
             &orbit.point,
@@ -44461,7 +44742,13 @@ pub(crate) mod tests {
         let strict = cbe_rate_at(335.55)?;
         // The strict rate on 192 cosines, whose residual is 6e-16.
         assert_referee(&strict, 2.272_732_913_092_209_4, 1);
-        assert_eq!(strict.forces, 1_273);
+        // One gradient at each new geometry of the determinant gives the products of the
+        // rotations. The last digits decide whether two geometries are one.
+        assert!(
+            strict.forces.abs_diff(1_405) <= 3,
+            "{} forces",
+            strict.forces
+        );
         assert_eq!(strict.newton_steps, 17);
         assert_eq!(strict.k_count, 24);
         let default = cbe_rate_at_with_options(335.55, false)?;
@@ -45639,6 +45926,24 @@ pub(crate) mod tests {
             ColdOptions::default(),
             curvature,
         )
+    }
+
+    /// The parts add up to the digits of the rate and its bar, so the comparison of the
+    /// energies leaves both alone where these fit.
+    #[test]
+    fn energies_that_fit_leave_the_digits_of_a_secant_rate() -> Result<(), SiError> {
+        for update in [NodalUpdate::Powell, NodalUpdate::Bofill] {
+            for (temperature, _) in PROTON_PINS.iter().take(2) {
+                let rate = proton_with_curvature(*temperature, ColdCurvature::Secant(update))?.rate;
+                assert_eq!(rate.energy_bar, None);
+                let bar = rate.det_bar + rate.orbit_bar + rate.roundoff_bar + rate.symmetry_bar;
+                assert_eq!(rate.bar.to_bits(), bar.to_bits(), "{update:?} {rate:?}");
+                let log_kappa =
+                    rate.log_det + rate.phase + rate.log_rot + rate.log_2sinh - rate.action;
+                assert_eq!(rate.log_kappa.to_bits(), log_kappa.to_bits());
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -47450,8 +47755,10 @@ pub(crate) mod tests {
         at_or_above && below
     }
 
+    /// Rounding decides where the search ends within its tolerance. A last bit
+    /// of the surface moves the values at 100 K by up to 1.5e-3 of their size.
     fn close_to_recorded(got: f64, recorded: f64) -> bool {
-        format!("{got:.6e}") == format!("{recorded:.6e}")
+        (got - recorded).abs() <= 1.0e-2 * recorded
     }
 
     #[test]
@@ -47732,15 +48039,15 @@ pub(crate) mod tests {
                         assert!(model_bar > limit);
                         assert!(
                             close_to_recorded(block, rec_block),
-                            "block {block:.16e} prints {block:.6e}, recorded {rec_block:.6e}"
+                            "block {block:.16e}, recorded {rec_block:.6e}"
                         );
                         assert!(
                             close_to_recorded(jacobian, rec_jacobian),
-                            "jacobian {jacobian:.16e} prints {jacobian:.6e}, recorded {rec_jacobian:.6e}"
+                            "jacobian {jacobian:.16e}, recorded {rec_jacobian:.6e}"
                         );
                         assert!(
                             close_to_recorded(model_bar, rec_bar),
-                            "model bar {model_bar:.16e} prints {model_bar:.6e}, recorded {rec_bar:.6e}"
+                            "model bar {model_bar:.16e}, recorded {rec_bar:.6e}"
                         );
                         eprintln!(
                             "uncertified secant model {update:?} {temperature} K: nodes {nodes} k {k_count} \

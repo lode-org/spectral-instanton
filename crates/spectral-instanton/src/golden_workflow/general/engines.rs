@@ -67,6 +67,7 @@ impl Opened<'_> {
                         &state.config,
                         Some(HvpMethod::FourCall),
                         Some(FOUR_CALL_STEP_BOHR),
+                        0.0,
                         false,
                         None,
                         &minimum,
@@ -175,7 +176,7 @@ fn noise_at(
     }
     let of_one = FOURTH.iter().map(|share| share * share).sum::<f64>() * LINES as f64;
     let [energy, force] = squares.map(|square| (square / of_one).sqrt());
-    if !(force < MOST_NOISE) {
+    if force.is_nan() || force >= MOST_NOISE {
         return Err(none(&format!(
             "the forces of the engine change by {force:.0e} hartree/bohr from one geometry to the \
              next, and a surface can be learned up to {MOST_NOISE:.0e}"

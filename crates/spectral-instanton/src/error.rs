@@ -1670,6 +1670,9 @@ impl fmt::Display for RpiPcRefusal {
     }
 }
 
+/// In the refusal of a rate whose bar is too wide.
+pub(crate) const ABOVE_THE_BAR: &str = "exceeds certification bar";
+
 impl SiError {
     /// Whether the table of a determinant has no series in the time step. The
     /// cause then lies in the curvature along the orbit. Noise of the products
@@ -1684,6 +1687,11 @@ impl SiError {
                     | SectorRefusal::CurvatureUnresolved { .. }
             )
         )
+    }
+
+    /// Whether a rate was refused because its bar is above the largest one.
+    pub(crate) fn is_above_the_bar(&self) -> bool {
+        matches!(self, Self::Runtime(reason) if reason.contains(ABOVE_THE_BAR))
     }
 
     /// Whether a determinant was refused for noise of its products.

@@ -422,6 +422,31 @@ fn the_bar_covers_barriers_that_are_not_symmetric_eckart() {
     }
 }
 
+/// The orbit of the symmetric Eckart barrier `V sech²` has the energy `V/ρ²` at
+/// `β = ρβ_c`, and the curvature of its action follows from that.
+#[test]
+fn the_ratio_of_the_curvatures_of_the_action_is_that_of_the_eckart_barrier() {
+    let mut eckart = Eckart::from_opacity(12.0, 300.0).expect("barrier");
+    let masses = [eckart.mass];
+    let system = ColdSystem {
+        masses: &masses,
+        x_ts: &[0.0],
+        e_ts: eckart.barrier,
+        molecule: false,
+        periodic: false,
+    };
+    let beta_c = 1.0 / (KB_DEFAULT * 300.0);
+    for ratio in [1.05, 1.3, 2.0, 4.0, 8.0, 12.0] {
+        let plain = cold_ln_kappa(&mut eckart, &system, ratio * beta_c).expect("plain");
+        let found = plain.meeting.expect("a ratio");
+        let exact = 4.0 / (1.0 + ratio).powi(2);
+        assert!(
+            (found / exact - 1.0).abs() < 1e-3,
+            "{ratio}: {found} {exact}"
+        );
+    }
+}
+
 /// `exp(-x² - 0.45x⁴)`, smooth and narrower than its parabola.
 fn narrowing(x: f64) -> [f64; 3] {
     let slope = 2.0 * x + 1.8 * x.powi(3);

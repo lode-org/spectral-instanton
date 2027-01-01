@@ -4,7 +4,7 @@
 * What a default build needs
 - *Linux on x86-64.* Other platforms are not tested. Part of the test suite reads =/proc=.
 
-- *Rust through [[https://rustup.rs][rustup]].* =crates/spectral-instanton= pins Rust 1.89.0 in =rust-toolchain.toml=; rustup installs that version the first time you run =cargo= there. =crates/generic-pes-rate= builds with 1.89 or newer.
+- *Rust through [[https://rustup.rs][rustup]].* =crates/spectral-instanton= pins Rust 1.91.1 in =rust-toolchain.toml=; rustup installs that version the first time you run =cargo= there. =crates/generic-pes-rate= needs 1.91.1 or newer.
 
 - *A system LAPACK and BLAS.* The crate links =-llapack -lblas=.
 

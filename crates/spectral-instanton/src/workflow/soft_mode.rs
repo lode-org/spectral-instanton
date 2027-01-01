@@ -118,6 +118,7 @@ fn asked_step(pes: &PesConfig) -> Option<f64> {
 fn product_error(row: &RateRecord, source: HvpSource, noise: f64) -> Option<f64> {
     let order = match source.method {
         HvpMethod::FourCall => 4,
+        HvpMethod::SixCall => 6,
         HvpMethod::TwoCall => 2,
         HvpMethod::Exact => return None,
     };

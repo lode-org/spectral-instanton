@@ -534,7 +534,7 @@ fn kinetic(i: usize, j: usize, step: f64) -> f64 {
     let part = if apart == 0 {
         PI * PI / 3.0
     } else {
-        let sign = if apart % 2 == 0 { 2.0 } else { -2.0 };
+        let sign = if apart.is_multiple_of(2) { 2.0 } else { -2.0 };
         sign / (apart * apart) as f64
     };
     part / (2.0 * step * step)

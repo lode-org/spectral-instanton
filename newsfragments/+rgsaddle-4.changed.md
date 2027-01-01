@@ -1,0 +1,1 @@
+`spectral-instanton` uses newer releases of its libraries: `rgsaddle` 4, `rgmin` 2.4, `rginstanton` 0.9, `rgpot-core` 4.1, `eindir-core` 0.8, `linkcell` 0.10 and `minimage` 0.4. Types of them are part of the interface (`minimage::Cell`, `linkcell::CellGrid`, `rgsaddle::SparsityPattern`, `rgmin::EisenstatWalker`), so a caller needs the same release lines.

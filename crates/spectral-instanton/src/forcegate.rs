@@ -112,6 +112,7 @@ pub struct RgpotGate<F> {
     orbit_check: Option<OrbitCheck>,
     lengthen: Option<Lengthen>,
     mixed_step: Option<Box<dyn FnMut() -> Result<bool, SiError> + Send>>,
+    product_step: Option<Box<dyn Fn() -> Option<f64> + Send>>,
     hessian: Option<Box<dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     batch: Option<Batch>,
     expected: Option<Expected>,
@@ -150,6 +151,7 @@ where
             orbit_check: None,
             lengthen: None,
             mixed_step: None,
+            product_step: None,
             hessian: None,
             batch: None,
             expected: None,
@@ -244,6 +246,14 @@ where
         H: FnMut() -> Result<bool, SiError> + Send + 'static,
     {
         self.mixed_step = Some(Box::new(shorten));
+    }
+
+    /// Closure for [`Pes::product_step`]. A later call replaces the one stored here.
+    pub(crate) fn set_product_step<H>(&mut self, step: H)
+    where
+        H: Fn() -> Option<f64> + Send + 'static,
+    {
+        self.product_step = Some(Box::new(step));
     }
 
     /// Exact energy Hessian. A later call replaces the one stored here.
@@ -512,6 +522,10 @@ where
         self.mixed_step
             .as_mut()
             .map_or(Ok(false), |shorten| shorten())
+    }
+
+    fn product_step(&self) -> Option<f64> {
+        self.product_step.as_ref().and_then(|step| step())
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {

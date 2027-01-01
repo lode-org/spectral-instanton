@@ -54,6 +54,9 @@ const SHORT: usize = 1;
 const FEWEST: usize = 4;
 /// Directions in the plane of a degenerate pair, a multiple of three and of four.
 const DIRECTIONS: usize = 24;
+/// Largest relative difference of the curvature of a pair from that of the bend that
+/// it is. Both are taken at the saddle.
+const SAME_BEND: f64 = 1e-2;
 /// Energy over `kT` where the integral over a mode ends.
 const TOP: f64 = 14.0;
 /// Thermal widths of the harmonic mode where it ends at the latest.
@@ -109,6 +112,15 @@ pub(crate) struct LooseModes {
     /// The same with the derivatives of one short step, where the others come from
     /// several.
     short: Option<Box<LooseModes>>,
+}
+
+/// The modes beside a coordinate that a rate is integrated over.
+struct Beside {
+    /// `∂φ/∂q` of every vibration, and `Σ (∂φ/∂q)²/λ`.
+    moves: Vec<f64>,
+    whole: f64,
+    /// Part of the thermal motion of each soft mode that does not move the coordinate.
+    shares: Vec<f64>,
 }
 
 /// Inertia over its moments at the saddle, `1 + q S`, linear along a mode.
@@ -414,6 +426,55 @@ impl LooseModes {
     /// Such a rate is far below the crossover, where the zero-point part of a mode
     /// that is mostly quartic is the larger one. It is in here.
     pub fn size_beside(&self, beta: f64, slope: &[f64], drop: Option<f64>) -> Result<f64, SiError> {
+        let Beside {
+            moves,
+            whole,
+            shares,
+        } = self.beside(slope)?;
+        let shift: f64 = (moves.iter().zip(&self.pull).zip(&self.all.values))
+            .map(|((along, pull), value)| along * pull / value)
+            .sum();
+        let left = self.quartic + 2.0 * shift * shift / whole;
+        let ratio = beta / self.beta_c;
+        let on_path = drop
+            .filter(|drop| *drop > 0.0 && ratio > 1.0)
+            .map(|drop| (ratio - 1.0).powi(2) / (ratio * drop) * self.quartic_scale());
+        let mut sum = 0.0;
+        for (mode, share) in self.modes.iter().zip(shares) {
+            let taken = share * mode.taken;
+            let left = on_path.map_or(left, |path| left.max(path.min(taken)));
+            let of_path = self.of_path(left, taken, beta)?;
+            sum += share * mode.quantum_shift(beta).abs() + of_path * mode.classical(beta);
+        }
+        finite(sum)
+    }
+
+    /// How far the potential of the modes themselves moves `ln κ`, each with the same
+    /// part of its thermal motion as in [`Self::size_beside`], and the sum of the sizes.
+    /// Of two sets of derivatives it is the larger one, and the size then holds the
+    /// other one too where it has the opposite sign.
+    pub fn shift_beside(&self, beta: f64, slope: &[f64]) -> Result<[f64; 2], SiError> {
+        let of = |set: &Self| -> Result<[f64; 2], SiError> {
+            let shares = set.beside(slope)?.shares;
+            let shifts = (set.modes.iter().zip(shares)).map(|(mode, share)| {
+                let shift = share * mode.quantum_shift(beta);
+                [shift, shift.abs()]
+            });
+            let [shift, size] = shifts.fold([0.0, 0.0], |a, b| [a[0] + b[0], a[1] + b[1]]);
+            Ok([finite(shift)?, size])
+        };
+        let own = of(self)?;
+        let Some(short) = &self.short else {
+            return Ok(own);
+        };
+        let short = of(short)?;
+        let apart = (own[0] - short[0]).abs();
+        let [shift, size] = if short[1] > own[1] { short } else { own };
+        Ok([shift, size.max(apart)])
+    }
+
+    /// How the vibrations move an integrated coordinate of gradient `slope`.
+    fn beside(&self, slope: &[f64]) -> Result<Beside, SiError> {
         let moves: Vec<f64> = (self.all.values.iter().zip(&self.all.vectors))
             .map(|(value, vector)| {
                 let parts = vector.iter().zip(slope).zip(&self.root);
@@ -438,23 +499,12 @@ impl LooseModes {
             let modes = own.clone().count() as f64;
             1.0 - own.map(|&k| spreads[k]).sum::<f64>() / whole / modes
         };
-        let shift: f64 = (moves.iter().zip(&self.pull).zip(&self.all.values))
-            .map(|((along, pull), value)| along * pull / value)
-            .sum();
-        let left = self.quartic + 2.0 * shift * shift / whole;
-        let ratio = beta / self.beta_c;
-        let on_path = drop
-            .filter(|drop| *drop > 0.0 && ratio > 1.0)
-            .map(|drop| (ratio - 1.0).powi(2) / (ratio * drop) * self.quartic_scale());
-        let mut sum = 0.0;
-        for mode in &self.modes {
-            let share = share(mode);
-            let taken = share * mode.taken;
-            let left = on_path.map_or(left, |path| left.max(path.min(taken)));
-            let of_path = self.of_path(left, taken, beta)?;
-            sum += share * mode.quantum_shift(beta).abs() + of_path * mode.classical(beta);
-        }
-        finite(sum)
+        let shares = self.modes.iter().map(share).collect();
+        Ok(Beside {
+            moves,
+            whole,
+            shares,
+        })
     }
 
     /// Size 1 alone: what the potential of the modes and the rotations along them do
@@ -479,6 +529,22 @@ impl LooseModes {
         }
         let change = self.at_top(ratio, quartic)? - self.at_top(ratio, quartic + taken)?;
         Ok(change.abs())
+    }
+
+    /// The modes without the degenerate pair closest to the bend with this `curvature`
+    /// at the saddle, for a rate that is integrated over that bend, on orbits that hold
+    /// it straight. A single mode can be as close and stays.
+    pub fn without_bend(&self, curvature: f64) -> Self {
+        let far = |at: &usize| (self.modes[*at].curvature - curvature).abs();
+        let pair = (0..self.modes.len())
+            .filter(|&at| self.modes[at].plane.is_some())
+            .min_by(|a, b| far(a).total_cmp(&far(b)))
+            .filter(|at| far(at) < SAME_BEND * curvature);
+        let mut rest = self.clone();
+        if let Some(pair) = pair {
+            rest.modes.remove(pair);
+        }
+        rest
     }
 
     /// `A` times the quartic part of the barrier.
@@ -880,6 +946,55 @@ mod tests {
         let left = two.size_beside(beta, &[1.0, 1.0], None).expect("a size");
         let whole = own.modes[0].quantum_shift(beta).abs();
         assert!((left - 0.8 * whole).abs() < 1e-9 * whole, "{left} {whole}");
+        let [shift, size] = two.shift_beside(beta, &[1.0, 1.0]).expect("a shift");
+        assert_eq!((shift, size), (-left, left));
+        assert!(own.shift_beside(beta, &[1.0, 0.0]).is_err());
+        let held = own.shift_beside(beta, &[0.0, 1.0]).expect("a shift");
+        assert!(held[1] < 1e-9 * size);
+    }
+
+    /// A steeper mode takes from the rate and a flatter one adds to it. Shifts of
+    /// opposite sign cancel in the rate and not in the bar. The same holds for the two
+    /// sets of derivatives of a noisy surface, of which the larger one counts.
+    #[test]
+    fn the_shift_has_the_sign_of_the_potential() {
+        let own = modes(&mut Plane { c: 3e-9, ..PLANE });
+        let beta = 0.8 * own.beta_c;
+        let with = |parts: &[f64]| {
+            let mut set = own.clone();
+            set.all.values = vec![-PLANE.omega.powi(2), PLANE.lambda];
+            set.all.values.resize(2 + parts.len(), PLANE.lambda);
+            set.all.vectors = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+            set.all.vectors.resize(2 + parts.len(), vec![0.0, 0.0]);
+            set.pull = vec![0.0; 2 + parts.len()];
+            set.modes = (parts.iter().enumerate())
+                .map(|(i, part)| Mode {
+                    at: [Some(2 + i), None],
+                    quartic: part * own.modes[0].quartic,
+                    ..own.modes[0].clone()
+                })
+                .collect();
+            set
+        };
+        let of = |set: &LooseModes| set.shift_beside(beta, &[0.0, 1.0]).expect("a shift");
+        let ([steep, _], [flat, _]) = (of(&with(&[1.0])), of(&with(&[-0.02])));
+        assert!(steep < -1e-3 && flat > 0.0, "{steep} {flat}");
+        let close = |found: [f64; 2], expected: [f64; 2]| {
+            for (found, expected) in found.iter().zip(expected) {
+                assert!((found - expected).abs() < 1e-12, "{found} {expected}");
+            }
+        };
+        close(of(&with(&[1.0, -0.02])), [steep + flat, flat - steep]);
+
+        for (long, short, expected) in [
+            (1.0, 0.5, [steep, -steep]),
+            (0.5, 1.0, [steep, -steep]),
+            (1.0, -0.02, [steep, flat - steep]),
+        ] {
+            let mut noisy = with(&[long]);
+            noisy.short = Some(Box::new(with(&[short])));
+            close(of(&noisy), expected);
+        }
     }
 
     /// The integral holds the mean of its coordinate. What a mode takes off the quartic
@@ -1097,6 +1212,49 @@ mod tests {
             ..modes(&mut Plane { ..PLANE })
         };
         assert!(own.size(beta).unwrap() > 0.1);
+    }
+
+    /// A single mode next to the bend, 0.17 % away in frequency, is another one.
+    #[test]
+    fn only_the_pair_that_is_the_bend_is_left_out() {
+        let mode = |curvature: f64, pair: bool| Mode {
+            at: [None; 2],
+            curvature,
+            cubic: 0.0,
+            quartic: 3e-9,
+            taken: 0.0,
+            plane: pair.then(|| super::Plane {
+                ripple: 0.0,
+                start: 0.0,
+                volume: Volume(Vec::new()),
+            }),
+            volume: Volume(Vec::new()),
+        };
+        let bend = 2e-6;
+        let found = [
+            (1e-6, false),
+            (bend, true),
+            (bend * 1.0034, false),
+            (4e-6, true),
+        ];
+        let whole = LooseModes {
+            beta_c: 900.0,
+            omega: 2.0 * PI / 900.0,
+            quartic: 1e-6,
+            modes: found
+                .map(|(curvature, pair)| mode(curvature, pair))
+                .to_vec(),
+            ..modes(&mut Plane { ..PLANE })
+        };
+        let mut rest = whole.clone();
+        rest.modes.remove(1);
+        let size = |modes: &LooseModes| modes.size(900.0).unwrap();
+        for near in [bend, bend * 1.0034, bend * 0.997] {
+            assert_eq!(size(&whole.without_bend(near)), size(&rest));
+        }
+        for other in [1e-6, 3e-6] {
+            assert_eq!(size(&whole.without_bend(other)), size(&whole));
+        }
     }
 
     #[test]

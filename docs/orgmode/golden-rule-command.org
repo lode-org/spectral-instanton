@@ -1679,7 +1679,7 @@ It is not good for these:
 - *A light molecule that the product holds together.* It comes back to the crossing, and the paths seldom reach the time when it is back. What lies after them is a part of the error, because its phase is not known. The table below says how large the error gets. [[*Three atoms: the sum over the quantum states][The sum over the quantum states]] is the better choice for three such atoms.
 - *Surfaces that are hard to learn.* This happens with four atoms when a group turns nearly freely. The row then has no rate, and =refusal= says that the surfaces do not settle. More =engine_calls= seldom help there.
 - *Surfaces that are far from every quadratic pair.* The paths start from such a pair, and only some of them may go where those of the molecule go. When fewer than one in a thousand of them would count, =refusal= says that no pair was found.
-- *A minimum of four atoms that changes into its mirror image while the molecule waits.* A path counts for the well and the crossing that it is next to, and equal ones are counted [[*Equivalent crossings][once]]. This gives the exact rate for three atoms with two equal wells, also with a hill of only 1.4 kcal/mol between them. Four atoms with a mirror image were not tried.
+- *A minimum of four atoms that changes into its mirror image while the molecule waits.* A path counts for the well and the crossing that it is next to, and equal ones are counted [[*Equivalent crossings][once]]. This gives the exact rate for three atoms with two equal wells, also with a hill of only 1.4 kcal/mol between them. Molecules of four atoms that reach their mirror image were not tried, only one that stays on its side.
 
 Errors of the molecules that were tried, at 200 to 500 K:
 

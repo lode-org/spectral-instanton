@@ -31,7 +31,7 @@ use super::{input_range, joined, refused, too_wide};
 use super::{GoldenConfig, GoldenReport, GoldenResults, Refusal, KCAL_MOL, VALIDITY};
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
-use crate::rearrangements::{equivalent_crossings, CrossingStates};
+use crate::rearrangements::{equivalent_crossings, other_crossings, other_wells, CrossingStates};
 use crate::units::KB_HARTREE;
 use crate::workflow::{optional, provenance};
 
@@ -150,8 +150,8 @@ struct LearnedMolecule<'a> {
 struct EqualCrossings {
     /// Their number for each well.
     ways: f64,
-    /// Places of all but the first one.
-    images: Vec<Vec<f64>>,
+    /// The other wells and the other crossings that are images of these.
+    images: [Vec<Vec<f64>>; 2],
     /// What is open about their count.
     doubts: Vec<String>,
 }
@@ -248,7 +248,7 @@ impl<'a> LearnedMolecule<'a> {
             frame: &learning.frame,
             wells: &learning.wells,
             crossings: &learning.crossings,
-            images: &equal.images,
+            images: [&equal.images[0], &equal.images[1]],
             beta,
             window: WINDOW,
             known: &settled.pairs,
@@ -276,10 +276,11 @@ impl<'a> LearnedMolecule<'a> {
         let (well, crossing) = (&learning.wells[0], &learning.crossings[0]);
         let (_, hessian) = at(0, well)?;
         let [reactant, product] = [at(0, crossing)?, at(1, crossing)?];
+        let reactant_well = (&self.structure[..], &well[..], &hessian[..]);
         let found = equivalent_crossings(
             &self.elements,
             &self.masses_amu,
-            (&self.structure, well, &hessian),
+            reactant_well,
             crossing,
             CrossingStates {
                 gradients: [&reactant.0, &product.0],
@@ -316,7 +317,10 @@ impl<'a> LearnedMolecule<'a> {
         }
         Ok(EqualCrossings {
             ways: found.ways(kind),
-            images: found.images,
+            images: [
+                other_wells(&self.elements, reactant_well),
+                other_crossings(&self.elements, crossing),
+            ],
             doubts,
         })
     }

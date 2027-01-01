@@ -3,8 +3,10 @@
  * other, so it crosses the reactant once on each side. One of two products is `open`: it has no
  * force between the ends and pushes both bonds, so the molecule falls apart there. The `bound`
  * one holds the ends as the reactant does, and the molecule comes back to the crossings. The
- * configuration is text: `reactant`, `open` or `bound`, then the energy in hartree/bohr by which
- * all states make a difference between the two ends. */
+ * `double` reactant has a hill where the bonds are equal, and so two equal wells. Each of them has
+ * its own crossing with the `outer` product, and both share the one with the `middle` product,
+ * which is lowest where the bonds are equal. The configuration is text: the name of the state, then
+ * the energy in hartree/bohr by which all states make a difference between the two ends. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +22,7 @@ static const double rest = 2.3;
 static const double between = 3.9;
 static const double bend = 0.1;
 static const double steep = 0.9;
+static const double narrow = 3.0;
 
 typedef struct {
     int product;
@@ -28,6 +31,8 @@ typedef struct {
     double fall;
     double push;
     double stiff;
+    double hill;
+    double equal;
 } engine;
 
 int rgpot_engine_abi_version(void)
@@ -47,7 +52,7 @@ engine *rgpot_engine_create(const void *config, size_t size, char *error, size_t
     }
     memcpy(text, config, size);
     sscanf(text, "%15s %lf", state, &made->tilt);
-    made->product = strcmp(state, "reactant") != 0;
+    made->product = strcmp(state, "reactant") != 0 && strcmp(state, "double") != 0;
     made->stiff = bend;
     if (strcmp(state, "open") == 0) {
         made->above = 0.08;
@@ -57,6 +62,18 @@ engine *rgpot_engine_create(const void *config, size_t size, char *error, size_t
     } else if (strcmp(state, "bound") == 0) {
         made->above = 0.04;
         made->fall = 0.2;
+    } else if (strcmp(state, "double") == 0) {
+        made->hill = 0.041;
+    } else if (strcmp(state, "outer") == 0) {
+        made->above = 0.18;
+        made->fall = 0.3;
+        made->push = 0.1;
+        made->stiff = 0.0;
+    } else if (strcmp(state, "middle") == 0) {
+        made->above = 0.1;
+        made->push = 0.2;
+        made->equal = 1.0;
+        made->stiff = 0.0;
     }
     return made;
 }
@@ -98,10 +115,16 @@ int rgpot_engine_force(engine *made, long atoms, const double *x, const int *num
     value += made->tilt * unequal;
     slope[0] += made->tilt;
     slope[1] -= made->tilt;
+    double top = made->hill * exp(-narrow * unequal * unequal);
+    value += top;
+    slope[0] -= 2.0 * narrow * unequal * top;
+    slope[1] += 2.0 * narrow * unequal * top;
     if (made->product) {
         double left = exp(-steep * unequal * unequal);
         double pull = -2.0 * made->fall * steep * unequal * left;
+        pull += 2.0 * made->equal * unequal;
         value += made->above - made->fall * (1.0 - left);
+        value += made->equal * unequal * unequal;
         value -= made->push * (r[0] + r[1] - 2.0 * rest);
         slope[0] += pull - made->push;
         slope[1] -= pull + made->push;

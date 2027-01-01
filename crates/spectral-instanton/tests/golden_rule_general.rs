@@ -41,11 +41,33 @@ fn structure([first, second, ends]: [f64; 3]) -> String {
     format!("3\n\nO 0 0 0\nC {x} {y} 0\nO {ends} 0 0\n")
 }
 
-/// A product of the engine, and the distances at a crossing with it.
-type Product = (&'static str, [f64; 3]);
+/// Two states of the engine, and the distances at the minimum and at a crossing.
+struct Case {
+    states: [&'static str; 2],
+    minimum: [f64; 3],
+    crossing: [f64; 3],
+}
 
-const OPEN: Product = ("open", [2.68, 2.24, 3.9]);
-const BOUND: Product = ("bound", [2.55, 2.05, 3.9]);
+const fn one_well(product: &'static str, crossing: [f64; 3]) -> Case {
+    Case {
+        states: ["reactant", product],
+        minimum: [2.3, 2.3, 3.9],
+        crossing,
+    }
+}
+
+const fn two_wells(product: &'static str, crossing: [f64; 3]) -> Case {
+    Case {
+        states: ["double", product],
+        minimum: [2.166, 2.5534, 3.9],
+        crossing,
+    }
+}
+
+const OPEN: Case = one_well("open", [2.68, 2.24, 3.9]);
+const BOUND: Case = one_well("bound", [2.55, 2.05, 3.9]);
+const MIDDLE: Case = two_wells("middle", [2.4475, 2.4475, 3.9]);
+const OUTER: Case = two_wells("outer", [2.184, 2.9387, 3.9]);
 
 /// The command for the open product and ends that the engine makes a difference of `tilt` between.
 fn command(name: &str, masses: [f64; 3], tilt: f64, options: &str, format: &str) -> Output {
@@ -53,7 +75,7 @@ fn command(name: &str, masses: [f64; 3], tilt: f64, options: &str, format: &str)
 }
 
 fn command_for(
-    (product, crossing): Product,
+    case: Case,
     name: &str,
     masses: [f64; 3],
     tilt: f64,
@@ -63,9 +85,10 @@ fn command_for(
     let place = directory().join(name);
     std::fs::create_dir_all(&place).expect("create the directory of the case");
     let write = |file: &str, text: String| std::fs::write(place.join(file), text).expect("write");
-    write("minimum.xyz", structure([2.3, 2.3, 3.9]));
-    write("crossing.xyz", structure(crossing));
-    write("reactant.txt", format!("reactant {tilt}"));
+    write("minimum.xyz", structure(case.minimum));
+    write("crossing.xyz", structure(case.crossing));
+    let [reactant, product] = case.states;
+    write("reactant.txt", format!("{reactant} {tilt}"));
     write("product.txt", format!("{product} {tilt}"));
     let engine = engine().display();
     write(
@@ -150,6 +173,23 @@ fn the_error_holds_the_rate_of_a_molecule_that_comes_back() {
         let error = number(row, "ln_rate_error");
         assert!(away.abs() < error, "{away} and {error}");
         assert!(!row["warning"].is_null(), "{row:#}");
+    }
+}
+
+/// The reactant has two equal wells with a low hill between them, and the walkers of one reach the
+/// other. Both wells share a crossing, or each has its own. The exact values are like those of the
+/// two equal crossings above.
+#[test]
+fn it_has_the_exact_rate_out_of_two_equal_wells() {
+    let options = "general_method = {}\ntemperatures = [500.0]";
+    for (case, exact, ways) in [(MIDDLE, 18.145, 0.5), (OUTER, 17.503, 1.0)] {
+        let name = case.states[1];
+        let found = rows(&command_for(case, name, EQUAL, 0.0, options, "json"));
+        let row = &found[0];
+        let away = number(row, "ln_rate") - exact;
+        let error = number(row, "ln_rate_error");
+        assert!(away.abs() < error.min(0.3), "{name}: {away} and {error}");
+        assert_eq!(number(row, "equivalent_crossings"), ways);
     }
 }
 

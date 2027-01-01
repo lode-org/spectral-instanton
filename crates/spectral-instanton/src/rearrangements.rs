@@ -170,6 +170,43 @@ fn kept_by_reactant(
     kept
 }
 
+/// All other places that equal atoms and the mirror make of `x`, when those of `kept` leave it as it
+/// is. There are up to twice as many as there are orders of the atoms, so this is for few atoms.
+fn other_places(elements: &[String], x: &[f64], kept: &[Rearrangement]) -> Vec<Vec<f64>> {
+    let mut found = vec![(identity(elements.len()), x.to_vec())];
+    for (operation, image) in rearrangements_within(f64::INFINITY, elements, None, x) {
+        let is_known = found
+            .iter()
+            .any(|(other, _)| kept.contains(&operation.after_reverse_of(other)));
+        if !is_known {
+            found.push((operation, image));
+        }
+    }
+    found.into_iter().skip(1).map(|(_, image)| image).collect()
+}
+
+fn identity(atoms: usize) -> Rearrangement {
+    Rearrangement {
+        places: (0..atoms).collect(),
+        reflected: false,
+    }
+}
+
+/// The wells that are images of the one of the reactant and count as others. `well` is that of
+/// [`equivalent_crossings`]. For few atoms.
+pub fn other_wells(elements: &[String], well: (&[f64], &[f64], &[f64])) -> Vec<Vec<f64>> {
+    let kept = kept_by_reactant(elements, well).into_iter();
+    let kept: Vec<_> = kept.map(|(operation, _)| operation).collect();
+    other_places(elements, well.1, &kept)
+}
+
+/// The images of a crossing point that count as others, whatever well they belong to. For few atoms.
+pub fn other_crossings(elements: &[String], crossing: &[f64]) -> Vec<Vec<f64>> {
+    let kept = rearrangements_within(2.0 * SAME_PLACE, elements, None, crossing).into_iter();
+    let kept: Vec<_> = kept.map(|(operation, _)| operation).collect();
+    other_places(elements, crossing, &kept)
+}
+
 /// Energies between the minima that count as the one of the reactant, in hartree: each of them is
 /// linked to its nearest one, so there is one less than there are rearrangements.
 ///
@@ -261,8 +298,6 @@ pub struct EquivalentCrossings {
 #[derive(Clone, Debug)]
 pub struct Crossings {
     pub kinds: Vec<EquivalentCrossings>,
-    /// The other crossing points that are counted.
-    pub images: Vec<Vec<f64>>,
     /// Distance of the crossing point from the nearest image that counts as the same one although
     /// [`rearrangements`] does not take it for it. Between these two limits it is open whether
     /// there are two.
@@ -544,11 +579,8 @@ pub fn equivalent_crossings(
     let certain = kept.iter().filter(|(_, energy)| *energy < DOUBTFUL_WELL);
     let energy = images.iter().map(|(_, energy, _)| *energy);
     let energy = energy.fold(0.0, f64::max);
-    let other = |image: &Vec<f64>| distance(image, crossing) >= 2.0 * SAME_PLACE;
-    let others = images.into_iter().map(|(image, ..)| image).filter(other);
     Ok(Crossings {
         kinds: found,
-        images: others.collect(),
         undecided_image,
         undecided_minimum: (energy >= DOUBTFUL_WELL).then_some(energy),
         links: links_between(&kept, well),
@@ -569,6 +601,32 @@ mod tests {
 
     fn elements() -> Vec<String> {
         ["C", "O", "H", "H", "H"].map(String::from).into()
+    }
+
+    #[test]
+    fn a_structure_has_other_places_where_it_is_not_symmetric() {
+        let names = |names: [&str; 3]| names.map(String::from).to_vec();
+        let bent = |first: f64, second: f64| vec![first, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, second, 0.0];
+        let hessian: Vec<f64> = (0..81).map(|k| f64::from(u8::from(k % 10 == 0))).collect();
+        let (equal, unequal) = (bent(2.3, 2.3), bent(2.0, 2.7));
+        let wells = |names: &[String], x: &[f64]| other_wells(names, (x, x, &hessian));
+        let oco = names(["O", "C", "O"]);
+        assert!(wells(&oco, &equal).is_empty());
+        assert!(other_crossings(&oco, &equal).is_empty());
+        assert!(wells(&names(["O", "C", "S"]), &unequal).is_empty());
+        for others in [wells(&oco, &unequal), other_crossings(&oco, &unequal)] {
+            let [other] = &others[..] else {
+                panic!("one other place");
+            };
+            let bond = |atom: usize| distance(&other[3 * atom..3 * atom + 3], &other[3..6]);
+            assert!((bond(0) - 2.7).abs() < 1e-9 && (bond(2) - 2.0).abs() < 1e-9);
+        }
+
+        let four = ["C", "N", "O", "S"].map(String::from);
+        let flat = [&bent(2.0, 2.7)[..], &[-2.0, -2.0, 0.0]].concat();
+        assert!(other_crossings(&four, &flat).is_empty());
+        let high = [&bent(2.0, 2.7)[..], &[-2.0, -2.0, 1.5]].concat();
+        assert_eq!(other_crossings(&four, &high).len(), 1);
     }
 
     /// CH3O+ with the bond along `z` and the hydrogen atoms at the given heights and angles.

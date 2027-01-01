@@ -56,8 +56,8 @@ pub(super) struct Problem<'a, S> {
     /// Minima of the reactant and lowest crossings, as places of the atoms.
     pub wells: &'a [Vec<f64>],
     pub crossings: &'a [Vec<f64>],
-    /// Crossings like these that the caller counts. The paths must not count them again.
-    pub images: &'a [Vec<f64>],
+    /// Other wells and other crossings that are images of these. Their paths do not count.
+    pub images: [&'a [Vec<f64>]; 2],
     pub beta: f64,
     pub window: f64,
     /// Good references of nearly the same surfaces, the best first. Each set of references starts
@@ -233,7 +233,7 @@ impl<'a, S: Surfaces> Run<'a, S> {
             surfaces: problem.surfaces,
             frame: problem.frame,
             structures,
-            images: if pair { problem.images } else { &[] },
+            images: problem.images[usize::from(pair)],
             pair,
             beta: problem.beta,
             known,
@@ -279,7 +279,7 @@ impl<'a, S: Surfaces> Run<'a, S> {
 
     /// The value from groups of `size` walkers.
     fn value(&self, size: usize) -> Result<Value, SiError> {
-        let shares = Share::of(self.problem.crossings, self.problem.images);
+        let shares = Share::of(self.problem.crossings, self.problem.images[1]);
         let mut nodes = Vec::with_capacity(self.crossings.len());
         for (k, (pair, share)) in self.crossings.iter().zip(&shares).enumerate() {
             let seed = seeded(&[self.seed, k as u64]).bits();
@@ -454,7 +454,7 @@ impl<'a, S: Surfaces> Run<'a, S> {
 
     /// Logarithm of the sum over states of each group, with all beads and with half of them.
     fn states(&self, size: usize) -> Result<[Vec<c64>; 2], SiError> {
-        let shares = Share::of(self.problem.wells, &[]);
+        let shares = Share::of(self.problem.wells, self.problem.images[0]);
         let beads = self
             .wells
             .iter()
@@ -829,7 +829,7 @@ mod tests {
             frame: &frame,
             wells: &[well],
             crossings: &[vec![0.0, 0.0]],
-            images: &[],
+            images: [&[]; 2],
             beta,
             window: WINDOW,
             known: &[],
@@ -917,7 +917,7 @@ mod tests {
             frame: &Frame::of_coordinates(&[1.0]),
             wells: &[vec![-10.0]],
             crossings: &[vec![0.0]],
-            images: &[],
+            images: [&[]; 2],
             beta: 1000.0,
             window: WINDOW,
             known: &[],
@@ -1039,7 +1039,7 @@ mod tests {
             frame: &frame,
             wells: &[vec![0.0, 0.0, 2.0, 0.0, 0.0, 0.0]],
             crossings: &[vec![0.0, 0.0, 2.41, 0.0, 0.0, 0.0]],
-            images: &[],
+            images: [&[]; 2],
             beta,
             window: WINDOW,
             known: &[],

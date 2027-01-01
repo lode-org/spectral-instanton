@@ -131,14 +131,15 @@ impl Pes for Distances {
     }
 }
 
-/// From `scripts/rate_constant_mpmath.py`: `ln k` at 300 and 200 K.
-const LEPS: [(f64, f64); 2] = [
-    (300.0, -36.771_966_060_490_365),
-    (200.0, -43.672_026_568_303_14),
+/// From `scripts/rate_constant_mpmath.py`: `ln k` at 300 and 200 K, with the levels
+/// of the rotation and with classical rotors.
+const LEPS: [(f64, [f64; 2]); 2] = [
+    (300.0, [-36.853_793_115_127_471, -36.771_966_060_490_365]),
+    (200.0, [-43.781_965_869_446_782, -43.672_026_568_303_14]),
 ];
-const FOUR_ATOMS: [(f64, f64); 2] = [
-    (300.0, 22.997_449_440_634_327),
-    (200.0, 18.737_278_996_574_556),
+const FOUR_ATOMS: [(f64, [f64; 2]); 2] = [
+    (300.0, [22.996_923_226_893_869, 22.997_449_440_634_327]),
+    (200.0, [18.736_489_675_963_868, 18.737_278_996_574_556]),
 ];
 
 fn leps_geometry() -> Geometry {
@@ -210,7 +211,7 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
     };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let reaction = Reaction::solve(settings, &geometry, energy, ACCURACY, &mut pes).unwrap();
-    for (temperature, reference) in LEPS {
+    for (temperature, [reference, classical]) in LEPS {
         let beta = 1.0 / (KB_DEFAULT * temperature);
         let kappa = |ln_kappa, bar| {
             Some(Estimate {
@@ -221,10 +222,11 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
         };
         let kappas = [kappa(1.5, Some(0.3)), kappa(2.0, None)];
         let k = reaction
-            .rate_constants("cm3/s", beta, 0.0, kappas, Counted::default())
+            .rate_constants("cm3/s", beta, 0.0, kappas, Counted::default(), None)
             .unwrap();
         let tst = k.harmonic_tst;
         close(tst.ln_value, reference, tst.numerical_bar.unwrap());
+        close(k.quantum_rotation, reference - classical, 0.0);
         assert_eq!((tst.bar, tst.lower, tst.upper), (None, None, None));
         let best = k.recommended.unwrap();
         assert_eq!(best.ln_value, tst.ln_value + 1.5);
@@ -239,7 +241,14 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
     }
     let summary = &reaction.summary;
     close(summary.barrier_hartree, 0.014_634_395_411_765_84, 0.0);
-    assert!(summary.assumed.is_empty());
+    assert_eq!(summary.assumed.len(), 1);
+    assert!(summary.assumed[0].contains("nuclear_spin = \"normal\" for H2"));
+    assert_eq!(
+        summary.reactants[1].rotation().unwrap(),
+        "over quantum levels of normal H2 (ortho to para 3 to 1)"
+    );
+    assert_eq!(summary.saddle.rotation().unwrap(), "over quantum levels");
+    assert_eq!(summary.reactants[0].rotation(), None);
     assert!(summary.left_out.contains(&UNREPORTED_PRODUCTS.to_string()));
     assert_eq!(summary.reactants[1].frequencies_cm1.len(), 1);
     let zero_point = 0.5 * summary.reactants[1].frequencies_cm1[0] / 219_474.631_363_2;
@@ -506,12 +515,14 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
         saddle_symmetry_number: Some(4.0),
         saddle_electronic_degeneracy: None,
         separation_angstrom: None,
+        rotation: RotationModel::Quantum,
         reactants: vec![ReactantConfig {
             name: "cluster".to_string(),
             atoms: vec![0, 1, 2, 3],
             geometry: Some(well),
             symmetry_number: Some(12.0),
             electronic_degeneracy: None,
+            nuclear_spin: None,
         }],
     };
     assert_eq!(settings.unit(), "1/s");
@@ -524,10 +535,10 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let reaction = Reaction::solve(&settings, &geometry, energy, ACCURACY, &mut pes).unwrap();
     assert!(reaction.lowest_level(energy).bound);
-    for (temperature, reference) in FOUR_ATOMS {
+    for (temperature, [reference, _]) in FOUR_ATOMS {
         let beta = 1.0 / (KB_DEFAULT * temperature);
         let k = reaction
-            .rate_constants("1/s", beta, 0.0, [None; 2], Counted::default())
+            .rate_constants("1/s", beta, 0.0, [None; 2], Counted::default(), None)
             .unwrap();
         let tst = k.harmonic_tst;
         close(tst.ln_value, reference, tst.numerical_bar.unwrap());
@@ -655,7 +666,8 @@ fn every_returned_row_has_the_constants_of_its_recommended_and_its_plain_ln_kapp
     ] {
         assert!(text.contains(part), "{part} is not in\n{text}");
     }
-    assert!(!text.contains("Assumed"));
+    assert!(text.contains("H2: symmetry number 2, electronic degeneracy 1, rotation over quantum levels of normal H2 (ortho to para 3 to 1)"));
+    assert!(text.contains("Quantum rotation changes ln k against classical rotors by "));
 
     let mut two_formulas = report.clone();
     for row in &mut two_formulas.results {
@@ -763,6 +775,145 @@ fn numbers_that_are_not_given_are_named() {
 }
 
 #[test]
+fn classical_rotors_give_the_constants_that_were_published_with_them() {
+    let config = leps_config(
+        &format!("rotation = \"classical\"\n{SADDLE_NUMBERS}"),
+        ATOM_AND_DIATOMIC,
+    );
+    let settings = config.rate_constant.as_ref().unwrap();
+    let geometry = leps_geometry();
+    let mut pes = Distances {
+        leps: true,
+        charges: 0.0,
+        nearer: 0.0,
+        power: 1,
+    };
+    let energy = pes.gradient(&geometry.coordinates_bohr).0;
+    let reaction = Reaction::solve(settings, &geometry, energy, ACCURACY, &mut pes).unwrap();
+    for (temperature, [_, reference]) in LEPS {
+        let beta = 1.0 / (KB_DEFAULT * temperature);
+        let k = reaction
+            .rate_constants("cm3/s", beta, 0.0, [None; 2], Counted::default(), None)
+            .unwrap();
+        let tst = k.harmonic_tst;
+        close(tst.ln_value, reference, tst.numerical_bar.unwrap());
+        assert_eq!(k.quantum_rotation, 0.0);
+    }
+    let summary = &reaction.summary;
+    assert!(summary.assumed.is_empty());
+    assert_eq!(summary.reactants[1].rotation().unwrap(), "classical");
+    assert!(summary.left_out[1].contains("rigid classical body"));
+    assert_eq!(reaction.lowest_level(energy).odd, [0.0; 2]);
+}
+
+/// The levels do not depend on the symmetry number, and the report says so.
+#[test]
+fn a_symmetry_number_of_one_for_h2_is_named() {
+    let solved = |reactants: &str| {
+        let config = leps_config(SADDLE_NUMBERS, reactants);
+        let geometry = leps_geometry();
+        let mut pes = Distances {
+            leps: true,
+            charges: 0.0,
+            nearer: 0.0,
+            power: 1,
+        };
+        let energy = pes.gradient(&geometry.coordinates_bohr).0;
+        let settings = config.rate_constant.as_ref().unwrap();
+        let reaction = Reaction::solve(settings, &geometry, energy, ACCURACY, &mut pes).unwrap();
+        let beta = 1.0 / (KB_DEFAULT * 200.0);
+        let k = reaction
+            .rate_constants("cm3/s", beta, 0.0, [None; 2], Counted::default(), None)
+            .unwrap();
+        (k.harmonic_tst.ln_value, reaction.summary.assumed)
+    };
+    let (with_two, _) = solved(ATOM_AND_DIATOMIC);
+    let one = ATOM_AND_DIATOMIC.replace("symmetry_number = 2", "symmetry_number = 1");
+    let (with_one, assumed) = solved(&one);
+    assert!((with_two - with_one - 2.0_f64.ln()).abs() < 1.0e-12);
+    assert!(
+        (assumed.iter()).any(|text| text.contains("two equal nuclei for the levels of H2")),
+        "{assumed:?}"
+    );
+    let para = one.replace("name = \"H2\"", "name = \"H2\"\nnuclear_spin = \"para\"");
+    let (with_para, assumed) = solved(&para);
+    assert!(assumed.iter().all(|text| !text.contains("nuclear_spin")));
+    assert!(
+        (with_para - with_one).abs() > 0.03,
+        "{with_para} {with_one}"
+    );
+}
+
+/// The first order of `[anharmonic]` holds that of the rotation, and so does the
+/// harmonic constant with quantum levels. Together they hold it once: the corrected
+/// constant differs from the one with classical rotors by the higher orders alone.
+#[test]
+fn the_first_order_and_the_levels_of_the_rotation_count_once() {
+    let corrected = |rotation: &str| {
+        let extra = format!("rotation = \"{rotation}\"\n{SADDLE_NUMBERS}");
+        let mut config = leps_config(&extra, ATOM_AND_DIATOMIC);
+        config.anharmonic = Some(super::super::AnharmonicConfig::default());
+        let report = run(&config, WorkflowCommand::Rate, false);
+        let rows = report.results.iter().map(|row| {
+            let k = row.rate_constant.as_ref().unwrap();
+            let own = row.anharmonic.as_ref().unwrap();
+            let correction = own
+                .correction
+                .unwrap_or_else(|| panic!("{:?}", own.refusal));
+            (
+                k.harmonic_tst.ln_value + correction,
+                k.quantum_rotation,
+                own.clone(),
+            )
+        });
+        rows.collect::<Vec<_>>()
+    };
+    let rows = corrected("quantum").into_iter().zip(corrected("classical"));
+    for ((quantum, levels, own), (classical, none, plain)) in rows {
+        assert_eq!((none, plain.rotation_in_rate_constant), (0.0, None));
+        let first = own.rotation_in_rate_constant.unwrap();
+        assert!(levels < 0.0 && first < 0.0, "{levels} {first}");
+        let higher = levels - first;
+        assert!(
+            (quantum - classical - higher).abs() < 1.0e-9,
+            "{quantum} {classical} {higher}"
+        );
+        assert!((0.0..0.02).contains(&higher), "{higher}");
+        assert!(own.bar.next_order.unwrap() >= own.correction.unwrap().abs());
+    }
+}
+
+/// The way it reaches the bar: the molecules with odd J start higher.
+#[test]
+fn the_lower_end_holds_the_higher_lowest_level_of_ortho_h2() {
+    let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
+    let report = run(&config, WorkflowCommand::Rate, false);
+    for row in returned(&report) {
+        let k = row.rate_constant.as_ref().unwrap();
+        let odd = k.odd_level.expect("the energies of the rate are known");
+        let less = row.reactant_level.as_ref().unwrap().if_odd.unwrap();
+        assert!(
+            less[0] == 0.0 && less[1] > 0.0 && 0.0 < odd && odd < less[1],
+            "{less:?} {odd}"
+        );
+        let best = k.recommended.unwrap();
+        let lowest = best.ln_value - best.bar.unwrap() - odd;
+        assert!((best.lower.unwrap().ln() - lowest).abs() < 1.0e-12);
+        let highest = best.ln_value + best.bar.unwrap();
+        assert!((best.upper.unwrap().ln() - highest).abs() < 1.0e-12);
+    }
+    let para = ATOM_AND_DIATOMIC.replace("name = \"H2\"", "name = \"H2\"\nnuclear_spin = \"para\"");
+    let report = run(
+        &leps_config(SADDLE_NUMBERS, &para),
+        WorkflowCommand::Rate,
+        false,
+    );
+    for row in returned(&report) {
+        assert_eq!(row.rate_constant.as_ref().unwrap().odd_level, None);
+    }
+}
+
+#[test]
 fn a_reaction_that_is_not_defined_is_refused() {
     let refusal = |extra: &str, reactants: &str| {
         let config = leps_config(extra, reactants);
@@ -792,6 +943,11 @@ fn a_reaction_that_is_not_defined_is_refused() {
             SADDLE_NUMBERS,
             with("[1, 2]", "[1]"),
             "share out the atoms 0 to 2",
+        ),
+        (
+            SADDLE_NUMBERS,
+            with("name = \"H\"", "name = \"H\"\nnuclear_spin = \"para\""),
+            "nuclear_spin of H: only H2, D2 and T2",
         ),
         (
             SADDLE_NUMBERS,
@@ -1336,6 +1492,8 @@ mod cbe {
         config.pes = PesConfig::Cbe {
             library: locate_cbe_library().expect("libcbe"),
         };
+        // Both references have classical rotors.
+        config.rate_constant.as_mut().unwrap().rotation = RotationModel::Classical;
         let report = execute(&config, WorkflowCommand::Rate).expect("rate constants");
         let references = [
             (300.0, 1.90e-20, 1.8e-19),

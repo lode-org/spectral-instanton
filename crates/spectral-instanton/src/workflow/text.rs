@@ -150,6 +150,15 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                 rgsafemath_core::exp_certified(excess.abs())
             ));
         }
+        if let Some(odd) = k.and_then(|k| k.odd_level).filter(|odd| *odd >= 0.01) {
+            notes.push(format!(
+                "{} K: the molecules with odd J have their lowest level above that of the \
+                 reactants. By estimate that makes the recommended k too large by a factor of \
+                 {:.2}, which the lower end of its range holds",
+                row.temperature_k,
+                odd.exp()
+            ));
+        }
         for (_, of) in &columns {
             let k = row.rate_constant.as_ref().and_then(of);
             cells.push(k.map_or("-".to_string(), constant));
@@ -242,6 +251,25 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     for one in std::iter::once(&reaction.saddle).chain(&reaction.reactants) {
         line(&mut out, &species(one));
     }
+    let rotation: Vec<String> = (report.results.iter())
+        .filter_map(|row| {
+            Some((
+                row.temperature_k,
+                row.rate_constant.as_ref()?.quantum_rotation,
+            ))
+        })
+        .filter(|(_, change)| *change != 0.0)
+        .map(|(kelvin, change)| format!("{change:+.4} at {kelvin} K"))
+        .collect();
+    if !rotation.is_empty() {
+        line(
+            &mut out,
+            &format!(
+                "Quantum rotation changes ln k against classical rotors by {}",
+                rotation.join(", ")
+            ),
+        );
+    }
     list(&mut out, "Assumed, not given", &reaction.assumed);
     list(&mut out, "Left out", &reaction.left_out);
     out
@@ -275,11 +303,16 @@ fn first_order(out: &mut String, rows: &[(f64, &AnharmonicSummary)]) {
         heads.insert(AFTER_CORRECTION, "stiff vibrations");
     }
     let mut table = vec![heads.into_iter().map(str::to_string).collect::<Vec<_>>()];
-    let mut parts = vec![
-        ["T (K)", "path", "integrated mode", "reactants", "crossover"]
-            .map(str::to_string)
-            .to_vec(),
-    ];
+    let mut parts = vec![[
+        "T (K)",
+        "path",
+        "integrated mode",
+        "reactants",
+        "rotation in k_TST",
+        "crossover",
+    ]
+    .map(str::to_string)
+    .to_vec()];
     let mut notes = Vec::new();
     let signed = |value: Option<f64>| value.map_or("-".to_string(), |value| format!("{value:+.4}"));
     let size = |value: Option<f64>| value.map_or("-".to_string(), |value| format!("{value:.4}"));
@@ -312,9 +345,11 @@ fn first_order(out: &mut String, rows: &[(f64, &AnharmonicSummary)]) {
             signed(own.path),
             signed(own.path_of_integrated_mode.map(|value| -value)),
             signed(Some(-apart)),
+            signed(own.rotation_in_rate_constant.map(|value| -value)),
             signed(own.saddle.and(own.correction).map(|all| {
                 let mode = own.path_of_integrated_mode.unwrap_or(0.0);
-                all - (own.path.unwrap_or(0.0) - mode - apart)
+                let rotation = own.rotation_in_rate_constant.unwrap_or(0.0);
+                all - (own.path.unwrap_or(0.0) - mode - apart - rotation)
             })),
         ]);
     }
@@ -427,6 +462,9 @@ fn species(species: &SpeciesSummary) -> String {
         "{}: symmetry number {}, electronic degeneracy {}",
         species.name, species.symmetry_number, species.electronic_degeneracy
     );
+    if let Some(rotation) = species.rotation() {
+        let _ = write!(text, ", rotation {rotation}");
+    }
     if !frequencies.is_empty() {
         let _ = write!(text, ", vibrations {} cm⁻¹", frequencies.join(" "));
     }

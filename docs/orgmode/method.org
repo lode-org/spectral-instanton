@@ -72,7 +72,19 @@ k_{\text{HQTST}} = \frac{\prod_r\sigma_r}{\sigma^{\ddagger}}\,\frac{g^{\ddagger}
 \left(\frac{2\pi\beta}{\mu}\right)^{3/2} e^{-\beta\,\Delta V}.
 \]
 
-The factor with the reduced mass $\mu$ of the relative motion is there for two reactants only. The vibrational factors are $\prod_j [2\sinh(\beta\omega_j/2)]^{-1}$. The rotational ones are $\sqrt{\pi\prod_i 2I_i/\beta}$, or $2I/\beta$ for a linear molecule, and 1 for an atom.
+The factor with the reduced mass $\mu$ of the relative motion is there for two reactants only. The vibrational factors are $\prod_j [2\sinh(\beta\omega_j/2)]^{-1}$. The rotational ones are 1 for an atom and else as follows. None of them contains the symmetry number, which stands in the first factor.
+
+- A linear species has the sum over its levels, $\sum_J (2J+1)\,e^{-\beta B J(J+1)}$ with $B = 1/2I$. In the heat this is the classical $2I/\beta$.
+- H_2, D_2 and T_2 have two sums, $\Sigma_e$ over even and $\Sigma_o$ over odd $J$. The nuclear spins give them the weights $w_e = 1/4$, $w_o = 3/4$ for H_2 and T_2, and $2/3$, $1/3$ for D_2. In the normal gas neither kind turns into the other, so the rates of the two are averaged: $1/q = \tfrac12\,(w_e/\Sigma_e + w_o/\Sigma_o)$. In equilibrium $q = 2\,(w_e\Sigma_e + w_o\Sigma_o)$, and a pure gas has $2\Sigma_e$ or $2\Sigma_o$. The factor 2 makes each of them $2I/\beta$ in the heat, because the symmetry number 2 is counted already.
+- A bent species has the classical value with its first quantum correction,
+
+\[
+q = \sqrt{\pi\prod_i \frac{2I_i}{\beta}}\;\exp\left[\frac{\beta}{12}\left(2A+2B+2C-\frac{BC}{A}-\frac{CA}{B}-\frac{AB}{C}\right)\right].
+\]
+
+For water, one of the lightest, this $\ln q$ is within 0.0003 of the sum over the levels at 200 K and within 0.0025 at 60 K. The weights of the nuclear spins that go with a threefold axis, as in CH_3, change less than that above 60 K.
+
+With =rotation = "classical"= every species has the classical value. What the quantum rotation changes is =quantum_rotation= in the report. The rotation of the saddle is counted like that of the reactants. $\kappa$ is a ratio with a classical rotor in both the orbit and the saddle, so this gives the orbit the correction of the saddle.
 
 $\Delta V$ takes the energy of two reactants from one geometry with both of them far apart, so a surface that takes a fixed number of atoms is enough. The $1/r$ tail between two charged ones is extrapolated to infinity.
 

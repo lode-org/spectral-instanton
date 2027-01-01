@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::rate_constant::{relaxed_reactants, Fragments, RateConstantConfig, ReactantConfig};
+use super::rotor::RotationModel;
 use super::{
     crossover, effective_temperature, optional, Formula, Geometry, PesConfig, RateRecord,
     WorkflowCommand, WorkflowConfig, WorkflowReport,
@@ -116,6 +117,10 @@ pub struct AnharmonicSummary {
     /// it. Absent far below the crossover.
     pub saddle: Option<f64>,
     pub reactants: Vec<ReactantTerm>,
+    /// First order of the rotation of the saddle less that of the reactants. The
+    /// harmonic rate constant holds it with the quantum levels of the rotation, so it
+    /// is taken off here. `None` where no rate constant holds it.
+    pub rotation_in_rate_constant: Option<f64>,
     /// The part of `correction` next to the crossover that is no anharmonicity:
     /// what the integral over the energy of the orbits gives without its first
     /// order, less the formula, which continues the shape of the orbits.
@@ -394,6 +399,7 @@ fn reactant_settings(config: &WorkflowConfig) -> Option<RateConstantConfig> {
             saddle_symmetry_number: None,
             saddle_electronic_degeneracy: None,
             separation_angstrom: settings.separation_angstrom,
+            rotation: rotation_of(config),
             reactants: reactants.clone(),
         }),
         (None, Some(constants)) => Some(RateConstantConfig {
@@ -404,6 +410,11 @@ fn reactant_settings(config: &WorkflowConfig) -> Option<RateConstantConfig> {
         }),
         (None, None) => None,
     }
+}
+
+/// How the rate constants of the run count the rotation, and classical without them.
+fn rotation_of(config: &WorkflowConfig) -> RotationModel {
+    (config.rate_constant.as_ref()).map_or(RotationModel::Classical, |own| own.rotation)
 }
 
 /// The sum of the path of one row. The reactants follow in [`attach`].
@@ -1000,8 +1011,26 @@ pub(super) fn attach<P: Pes + Send>(
         Ok(fragments) => reactant_sums(&settings, &geometry, fragments, pes, &wanted),
         Err(error) => vec![Err(error.to_string()); wanted.len()],
     };
+    let model = rotation_of(config);
+    let rotation = match &fragments {
+        Ok(fragments) if model == RotationModel::Quantum => {
+            Some(fragments.first_order_of_rotation(model, &geometry))
+        }
+        _ => None,
+    };
     for row in report.results.iter_mut().filter(|row| ready(row)) {
         let beta = beta_of(row);
+        if let Some(own) = &mut row.anharmonic {
+            match &rotation {
+                Some(Ok(slope)) => own.rotation_in_rate_constant = Some(beta * slope),
+                Some(Err(error)) => {
+                    own.parts = Parts::default();
+                    own.refusal = Some(format!("the rotation: {error}"));
+                    continue;
+                }
+                None => {}
+            }
+        }
         finish(row, beta, &mut |beta| {
             let at = (wanted.iter().position(|(known, _)| same(*known, beta)))
                 .ok_or_else(|| "their sum at this temperature is missing".to_string())?;
@@ -1315,7 +1344,7 @@ pub(super) fn finish(
         summary.path = Some(gamma);
     }
     let mut numerical = summary.numerical() + parts.of_mode_bar;
-    let correction = whole - integrated;
+    let correction = whole - integrated - summary.rotation_in_rate_constant.unwrap_or(0.0);
     // The term belongs to the sum without the integrated mode, where there is one.
     let same_sum = parts.without_mode.is_none() || summary.path_of_integrated_mode.is_some();
     let mut stiff_bar = 0.0;
@@ -1525,6 +1554,7 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
         "anharmonic_path_of_integrated_mode",
         "anharmonic_saddle",
         "anharmonic_reactants",
+        "anharmonic_rotation_in_rate_constant",
         "anharmonic_largest_mode",
         "anharmonic_ln_kappa",
         "anharmonic_ln_kappa_bar",
@@ -1556,6 +1586,7 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
             optional(own.path_of_integrated_mode),
             optional(own.saddle),
             optional(reactants),
+            optional(own.rotation_in_rate_constant),
             optional(own.largest_mode),
             optional(own.ln_kappa),
             optional(own.ln_kappa_bar),

@@ -495,6 +495,7 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | =ln_kappa_bar_leaves_out= | Says that =ln_kappa_bar= has no part for the higher orders. Null without that bar. |
 | =warning= | Which size is above its limit, or that the row is below 0.6 of the crossover temperature, see below. Null does not mean that the first order is enough. |
 | =path=, =path_of_integrated_mode=, =reactants= | First order of the orbit, the first order of what is integrated, which is taken off, and that of each reactant at the temperature of the row. Next to the crossover the reactants are taken off at the temperature of each orbit and barrier top. There =path= and =saddle= are null if the integral has no value before the reactants are taken off. |
+| =rotation_in_rate_constant= | First order of the rotation of the saddle less that of the reactants. =harmonic_tst= holds the quantum rotation, so =correction= is without this and nothing counts twice. Null without =[rate_constant]= and with =rotation = "classical"=, where =correction= holds it. |
 | =saddle=, =crossover_shape= | Only at =β/β_c= up to 1.5: what the barrier top adds, and how much of =correction= replaces the shape of the orbits that the uniform formula continues past the crossover. |
 | =largest_mode= | Largest part of one soft mode. Next to the crossover it includes an integrated mode, which the orbits of that integral take to first order. |
 | =bar= | See below. |
@@ -641,6 +642,8 @@ Each row with a rate has a =rate_constant= with =unit= (=cm3/s= or =1/s=) and up
 | =plain_instanton= | =harmonic_tst= times =exp(ln_kappa)= and =plain_orbits= where =formula= is =gaussian=: the usual instanton rate of one orbit, also where another formula is recommended. This is the one to compare with published instanton rates. Null where the row has no such rate. |
 | =harmonic_tst=    | The harmonic transition-state rate constant, without tunnelling along the path.                                                                                                                      |
 | =recommended_orbits=, =plain_orbits= | How many orbits for each saddle =recommended= and =plain_instanton= count: 1 for most reactions, 1/2 for a twisted saddle whose orbit is planar, 2 for a planar saddle whose orbit is not. See [[file:method.org][the method page]]. Null where the command does not count them, and the rate constant then counts one: the saddle has another symmetry number in the configuration than in its geometry, or it is straight and the orbit is not. |
+| =quantum_rotation= | What the quantum rotation changes in the logarithm of all three against classical rotors. Zero with =rotation = "classical"=. |
+| =odd_level= | By how much the logarithm of =recommended= is too large by estimate, because the molecules of H_2, D_2 or T_2 with odd =J= have their lowest level above =reactant_level.level_hartree=. It is in =lower= of =recommended= only. Null for other reactants, for a gas with even =J= only, where the level is that of an end of the path, and where the energies of the rate are not known. |
 | =soft_mirror_mode= | By how much the logarithm of =plain_instanton= is too large by estimate, because the mode from the orbit to its mirror image is soft. Its size is in the bar of =plain_instanton=, and in that of =recommended= unless this one is integrated over a soft mode. Null below 0.1 and where it does not apply. See [[file:method.org][the method page]]. |
 
 Each has these fields:
@@ -650,7 +653,7 @@ Each has these fields:
 | =value=          | The rate constant. Zero when it is below the range of the floating-point numbers.                                      |
 | =ln_value=       | Its natural logarithm.                                                                                                 |
 | =bar=            | Estimated error of =ln_value=, of the approximation along the path and of the calculation. It is not a bound.          |
-| =lower=, =upper= | =value= times =exp(∓bar)=, rounded outward. Null with =bar=.                                                           |
+| =lower=, =upper= | =value= times =exp(∓bar)=, rounded outward. Null with =bar=. =lower= of =recommended= is smaller by =exp(-odd_level)=.   |
 | =numerical_bar=  | Error of the calculation alone, or null where a part of it is unknown. The true rate can lie far outside it.           |
 
 =bar= of =recommended= is =recommended.bar= of the row plus the numerical errors of the reactants, and the size of =soft_mirror_mode= where it applies. A row between the crossover and its orbits takes the number of orbits of the next colder row, and =bar= then holds the logarithm of that number as well. =bar= of =plain_instanton= also has the distance between the two rate constants, so it grows towards the crossover, where the plain formula breaks down. Both are null where =recommended.bar= is, because nothing in the report measures the approximation then, and always for =harmonic_tst=.
@@ -659,7 +662,7 @@ Each has these fields:
 
 The energy between two reactants comes from its change when their distance is doubled. Its bound holds for charged reactants and for anything that falls off faster. Where the change would take more than =target= of =ln k= and the force falls off as that of two charges does, the energy is calculated at four times the distance too and extrapolated to infinity with $1/r$. =barrier_hartree= is then without it, =extrapolated_hartree= says how much it was, and the bar holds the error of the extrapolation and what the field of one reactant does to the vibrations of the other. An ion with a neutral molecule and two neutral ones are not extrapolated.
 
-No bar holds the error of the surface, the anharmonicity of the reactants, of the saddle and of the modes across the path, or the coupling of rotation and vibration. =[anharmonic]= gives their first order beside the rate.
+No bar holds the error of the surface, the anharmonicity of the reactants, of the saddle and of the modes across the path, or the coupling of rotation and vibration. =[anharmonic]= gives their first order beside the rate. The constant with it is =harmonic_tst= times =exp(anharmonic.ln_kappa)= and =recommended_orbits=.
 
 Above the range of the floating-point numbers =value= and =upper= are =null= in JSON and =inf= in CSV. =ln_value= holds the rate constant in both cases, and the text table prints it as =exp(ln_value ± bar)=. In range the text table prints =value (lower to upper)=.
 
@@ -672,8 +675,8 @@ The =rate_constant= of the report has what the rows share:
 | =extrapolated_hartree=                 | Energy that two charged reactants still had between them, which the barrier is without. Else absent. |
 | =symmetry_factor=, =electronic_factor= | The two factors of the rate from the symmetry numbers and the degeneracies.                          |
 | =geometric_symmetry_factor=            | The first factor as the geometries give it. The report has a line when the two differ.               |
-| =saddle=, =reactants=                  | Name, atoms, origin of the geometry, symmetry number, degeneracy and frequencies in cm⁻¹.            |
-| =assumed=                              | The symmetry numbers and degeneracies that the configuration does not give.                          |
+| =saddle=, =reactants=                  | Name, atoms, origin of the geometry, symmetry number, degeneracy and frequencies in cm⁻¹. =rotation= is =quantum-levels=, =first-quantum-correction= or =classical=, and null for an atom. =nuclear_spin= is the gas of H_2, D_2 or T_2, and null for others. |
+| =assumed=                              | The symmetry numbers, degeneracies and the =nuclear_spin= that the configuration does not give, and an H_2 whose symmetry number is not 2. |
 | =left_out=                             | What the rate constants do not contain.                                                              |
 | =forces=, =hvps=                       | Surface calls for the saddle and the reactants. The =evaluations= of the rows do not count them.     |
 | =refusal=                              | Null, or the reason why there are no rate constants. The other fields except =unit= are then absent. |
@@ -739,7 +742,8 @@ k_plain_instanton, k_plain_instanton_lower, k_plain_instanton_upper,
 ln_k_plain_instanton, ln_k_plain_instanton_bar, ln_k_plain_instanton_numerical_bar,
 barrier_hartree, symmetry_factor, electronic_factor,
 rate_constant_assumed, rate_constant_left_out, rate_constant_refusal,
-recommended_orbits, plain_orbits, geometric_symmetry_factor, soft_mirror_mode
+recommended_orbits, plain_orbits, geometric_symmetry_factor, soft_mirror_mode,
+rate_constant_rotation, quantum_rotation, odd_level
 #+end_src
 
 With =[anharmonic]= these are the last ones:
@@ -752,7 +756,7 @@ anharmonic_stiff_first_order,
 anharmonic_formula, anharmonic_formula_ln_kappa,
 anharmonic_integrates, anharmonic_integrated_mode, anharmonic_crossover_shape,
 anharmonic_path, anharmonic_path_of_integrated_mode, anharmonic_saddle,
-anharmonic_reactants, anharmonic_largest_mode,
+anharmonic_reactants, anharmonic_rotation_in_rate_constant, anharmonic_largest_mode,
 anharmonic_ln_kappa, anharmonic_ln_kappa_bar,
 anharmonic_warning, anharmonic_refusal
 #+end_src

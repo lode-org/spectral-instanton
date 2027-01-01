@@ -1,9 +1,9 @@
 //! Absolute rate constants beside `ln κ`.
 //!
 //! `k_TST = (σ g‡/g_r) (2πβ)⁻¹ q‡/q_r e^{−β ΔV}` with harmonic vibrations and
-//! rigid classical rotors, and `k = κ k_TST`, once with the recommended `κ` of
-//! the row and once with the plain one of the single orbit. Two reactants give
-//! cm³/s and one gives 1/s.
+//! rigid rotors, see [`super::rotor`], and `k = κ k_TST`, once with the recommended
+//! `κ` of the row and once with the plain one of the single orbit. Two reactants
+//! give cm³/s and one gives 1/s.
 //!
 //! The symmetry number of the saddle counts the saddles. The orbits can be fewer
 //! or more, see [`super::symmetry`], and the two rates with `κ` count those.
@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::further_hill;
 use super::crossover::{self, Estimate};
 use super::reactant_level::Level;
+use super::rotor::{EqualPair, NuclearSpin, RotationCount, RotationModel, SpeciesRotor};
 use super::saddle::{newton_step, shape, strain, Left, Target, NOISE_FACTOR};
 use super::symmetry::Path as Places;
 use super::{
@@ -69,9 +70,13 @@ const LEFT_OUT: [&str; 3] = [
     "anharmonicity: the vibrations of the reactants, of the saddle and across the path are \
      harmonic, unless the formula of the row integrates over one. An error bar has the first order \
      of this only with the table [anharmonic]",
-    "rotation-vibration coupling: every species rotates as a rigid classical body",
+    RIGID,
     "the error of the surface: no error bar covers it",
 ];
+const RIGID: &str = "rotation-vibration coupling: every species rotates as a rigid body";
+const RIGID_CLASSICAL: &str =
+    "the levels of the rotation and rotation-vibration coupling: every species rotates as a rigid \
+     classical body, as rotation = \"classical\" asks";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +87,10 @@ pub struct RateConstantConfig {
     pub saddle_electronic_degeneracy: Option<f64>,
     /// Closest approach of two reactants, 20 Å by default.
     pub separation_angstrom: Option<f64>,
+    /// Quantum levels by default. `classical` is for a comparison with rates that
+    /// were published with classical rotors.
+    #[serde(default)]
+    pub rotation: RotationModel,
     pub reactants: Vec<ReactantConfig>,
 }
 
@@ -96,6 +105,8 @@ pub struct ReactantConfig {
     pub geometry: Option<PathBuf>,
     pub symmetry_number: Option<f64>,
     pub electronic_degeneracy: Option<f64>,
+    /// The gas of H₂, D₂ or T₂, the normal one by default.
+    pub nuclear_spin: Option<NuclearSpin>,
 }
 
 /// What the rate constants of every row have in common.
@@ -142,8 +153,39 @@ pub struct SpeciesSummary {
     pub geometry: String,
     pub symmetry_number: f64,
     pub electronic_degeneracy: f64,
+    /// How the rotation is counted. `None` for an atom.
+    pub rotation: Option<RotationCount>,
+    /// The gas whose levels are counted. `None` for all but H₂, D₂ and T₂.
+    pub nuclear_spin: Option<NuclearSpin>,
+    #[serde(skip)]
+    pub(super) pair: Option<EqualPair>,
     pub frequencies_cm1: Vec<f64>,
     pub imaginary_frequency_cm1: Option<f64>,
+}
+
+impl SpeciesSummary {
+    /// How the rotation is counted, in words. `None` for an atom.
+    pub(super) fn rotation(&self) -> Option<String> {
+        let text = match self.rotation? {
+            RotationCount::QuantumLevels => "over quantum levels",
+            RotationCount::FirstQuantumCorrection => "classical with the first quantum correction",
+            RotationCount::Classical => "classical",
+        };
+        let gas = self.pair.zip(self.nuclear_spin).map(|(pair, spin)| {
+            let isotope = pair.isotope;
+            match spin {
+                NuclearSpin::Normal => {
+                    format!(" of normal {isotope} (ortho to para {})", pair.ratio())
+                }
+                NuclearSpin::Equilibrium => {
+                    format!(" of {isotope} with ortho and para in equilibrium")
+                }
+                NuclearSpin::Para => format!(" of para-{isotope}"),
+                NuclearSpin::Ortho => format!(" of ortho-{isotope}"),
+            }
+        });
+        Some(format!("{text}{}", gas.unwrap_or_default()))
+    }
 }
 
 const UNREPORTED_PRODUCTS: &str =
@@ -170,6 +212,14 @@ pub struct RowRateConstants {
     /// of `recommended` where no integral over a soft mode replaces it. `None`
     /// where it is below 0.1 or does not apply.
     pub soft_mirror_mode: Option<f64>,
+    /// What the quantum levels of the rotation change in the logarithm of every
+    /// constant of the row, against classical rotors.
+    pub quantum_rotation: f64,
+    /// By how much the logarithm of `recommended` is too large by estimate, because
+    /// the molecules with odd `J` have their lowest level above that of the
+    /// reactants. It is in `lower` of `recommended` and not in its bar. `None` where
+    /// it does not apply or the energies of the rate are not known.
+    pub odd_level: Option<f64>,
 }
 
 /// What the symmetry of the orbits of one row does to its rate constants.
@@ -192,7 +242,8 @@ pub struct RateConstant {
     /// calculation. `None` where nothing measures the approximation, as for
     /// the harmonic rate.
     pub bar: Option<f64>,
-    /// `value e^{∓bar}`, rounded outward.
+    /// `value e^{∓bar}`, rounded outward. `lower` of the recommended constant is
+    /// smaller by [`RowRateConstants::odd_level`].
     pub lower: Option<f64>,
     pub upper: Option<f64>,
     /// Error of the calculation alone. `None` where a part of it is unknown.
@@ -215,6 +266,17 @@ impl RateConstant {
             upper: range.map(|range| range.sup()),
             numerical_bar,
         })
+    }
+
+    /// Lower the lower end by a factor of `e^{−by}`.
+    fn lowered(mut self, by: f64) -> Self {
+        if by > 0.0 {
+            self.lower = self.bar.map(|bar| {
+                let lowest = sub_down(self.ln_value, add_up(bar, by));
+                Interval::new(lowest, lowest).exp().inf()
+            });
+        }
+        self
     }
 
     /// `κ k_TST`, with the numerical error of the reactants in both bars.
@@ -312,6 +374,14 @@ impl RateConstantConfig {
                 atoms - 1
             )));
         }
+        for reactant in &self.reactants {
+            if reactant.nuclear_spin.is_some() && reactant.pair(geometry).is_none() {
+                return Err(SiError::value(format!(
+                    "nuclear_spin of {}: only H2, D2 and T2 with two equal nuclei have it",
+                    reactant.name
+                )));
+            }
+        }
         if self.reactants.len() == 1 && self.reactants[0].geometry.is_none() {
             return Err(SiError::value(
                 "the reactant of a unimolecular reaction needs a geometry: the saddle does not say \
@@ -382,6 +452,48 @@ impl RateConstantConfig {
                 .collect(),
             assumed,
         })
+    }
+}
+
+impl ReactantConfig {
+    fn pair(&self, saddle: &Geometry) -> Option<EqualPair> {
+        let symbols: Vec<&str> = (self.atoms.iter())
+            .map(|atom| saddle.symbols[*atom].as_str())
+            .collect();
+        let masses: Vec<f64> = (self.atoms.iter())
+            .map(|atom| saddle.masses_au[3 * atom])
+            .collect();
+        EqualPair::of(&symbols, &masses)
+    }
+
+    /// The gas that the levels of this reactant belong to.
+    fn gas(&self, saddle: &Geometry) -> Option<(EqualPair, NuclearSpin)> {
+        (self.pair(saddle)).map(|pair| (pair, self.nuclear_spin.unwrap_or_default()))
+    }
+
+    /// What its levels take that the configuration does not say.
+    fn assumed_levels(&self, saddle: &Geometry, symmetry_number: f64) -> Vec<String> {
+        let Some(pair) = self.pair(saddle) else {
+            return Vec::new();
+        };
+        let mut assumed = Vec::new();
+        if self.nuclear_spin.is_none() {
+            assumed.push(format!(
+                "nuclear_spin = \"normal\" for {}: ortho-{isotope} to para-{isotope} {} at every \
+                 temperature",
+                self.name,
+                pair.ratio(),
+                isotope = pair.isotope
+            ));
+        }
+        if symmetry_number != 2.0 {
+            assumed.push(format!(
+                "two equal nuclei for the levels of {}, although its symmetry number is \
+                 {symmetry_number}. That number enters the count of equivalent paths only",
+                self.name
+            ));
+        }
+        assumed
     }
 }
 
@@ -492,7 +604,9 @@ pub(super) fn attach<P: Pes>(
                 let counted = reaction.counted(config, geometry, row, &report.results, excess);
                 let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
                 let kappas = [crossover::recommended(row), crossover::plain(row)];
-                (reaction.rate_constants(unit, beta, left.error(beta)?, kappas, counted)).map(Some)
+                let odd = reaction.odd_level(beta, row);
+                (reaction.rate_constants(unit, beta, left.error(beta)?, kappas, counted, odd))
+                    .map(Some)
             })
             .collect::<Result<Vec<_>, SiError>>()?;
         let names = (settings.reactants.iter()).map(|one| format!("the reactant {}", one.name));
@@ -540,6 +654,7 @@ struct Body {
     /// Error of the logarithm of the rotation about the long axis, where noise of
     /// the forces hides how far the atoms are from one line.
     turn: f64,
+    rotor: SpeciesRotor,
 }
 
 impl Body {
@@ -581,7 +696,7 @@ impl Body {
             .map(|curvature| 0.5 * beta * curvature.sqrt())
             .map(|x| x / rgsafemath_core::tanh_certified(x))
             .sum();
-        STRETCH * moved * (slopes + 1.0)
+        STRETCH * moved * (slopes + 1.0 + self.rotor.steeper(beta))
     }
 
     /// Change of `Σ ln 2 sinh(βω/2)` within `curvature_error`, and that of the
@@ -618,10 +733,19 @@ impl Body {
                 + moments.iter().map(|moment| log_axis(*moment)).sum::<f64>())
         };
         if value.is_finite() {
-            Ok(value)
+            Ok(value + self.rotor.ln_over_classical(beta))
         } else {
             Err(SiError::runtime("a moment of inertia is not positive"))
         }
+    }
+
+    fn rotate(
+        &mut self,
+        model: RotationModel,
+        gas: Option<(EqualPair, NuclearSpin)>,
+    ) -> Result<(), SiError> {
+        self.rotor = SpeciesRotor::new(&self.x, &self.masses, self.linear, gas, model)?;
+        Ok(())
     }
 
     fn summary(&self, name: &str, atoms: &[usize], geometry: String) -> SpeciesSummary {
@@ -638,6 +762,9 @@ impl Body {
             geometry,
             symmetry_number: 1.0,
             electronic_degeneracy: 1.0,
+            rotation: self.rotor.count(),
+            nuclear_spin: self.rotor.gas().map(|(_, spin)| spin),
+            pair: self.rotor.gas().map(|(pair, _)| pair),
             frequencies_cm1: frequencies,
             imaginary_frequency_cm1: self
                 .curvatures
@@ -683,13 +810,14 @@ impl Reaction {
 
         let mut calls = Calls::default();
         let mut whole = Part::new(pes, x_ts, &everything, &mut calls);
-        let (saddle, _) = harmonic(&mut whole, x_ts, &geometry.masses_au)?;
+        let (mut saddle, _) = harmonic(&mut whole, x_ts, &geometry.masses_au)?;
+        saddle.rotate(settings.rotation, None)?;
         let unstable = saddle.curvatures.iter().filter(|c| **c < 0.0).count();
         if unstable != 1 {
             return Err(SiError::index(1, unstable));
         }
 
-        let reactants = relax_apart(settings, &seeds, pes, &mut full, &mut calls)?;
+        let reactants = relax_apart(settings, geometry, &seeds, pes, &mut full, &mut calls)?;
         let mut whole = Part::new(pes, &full, &everything, &mut calls);
         let at_rest = whole.point(&full)?.0;
         let apart = if let Some(shift) = shift {
@@ -712,6 +840,15 @@ impl Reaction {
         let energy = apart.energy;
 
         let mut left_out = LEFT_OUT.map(str::to_string).to_vec();
+        let mut assumed = factors.assumed;
+        match settings.rotation {
+            RotationModel::Classical => left_out[1] = RIGID_CLASSICAL.to_string(),
+            RotationModel::Quantum => {
+                for (reactant, number) in settings.reactants.iter().zip(&factors.symmetry[1..]) {
+                    assumed.extend(reactant.assumed_levels(geometry, *number));
+                }
+            }
+        }
         if std::iter::once(&saddle)
             .chain(&reactants)
             .any(|body| body.curvature_error.is_none())
@@ -744,7 +881,7 @@ impl Reaction {
                     body.summary(&reactant.name, &reactant.atoms, from)
                 })
                 .collect(),
-            assumed: factors.assumed,
+            assumed,
             left_out,
             forces: calls.forces,
             hvps: calls.hvps,
@@ -928,11 +1065,30 @@ impl Reaction {
         let offsets: f64 = self.reactants.iter().map(|body| body.offset).sum();
         Level {
             bound: self.reactants.len() == 1,
+            odd: [0, 1].map(|i| self.odd_part(i, 1.0).map_or(0.0, |(above, _)| above)),
             ..Level::of_reactants(
                 saddle_energy - self.summary.barrier_hartree + zero_point,
                 self.interaction + offsets,
             )
         }
+    }
+
+    /// See [`SpeciesRotor::odd_part`].
+    fn odd_part(&self, i: usize, beta: f64) -> Option<(f64, f64)> {
+        self.reactants.get(i)?.rotor.odd_part(beta)
+    }
+
+    /// See [`RowRateConstants::odd_level`].
+    fn odd_level(&self, beta: f64, row: &RateRecord) -> Option<f64> {
+        let less = row.reactant_level.as_ref()?.if_odd?;
+        let mut found = None;
+        for (i, less) in less.into_iter().enumerate() {
+            if let Some((_, share)) = self.odd_part(i, beta) {
+                let part = -(share * (-less).exp_m1()).ln_1p();
+                found = Some(found.unwrap_or(0.0) + part);
+            }
+        }
+        found
     }
 
     /// `left` is the error from the distance to the saddle that noisy forces
@@ -944,6 +1100,7 @@ impl Reaction {
         left: f64,
         kappas: [Option<Estimate>; 2],
         counted: Counted,
+        odd_level: Option<f64>,
     ) -> Result<RowRateConstants, SiError> {
         let mut terms = vec![
             rgsafemath_core::ln_certified(self.summary.symmetry_factor),
@@ -991,14 +1148,21 @@ impl Reaction {
                 })
                 .transpose()
         });
+        let odd_level = odd_level.filter(|_| kappas[0].is_some());
+        let of_reactants = self
+            .reactants
+            .iter()
+            .map(|body| body.rotor.ln_over_classical(beta));
         Ok(RowRateConstants {
             unit,
             harmonic_tst: RateConstant::new(ln_tst, None, Some(tst_bar))?,
-            recommended: recommended?,
+            recommended: recommended?.map(|k| k.lowered(odd_level.unwrap_or(0.0))),
             plain_instanton: plain_instanton?,
             recommended_orbits: kappas[0].and(counted.orbits[0]),
             plain_orbits: kappas[1].and(counted.orbits[1]),
             soft_mirror_mode: counted.soft_mirror_mode,
+            quantum_rotation: self.saddle.rotor.ln_over_classical(beta) - of_reactants.sum::<f64>(),
+            odd_level,
         })
     }
 }
@@ -1131,6 +1295,7 @@ fn placed(
 /// Relax the reactants one after the other in the geometry `full`.
 fn relax_apart<P: Pes + Send>(
     settings: &RateConstantConfig,
+    geometry: &Geometry,
     seeds: &[Seed],
     pes: &mut P,
     full: &mut [f64],
@@ -1141,6 +1306,10 @@ fn relax_apart<P: Pes + Send>(
         let start = take(full, &reactant.atoms);
         let mut part = Part::new(pes, full, &reactant.atoms, calls);
         let body = relax(&mut part, &start, &seed.masses)
+            .and_then(|mut body| {
+                body.rotate(settings.rotation, reactant.gas(geometry))?;
+                Ok(body)
+            })
             .map_err(|error| SiError::runtime(format!("{}: {error}", reactant.name)))?;
         put(full, &reactant.atoms, &body.x);
         reactants.push(body);
@@ -1171,11 +1340,30 @@ pub(super) fn relaxed_reactants<P: Pes + Send>(
 ) -> Result<Fragments, SiError> {
     pes.set_phase(Phase::Saddle);
     let (seeds, mut full, _) = placed(settings, geometry)?;
-    let bodies = relax_apart(settings, &seeds, pes, &mut full, &mut Calls::default())?;
+    let calls = &mut Calls::default();
+    let bodies = relax_apart(settings, geometry, &seeds, pes, &mut full, calls)?;
     Ok(Fragments { full, bodies })
 }
 
 impl Fragments {
+    /// First order in `β` of the rotation of the saddle less that of the reactants, over
+    /// `β`, as the harmonic rate constants hold it.
+    pub(super) fn first_order_of_rotation(
+        &self,
+        model: RotationModel,
+        saddle: &Geometry,
+    ) -> Result<f64, SiError> {
+        let (x, masses) = (&saddle.coordinates_bohr, &saddle.masses_au);
+        let linear = spectral::molecule_is_linear(x, masses)?;
+        let saddle = SpeciesRotor::new(x, masses, linear, None, model)?;
+        let apart: f64 = self
+            .bodies
+            .iter()
+            .map(|body| body.rotor.first_order(1.0))
+            .sum();
+        Ok(saddle.first_order(1.0) - apart)
+    }
+
     /// Run `work` on the surface of reactant `i`, which has the atoms `atoms`.
     pub(super) fn with_part<P: Pes, T>(
         &self,
@@ -1498,6 +1686,7 @@ fn harmonic<P: Pes>(
             offset,
             curvature_error: modes.enclosure,
             turn: 0.0,
+            rotor: SpeciesRotor::classical(),
         },
         step,
     ))
@@ -1555,6 +1744,7 @@ fn relax<P: Pes + Send>(
             offset: 0.0,
             curvature_error: Some(0.0),
             turn: 0.0,
+            rotor: SpeciesRotor::classical(),
         });
     }
     let mut held = Held {
@@ -1650,6 +1840,9 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
         "plain_orbits",
         "geometric_symmetry_factor",
         "soft_mirror_mode",
+        "rate_constant_rotation",
+        "quantum_rotation",
+        "odd_level",
     ]);
     writer.write_record(&header).map_err(failed)?;
     for (record, row) in reader.records().zip(&report.results) {
@@ -1681,6 +1874,13 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
         record.push_field(&number(own.and_then(|k| k.plain_orbits)));
         record.push_field(&number(reaction.map(|r| r.geometric_symmetry_factor)));
         record.push_field(&number(own.and_then(|k| k.soft_mirror_mode)));
+        record.push_field(&reaction.map_or(String::new(), |r| {
+            let all = std::iter::once(&r.saddle).chain(&r.reactants);
+            let named = all.filter_map(|one| Some(format!("{}: {}", one.name, one.rotation()?)));
+            named.collect::<Vec<_>>().join("; ")
+        }));
+        record.push_field(&number(own.map(|k| k.quantum_rotation)));
+        record.push_field(&number(own.and_then(|k| k.odd_level)));
         writer.write_record(&record).map_err(failed)?;
     }
     let bytes = writer

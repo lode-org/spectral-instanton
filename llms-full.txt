@@ -1258,6 +1258,7 @@ With this table =rate= and =scan= report absolute rate constants beside =ln κ=:
 | =saddle_symmetry_number=       | number          | =1=      | Rotational symmetry number of the saddle.                              |
 | =saddle_electronic_degeneracy= | number          | =1=      | Electronic degeneracy of the saddle.                                   |
 | =separation_angstrom=          | number          | =20=     | Closest approach of two reactants when the energy of both is computed. The energy is computed at twice that distance as well, and the change goes into the bar. Take less where the surface is a fit that ends before. |
+| =rotation=                     | string          | ="quantum"= | How the rotation of every species is counted, see below. ="classical"= takes classical rotors, as most published instanton rate constants do. |
 | =[[rate_constant.reactants]]=  | array of tables | required | One or two reactants.                                                  |
 
 Each reactant has:
@@ -1269,6 +1270,7 @@ Each reactant has:
 | =geometry=              | path              | none     | A starting geometry with these atoms in this order, =.con= or =.xyz=. Without it the atoms start where the saddle has them. The reactant of a unimolecular reaction needs it. |
 | =symmetry_number=       | number            | =1=      | Rotational symmetry number. An atom has 1.                                                                                                                                    |
 | =electronic_degeneracy= | number            | =1=      | Electronic degeneracy.                                                                                                                                                        |
+| =nuclear_spin=          | string            | ="normal"= | Only for H_2, D_2 and T_2: which gas it is, ="normal"=, ="equilibrium"=, ="para"= or ="ortho"=, see below.                                                                  |
 
 The surface, the masses and the atoms are those of the saddle. Each reactant is relaxed to its minimum on that surface, and its frequencies come from there. A reactant that does not relax to a minimum gives no rate constant, and the report says why. =ln κ= stays.
 
@@ -1277,6 +1279,16 @@ The symmetry numbers enter as $\sigma_A\sigma_B/\sigma^{\ddagger}$ and the degen
 - A saddle with a mirror image that is not the same saddle has two forms. Give half its symmetry number. This number is about the saddle alone. The orbit can have another symmetry. =rate= then multiplies both instanton rate constants by the number of orbits for each saddle, 1/2 or 2, and prints it: see [[file:method.org][the method page]]. Do not put this factor into the symmetry number. =rate= multiplies by it only when the symmetry number of the saddle is that of its geometry. With any other number it takes yours as it is, multiplies by nothing else and prints a line that says so. =ln_kappa= never contains the factor.
 - A reactant that differs from its mirror image also takes half its symmetry number. Its saddle can be planar, and both forms go through it then. With 0.5 for such a reactant and 1 for its saddle the rate constant is that of one form, which is also that of the mixture. With 1 and 1 it is twice too large.
 - A rotation that swaps the reactants with the products, as in a symmetric exchange, does not count for the saddle. For H + H_2 the saddle has 1, not 2.
+
+*Rotation.* A linear species is summed over its rotational levels, and a bent one is classical with its first quantum correction. This matters for H_2 most: with classical rotors the rate of a reaction with it is about 10 % too high at 300 K and 15 % at 200 K. Set =rotation = "classical"= to compare with rate constants that were calculated with classical rotors.
+
+Two equal hydrogen nuclei, in H_2, D_2 and T_2, allow even and odd levels with different weights. =nuclear_spin= says how much of the gas has which:
+
+- ="normal"= is the gas from a bottle: ortho to para 3 to 1 for H_2 and T_2 and 2 to 1 for D_2, at every temperature. Nothing turns one into the other within the time of most experiments.
+- ="equilibrium"= is the gas over a catalyst for that. For H_2 the rate is the same as with ="normal"= within 0.1 % at 200 K, 0.7 % lower at 151 K and 8 % lower at 100 K.
+- ="para"= and ="ortho"= are the pure gases. For para-H_2 the rate is 4 % lower than that of the normal gas at 200 K.
+
+Any other reactant with this key is refused. HD has every level and needs no key. The key changes nothing with classical rotors. It does not replace the symmetry number: H_2 has the number 2 in every gas. The levels of two equal nuclei are always counted as such, also where the symmetry number is given as 1 or not at all. The number then enters the count of equivalent paths only, and the report says so under =assumed=.
 
 The table needs =system.molecule = true= with no fixed atoms and a surface of kind =cbe=, =rgpot= or =potlibc=. An rgpot engine or a potlibc surface sees all atoms of the saddle at once with the reactants =separation_angstrom= apart, so the opposite faces of the box must be three times that distance and the size of the molecules apart. A box that is too small gives no rate constant. Two charged reactants are set four times as far apart as well, which needs five times instead of three. In a smaller box their energy is not extrapolated, and the bar is larger. The =cbe= surface has no box and ignores the one of the geometry.
 
@@ -3556,6 +3568,7 @@ It does not include:
 |   200 | 5.53e-23 | -                         | -             | -        | 6.15e-23 |
 
   The correction moves the rate *away* from MCTDH, by 0.09 at 500 K and by 0.20 and 0.28 at 300 and 250 K. The bar leaves out the MCTDH rate at all three, by 0.32, 0.12 and 0.03. It holds both RPMD rates. At 200 K there is no corrected rate: the vibrations that keep still along the path change so much there that no path with their force was found, see =stiff_vibrations= in [[file:output.org][the output]]. Without that term it was 7.39e-23, with a bar of 0.37 that said nothing of this. The uniform rate without the correction is closer to MCTDH because errors cancel in it.
+  This table has classical rotors. Counted as they are now, with the first quantum correction, the uniform rates are 0.2 to 0.5 % lower. Those with the first order stay, because they had that correction already.
 - D + D2 on the CCI surface of potlibc, collinear, less the exact quantum rate on the same surface. Values are $\ln\kappa$ over the partition function of the real D2, which the corrected rate has. The rate without the correction is the recommended one. It has a harmonic D2, and that is a part of its error here: 0.03 at 500 K and 0.08 at 200 K. The bar is =next_order= and =numerical= together:
 
 | T (K) | exact | without the correction | with it | bar  |
@@ -3579,7 +3592,14 @@ It does not include:
 - At 1.5 times the inverse crossover temperature one form follows the other. The step there was up to 0.02 on Eckart barriers and 0.04 on H + CH4. In four models with two modes across the path that change along it, it was 0.02 to 0.14. Each of these steps is smaller than the bar on both sides. The exact rate was outside that bar in three of the 30 rows of these models with a corrected rate: twice by up to 0.03, and once by 0.54 at 1.55, where the uniform rate is outside its own bar too. The correction made 18 of the 30 better.
 
 * What an absolute rate constant leaves out
-The rate constants of =[rate_constant]= take the vibrations of the reactants and of the saddle as harmonic, and every species as a rigid classical rotor. They have no anharmonicity and no rotation-vibration coupling. =[anharmonic]= gives the first order of both beside them. A classical rotor is a poor model of H_2 at low temperature. The symmetry numbers and electronic degeneracies are inputs. The report says when the symmetry numbers differ from those of the geometries, but it uses yours. No check finds a wrong degeneracy. The number of orbits for each saddle jumps by a factor of two at the temperature where a twisted orbit becomes planar. The rate of one orbit is poor around that temperature, by a factor of up to 6 in a model. The bar of the rate constants contains an estimate of this error, but the value is not corrected: use =[internal_rotation]= there. In 361 rows of random four-atom molecules the integral over the turn moved the recommended rate by more than its bar in four, by up to 0.2 more. Without the estimate it did so in 80. The bar of =ln_kappa= does not contain it.
+The rate constants of =[rate_constant]= take the vibrations of the reactants and of the saddle as harmonic, and every species as a rigid rotor. They have no anharmonicity and no rotation-vibration coupling. =[anharmonic]= gives the first order of both beside them. The symmetry numbers and electronic degeneracies are inputs. The report says when the symmetry numbers differ from those of the geometries, but it uses yours. No check finds a wrong degeneracy. The number of orbits for each saddle jumps by a factor of two at the temperature where a twisted orbit becomes planar. The rate of one orbit is poor around that temperature, by a factor of up to 6 in a model. The bar of the rate constants contains an estimate of this error, but the value is not corrected: use =[internal_rotation]= there. In 361 rows of random four-atom molecules the integral over the turn moved the recommended rate by more than its bar in four, by up to 0.2 more. Without the estimate it did so in 80. The bar of =ln_kappa= does not contain it.
+
+*Rotation.* Versions up to 0.16.0 took every species as a classical rotor, and their rate constants differ from those of now. A reaction with H_2 is now slower: CH_3 + H_2 by 10 % at 300 K, 13 % at 200 K and 14 % at 151 K. With D_2 it is 5 and 8 % at 300 and 200 K, and with HD 8 and 11 %. H + CH_4 changes by 0.4 % at 300 K and 0.5 % at 200 K. =ln_kappa= does not change. =rotation = "classical"= in =[rate_constant]= gives the old numbers. Published instanton rate constants usually have classical rotors. Two errors of the rotation of H_2 remain:
+
+- H_2 is rigid and has the bond length of its minimum. Against its measured levels this makes the rate about 3 % too high from 100 to 500 K. =[anharmonic]= has the first order of it.
+- The lowest level of ortho-H_2 lies 118 cm⁻¹ above that of para-H_2, and ortho-H_2 cannot react below it. The recommended rate has energies from the lowest level of para-H_2 up for both. Where the rate comes from energies that low, it is too high for normal and for ortho-H_2, and too low for para-H_2, which has those energies to itself. Against exact quantum rates of H + H_2 each of the three is off by about 0.2 in $\ln k$ at 60 K for this reason, 0.05 at 80 K and 0.01 at 100 K. An estimate for normal and ortho-H_2, =odd_level=, is in the lower end of the range of =recommended= and not in its value. At 60 K it is about a third of the effect.
+
+With =[anharmonic]= and H_2 the first order of the vibrations stands alone in =correction=, without the part of the rotation that used to cancel some of it. For CH_3 + H_2 it went from 0.33 to 0.43 at 300 K and from 0.41 to 0.56 at 200 K. Where it passes the size limit of 0.5, =correction= and =anharmonic.ln_kappa= are left out. The rate constant with the first order changes little, because the rotation moved from =correction= into =harmonic_tst=: at 300 K by less than 0.1 %.
 
 How far the saddle is from the stationary point of the surface changes the harmonic rate constant. The search described in [[file:output.org][=saddle=]] leaves nothing of it without noise in the forces, and puts an estimate of the rest into the bar with it.
 
@@ -3942,7 +3962,19 @@ k_{\text{HQTST}} = \frac{\prod_r\sigma_r}{\sigma^{\ddagger}}\,\frac{g^{\ddagger}
 \left(\frac{2\pi\beta}{\mu}\right)^{3/2} e^{-\beta\,\Delta V}.
 \]
 
-The factor with the reduced mass $\mu$ of the relative motion is there for two reactants only. The vibrational factors are $\prod_j [2\sinh(\beta\omega_j/2)]^{-1}$. The rotational ones are $\sqrt{\pi\prod_i 2I_i/\beta}$, or $2I/\beta$ for a linear molecule, and 1 for an atom.
+The factor with the reduced mass $\mu$ of the relative motion is there for two reactants only. The vibrational factors are $\prod_j [2\sinh(\beta\omega_j/2)]^{-1}$. The rotational ones are 1 for an atom and else as follows. None of them contains the symmetry number, which stands in the first factor.
+
+- A linear species has the sum over its levels, $\sum_J (2J+1)\,e^{-\beta B J(J+1)}$ with $B = 1/2I$. In the heat this is the classical $2I/\beta$.
+- H_2, D_2 and T_2 have two sums, $\Sigma_e$ over even and $\Sigma_o$ over odd $J$. The nuclear spins give them the weights $w_e = 1/4$, $w_o = 3/4$ for H_2 and T_2, and $2/3$, $1/3$ for D_2. In the normal gas neither kind turns into the other, so the rates of the two are averaged: $1/q = \tfrac12\,(w_e/\Sigma_e + w_o/\Sigma_o)$. In equilibrium $q = 2\,(w_e\Sigma_e + w_o\Sigma_o)$, and a pure gas has $2\Sigma_e$ or $2\Sigma_o$. The factor 2 makes each of them $2I/\beta$ in the heat, because the symmetry number 2 is counted already.
+- A bent species has the classical value with its first quantum correction,
+
+\[
+q = \sqrt{\pi\prod_i \frac{2I_i}{\beta}}\;\exp\left[\frac{\beta}{12}\left(2A+2B+2C-\frac{BC}{A}-\frac{CA}{B}-\frac{AB}{C}\right)\right].
+\]
+
+For water, one of the lightest, this $\ln q$ is within 0.0003 of the sum over the levels at 200 K and within 0.0025 at 60 K. The weights of the nuclear spins that go with a threefold axis, as in CH_3, change less than that above 60 K.
+
+With =rotation = "classical"= every species has the classical value. What the quantum rotation changes is =quantum_rotation= in the report. The rotation of the saddle is counted like that of the reactants. $\kappa$ is a ratio with a classical rotor in both the orbit and the saddle, so this gives the orbit the correction of the saddle.
 
 $\Delta V$ takes the energy of two reactants from one geometry with both of them far apart, so a surface that takes a fixed number of atoms is enough. The $1/r$ tail between two charged ones is extrapolated to infinity.
 
@@ -5192,6 +5224,7 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | =ln_kappa_bar_leaves_out= | Says that =ln_kappa_bar= has no part for the higher orders. Null without that bar. |
 | =warning= | Which size is above its limit, or that the row is below 0.6 of the crossover temperature, see below. Null does not mean that the first order is enough. |
 | =path=, =path_of_integrated_mode=, =reactants= | First order of the orbit, the first order of what is integrated, which is taken off, and that of each reactant at the temperature of the row. Next to the crossover the reactants are taken off at the temperature of each orbit and barrier top. There =path= and =saddle= are null if the integral has no value before the reactants are taken off. |
+| =rotation_in_rate_constant= | First order of the rotation of the saddle less that of the reactants. =harmonic_tst= holds the quantum rotation, so =correction= is without this and nothing counts twice. Null without =[rate_constant]= and with =rotation = "classical"=, where =correction= holds it. |
 | =saddle=, =crossover_shape= | Only at =β/β_c= up to 1.5: what the barrier top adds, and how much of =correction= replaces the shape of the orbits that the uniform formula continues past the crossover. |
 | =largest_mode= | Largest part of one soft mode. Next to the crossover it includes an integrated mode, which the orbits of that integral take to first order. |
 | =bar= | See below. |
@@ -5338,6 +5371,8 @@ Each row with a rate has a =rate_constant= with =unit= (=cm3/s= or =1/s=) and up
 | =plain_instanton= | =harmonic_tst= times =exp(ln_kappa)= and =plain_orbits= where =formula= is =gaussian=: the usual instanton rate of one orbit, also where another formula is recommended. This is the one to compare with published instanton rates. Null where the row has no such rate. |
 | =harmonic_tst=    | The harmonic transition-state rate constant, without tunnelling along the path.                                                                                                                      |
 | =recommended_orbits=, =plain_orbits= | How many orbits for each saddle =recommended= and =plain_instanton= count: 1 for most reactions, 1/2 for a twisted saddle whose orbit is planar, 2 for a planar saddle whose orbit is not. See [[file:method.org][the method page]]. Null where the command does not count them, and the rate constant then counts one: the saddle has another symmetry number in the configuration than in its geometry, or it is straight and the orbit is not. |
+| =quantum_rotation= | What the quantum rotation changes in the logarithm of all three against classical rotors. Zero with =rotation = "classical"=. |
+| =odd_level= | By how much the logarithm of =recommended= is too large by estimate, because the molecules of H_2, D_2 or T_2 with odd =J= have their lowest level above =reactant_level.level_hartree=. It is in =lower= of =recommended= only. Null for other reactants, for a gas with even =J= only, where the level is that of an end of the path, and where the energies of the rate are not known. |
 | =soft_mirror_mode= | By how much the logarithm of =plain_instanton= is too large by estimate, because the mode from the orbit to its mirror image is soft. Its size is in the bar of =plain_instanton=, and in that of =recommended= unless this one is integrated over a soft mode. Null below 0.1 and where it does not apply. See [[file:method.org][the method page]]. |
 
 Each has these fields:
@@ -5347,7 +5382,7 @@ Each has these fields:
 | =value=          | The rate constant. Zero when it is below the range of the floating-point numbers.                                      |
 | =ln_value=       | Its natural logarithm.                                                                                                 |
 | =bar=            | Estimated error of =ln_value=, of the approximation along the path and of the calculation. It is not a bound.          |
-| =lower=, =upper= | =value= times =exp(∓bar)=, rounded outward. Null with =bar=.                                                           |
+| =lower=, =upper= | =value= times =exp(∓bar)=, rounded outward. Null with =bar=. =lower= of =recommended= is smaller by =exp(-odd_level)=.   |
 | =numerical_bar=  | Error of the calculation alone, or null where a part of it is unknown. The true rate can lie far outside it.           |
 
 =bar= of =recommended= is =recommended.bar= of the row plus the numerical errors of the reactants, and the size of =soft_mirror_mode= where it applies. A row between the crossover and its orbits takes the number of orbits of the next colder row, and =bar= then holds the logarithm of that number as well. =bar= of =plain_instanton= also has the distance between the two rate constants, so it grows towards the crossover, where the plain formula breaks down. Both are null where =recommended.bar= is, because nothing in the report measures the approximation then, and always for =harmonic_tst=.
@@ -5356,7 +5391,7 @@ Each has these fields:
 
 The energy between two reactants comes from its change when their distance is doubled. Its bound holds for charged reactants and for anything that falls off faster. Where the change would take more than =target= of =ln k= and the force falls off as that of two charges does, the energy is calculated at four times the distance too and extrapolated to infinity with $1/r$. =barrier_hartree= is then without it, =extrapolated_hartree= says how much it was, and the bar holds the error of the extrapolation and what the field of one reactant does to the vibrations of the other. An ion with a neutral molecule and two neutral ones are not extrapolated.
 
-No bar holds the error of the surface, the anharmonicity of the reactants, of the saddle and of the modes across the path, or the coupling of rotation and vibration. =[anharmonic]= gives their first order beside the rate.
+No bar holds the error of the surface, the anharmonicity of the reactants, of the saddle and of the modes across the path, or the coupling of rotation and vibration. =[anharmonic]= gives their first order beside the rate. The constant with it is =harmonic_tst= times =exp(anharmonic.ln_kappa)= and =recommended_orbits=.
 
 Above the range of the floating-point numbers =value= and =upper= are =null= in JSON and =inf= in CSV. =ln_value= holds the rate constant in both cases, and the text table prints it as =exp(ln_value ± bar)=. In range the text table prints =value (lower to upper)=.
 
@@ -5369,8 +5404,8 @@ The =rate_constant= of the report has what the rows share:
 | =extrapolated_hartree=                 | Energy that two charged reactants still had between them, which the barrier is without. Else absent. |
 | =symmetry_factor=, =electronic_factor= | The two factors of the rate from the symmetry numbers and the degeneracies.                          |
 | =geometric_symmetry_factor=            | The first factor as the geometries give it. The report has a line when the two differ.               |
-| =saddle=, =reactants=                  | Name, atoms, origin of the geometry, symmetry number, degeneracy and frequencies in cm⁻¹.            |
-| =assumed=                              | The symmetry numbers and degeneracies that the configuration does not give.                          |
+| =saddle=, =reactants=                  | Name, atoms, origin of the geometry, symmetry number, degeneracy and frequencies in cm⁻¹. =rotation= is =quantum-levels=, =first-quantum-correction= or =classical=, and null for an atom. =nuclear_spin= is the gas of H_2, D_2 or T_2, and null for others. |
+| =assumed=                              | The symmetry numbers, degeneracies and the =nuclear_spin= that the configuration does not give, and an H_2 whose symmetry number is not 2. |
 | =left_out=                             | What the rate constants do not contain.                                                              |
 | =forces=, =hvps=                       | Surface calls for the saddle and the reactants. The =evaluations= of the rows do not count them.     |
 | =refusal=                              | Null, or the reason why there are no rate constants. The other fields except =unit= are then absent. |
@@ -5436,7 +5471,8 @@ k_plain_instanton, k_plain_instanton_lower, k_plain_instanton_upper,
 ln_k_plain_instanton, ln_k_plain_instanton_bar, ln_k_plain_instanton_numerical_bar,
 barrier_hartree, symmetry_factor, electronic_factor,
 rate_constant_assumed, rate_constant_left_out, rate_constant_refusal,
-recommended_orbits, plain_orbits, geometric_symmetry_factor, soft_mirror_mode
+recommended_orbits, plain_orbits, geometric_symmetry_factor, soft_mirror_mode,
+rate_constant_rotation, quantum_rotation, odd_level
 #+end_src
 
 With =[anharmonic]= these are the last ones:
@@ -5449,7 +5485,7 @@ anharmonic_stiff_first_order,
 anharmonic_formula, anharmonic_formula_ln_kappa,
 anharmonic_integrates, anharmonic_integrated_mode, anharmonic_crossover_shape,
 anharmonic_path, anharmonic_path_of_integrated_mode, anharmonic_saddle,
-anharmonic_reactants, anharmonic_largest_mode,
+anharmonic_reactants, anharmonic_rotation_in_rate_constant, anharmonic_largest_mode,
 anharmonic_ln_kappa, anharmonic_ln_kappa_bar,
 anharmonic_warning, anharmonic_refusal
 #+end_src
@@ -5862,17 +5898,17 @@ cargo run --release --bin spectral-instanton -- \
 
 #+begin_src text
 T (K)   ln kappa          numerical error             recommended k (cm³/s)               plain instanton k (cm³/s)           harmonic TST k (cm³/s)   formula
-300     1.657801 ± 0.51   1.2e-2 (above the target)   9.9629e-20 (6.00e-20 to 1.65e-19)   1.8439e-19 (6.00e-20 to 5.66e-19)   1.8985e-20               uniform
-250     2.736733 ± 0.37   5.8e-5                      3.4711e-21 (2.40e-21 to 5.02e-21)   4.2244e-21 (2.40e-21 to 7.44e-21)   2.2486e-22               uniform
-200     5.221210 ± 0.36   5.8e-5                      5.5252e-23 (3.86e-23 to 7.91e-23)   5.6531e-23 (3.86e-23 to 8.28e-23)   2.9841e-25               uniform
+300     1.657801 ± 0.51   1.2e-2 (above the target)   9.9279e-20 (5.98e-20 to 1.65e-19)   1.8374e-19 (5.98e-20 to 5.64e-19)   1.8918e-20               uniform
+250     2.736733 ± 0.37   5.8e-5                      3.4565e-21 (2.39e-21 to 5.00e-21)   4.2066e-21 (2.39e-21 to 7.41e-21)   2.2392e-22               uniform
+200     5.221210 ± 0.36   5.8e-5                      5.4962e-23 (3.84e-23 to 7.87e-23)   5.6234e-23 (3.84e-23 to 8.24e-23)   2.9684e-25               uniform
 300 K: the bar 1.2e-2 is above the target 1.0e-4: the target does not limit every part of it
 #+end_src
 
 At 300 K the rate is read from four orbits close to the crossover, which are solved with few calls of the surface. That makes the numerical error large there. With =orbit = "direct"= each of them is solved from the saddle, and =ln κ= is 1.657801 with a numerical error of 6.0e-5.
 
-Both rate constants come with the range that the estimated error of their formula allows. The recommended one is the one to use. The plain instanton one is the one to compare with published instanton rates. It breaks down towards the crossover temperature, here 341 K.
+Both rate constants come with the range that the estimated error of their formula allows. The recommended one is the one to use. The plain instanton one is the one to compare with published instanton rates, with =rotation = "classical"= in =[rate_constant]= where those have classical rotors. It breaks down towards the crossover temperature, here 341 K.
 
-The report also lists the barrier, the frequencies, the symmetry numbers and degeneracies it used, and what the rate constants leave out. The table =[rate_constant]= of the configuration names the atoms of each reactant.
+The report also lists the barrier, the frequencies, the symmetry numbers and degeneracies it used, how it counted the rotation, and what the rate constants leave out. The table =[rate_constant]= of the configuration names the atoms of each reactant.
 
 =orbit= can also write the path of the atoms, with energies and forces, to a file that chemparseplot and rgpycrumbs read ([[file:output.org][format]]):
 

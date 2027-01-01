@@ -291,17 +291,17 @@ cargo run --release --bin spectral-instanton -- \
 
 #+begin_src text
 T (K)   ln kappa          numerical error             recommended k (cm³/s)               plain instanton k (cm³/s)           harmonic TST k (cm³/s)   formula
-300     1.657801 ± 0.51   1.2e-2 (above the target)   9.9629e-20 (6.00e-20 to 1.65e-19)   1.8439e-19 (6.00e-20 to 5.66e-19)   1.8985e-20               uniform
-250     2.736733 ± 0.37   5.8e-5                      3.4711e-21 (2.40e-21 to 5.02e-21)   4.2244e-21 (2.40e-21 to 7.44e-21)   2.2486e-22               uniform
-200     5.221210 ± 0.36   5.8e-5                      5.5252e-23 (3.86e-23 to 7.91e-23)   5.6531e-23 (3.86e-23 to 8.28e-23)   2.9841e-25               uniform
+300     1.657801 ± 0.51   1.2e-2 (above the target)   9.9279e-20 (5.98e-20 to 1.65e-19)   1.8374e-19 (5.98e-20 to 5.64e-19)   1.8918e-20               uniform
+250     2.736733 ± 0.37   5.8e-5                      3.4565e-21 (2.39e-21 to 5.00e-21)   4.2066e-21 (2.39e-21 to 7.41e-21)   2.2392e-22               uniform
+200     5.221210 ± 0.36   5.8e-5                      5.4962e-23 (3.84e-23 to 7.87e-23)   5.6234e-23 (3.84e-23 to 8.24e-23)   2.9684e-25               uniform
 300 K: the bar 1.2e-2 is above the target 1.0e-4: the target does not limit every part of it
 #+end_src
 
 At 300 K the rate is read from four orbits close to the crossover, which are solved with few calls of the surface. That makes the numerical error large there. With =orbit = "direct"= each of them is solved from the saddle, and =ln κ= is 1.657801 with a numerical error of 6.0e-5.
 
-Both rate constants come with the range that the estimated error of their formula allows. The recommended one is the one to use. The plain instanton one is the one to compare with published instanton rates. It breaks down towards the crossover temperature, here 341 K.
+Both rate constants come with the range that the estimated error of their formula allows. The recommended one is the one to use. The plain instanton one is the one to compare with published instanton rates, with =rotation = "classical"= in =[rate_constant]= where those have classical rotors. It breaks down towards the crossover temperature, here 341 K.
 
-The report also lists the barrier, the frequencies, the symmetry numbers and degeneracies it used, and what the rate constants leave out. The table =[rate_constant]= of the configuration names the atoms of each reactant.
+The report also lists the barrier, the frequencies, the symmetry numbers and degeneracies it used, how it counted the rotation, and what the rate constants leave out. The table =[rate_constant]= of the configuration names the atoms of each reactant.
 
 =orbit= can also write the path of the atoms, with energies and forces, to a file that chemparseplot and rgpycrumbs read ([[file:output.org][format]]):
 

@@ -39,6 +39,8 @@ pub struct SoftDirection {
     /// orbit. Only without the uniform rate, whose bar has it already.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub back_action: Option<f64>,
+    /// Part of `bar` for energies along the direction that do not fit the gradients.
+    pub energies: Option<f64>,
     /// Whether `recommended` holds the integral.
     pub integrated: bool,
     pub evaluations: UniformCalls,
@@ -115,7 +117,14 @@ pub(super) fn of_uniform_alone<P: Pes>(
 ) -> Result<Option<Along>, SiError> {
     let orbit =
         orbit.ok_or_else(|| SiError::runtime("the search found no orbit at this temperature"))?;
-    let mut found = along_softest(pes, system, beta, orbit, saddle, Look::RatioOfRefused)?;
+    let mut found = along_softest(
+        pes,
+        system,
+        beta,
+        (orbit, 0.0),
+        saddle,
+        Look::RatioOfRefused,
+    )?;
     if let Some(found) = found.as_mut().filter(|found| found.ratio < SOFT) {
         let reason = "the plain rate that the integral starts from was refused";
         found.refusal = Some(reason.to_string());
@@ -152,6 +161,7 @@ impl SoftDirection {
             ratio: Some(found.ratio),
             shift: found.shift.map(|shift| shift.whole),
             shift_of_action: found.shift.map(|shift| shift.action),
+            energies: found.shift.map(|_| found.energies),
             evaluations,
             refusal: found.refusal.clone(),
             found: Some(found),
@@ -164,7 +174,8 @@ impl SoftDirection {
 /// Numerical error of the integral that the recommended rate holds.
 pub(super) fn numerical(row: &RateRecord) -> f64 {
     let own = row.soft_direction.as_ref().filter(|own| own.integrated);
-    own.and_then(|own| own.found.as_ref()?.error).unwrap_or(0.0)
+    let found = own.and_then(|own| own.found.as_ref());
+    found.map_or(0.0, |found| found.error.unwrap_or(0.0) + found.energies)
 }
 
 /// Whether the rate of the row is one that the direction is harmonic in.
@@ -217,7 +228,7 @@ fn integrate(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
     let (Some(shift), Some(ln_kappa)) = (found.shift, row.ln_kappa) else {
         return;
     };
-    let error = found.error.unwrap_or(0.0);
+    let error = found.error.unwrap_or(0.0) + found.energies;
     let mut bar = OF_INTEGRATED * shift.size() + shift.spread + error;
     let mut reason = format!(
         "the softest direction across the orbit is integrated, because its motion is not harmonic. \
@@ -277,7 +288,7 @@ fn integrate(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
 
 fn leave_out(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
     let size = found.shift.map(|shift| shift.size());
-    own.bar = size.map(|size| OF_LEFT_OUT * size);
+    own.bar = size.map(|size| OF_LEFT_OUT * size + found.energies);
     let mut allowed = LARGEST_LEFT_OUT;
     if let Some(best) = &mut row.recommended {
         allowed = allowed.max(best.bar.unwrap_or(0.0));
@@ -364,6 +375,7 @@ mod tests {
                 spread: 0.02,
             }),
             error: integrated.then_some(0.03),
+            energies: 0.0,
             integrated,
             refusal: None,
             ridge: false,
@@ -458,6 +470,29 @@ mod tests {
                 (None, None) => assert!(near(row.stopping_bar.total, OWN + part)),
                 other => panic!("{other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn energies_that_do_not_fit_are_in_the_bar_with_and_without_the_integral() {
+        for integrated in [true, false] {
+            let rate = |energies: f64| {
+                let found = Along {
+                    energies,
+                    ..found(integrated, -0.1, -0.2)
+                };
+                let row = with(found, Some(0.4));
+                let own = row.soft_direction.as_ref().expect("the direction");
+                assert_eq!((own.energies, own.integrated), (Some(energies), integrated));
+                let best = row.recommended.as_ref().expect("a rate");
+                (own.bar, best.bar.expect("a bar"), numerical(&row))
+            };
+            let (own, bar, size) = rate(0.0);
+            let (own_with, bar_with, size_with) = rate(0.07);
+            assert!(near(own_with, own.expect("a bar") + 0.07));
+            assert!(near(Some(bar_with), bar + 0.07));
+            let counts = if integrated { 0.07 } else { 0.0 };
+            assert!(near(Some(size_with), size + counts));
         }
     }
 

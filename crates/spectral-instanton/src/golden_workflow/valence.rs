@@ -375,18 +375,31 @@ impl Coordinate {
     }
 }
 
-/// The bonds of a molecule, as the neighbours of every atom. Pieces are joined between their
-/// closest atoms.
-pub(super) fn neighbours(elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
+/// Distance of two atoms over the sum of their covalent radii.
+fn stretch<'a>(elements: &'a [String], x: &'a [f64]) -> impl Fn(usize, usize) -> f64 + 'a {
     let radius = |element: &String| {
         let number = symbol_to_atomic_number(element) as usize;
         let known = RADII.get(number.wrapping_sub(1));
         known.copied().unwrap_or(OTHER_RADIUS) / BOHR_TO_ANGSTROM
     };
-    let n = elements.len();
-    let apart = |i: usize, j: usize| {
+    move |i, j| {
         blue_norm2(&sub(atom(x, i), atom(x, j))) / (radius(&elements[i]) + radius(&elements[j]))
-    };
+    }
+}
+
+/// The pairs of atoms with a bond between them, in order.
+pub(crate) fn bonds(elements: &[String], x: &[f64]) -> Vec<(usize, usize)> {
+    let (n, apart) = (elements.len(), stretch(elements, x));
+    (0..n)
+        .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
+        .filter(|(i, j)| apart(*i, *j) < BOUND)
+        .collect()
+}
+
+/// The bonds of a molecule, as the neighbours of every atom. Pieces are joined between their
+/// closest atoms.
+pub(super) fn neighbours(elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
+    let (n, apart) = (elements.len(), stretch(elements, x));
     let mut bound = vec![Vec::new(); n];
     let mut piece: Vec<usize> = (0..n).collect();
     let mut join = |i: usize, j: usize, piece: &mut Vec<usize>| {
@@ -399,7 +412,7 @@ pub(super) fn neighbours(elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
             .for_each(|own| *own = to);
     };
     let pairs = || (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j)));
-    for (i, j) in pairs().filter(|(i, j)| apart(*i, *j) < BOUND) {
+    for (i, j) in bonds(elements, x) {
         join(i, j, &mut piece);
     }
     loop {

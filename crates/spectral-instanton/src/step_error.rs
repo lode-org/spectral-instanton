@@ -122,9 +122,9 @@ impl Orbit {
 }
 
 /// Mass-weighted Hessian and the error of its products at one geometry.
-struct Measured {
-    hessian: Vec<f64>,
-    error: Vec<f64>,
+pub(crate) struct Measured {
+    pub hessian: Vec<f64>,
+    pub error: Vec<f64>,
 }
 
 /// A geometry with a direction, or the two products there.
@@ -154,7 +154,7 @@ pub(crate) fn ln_kappa_step_error(
     let at_saddle = saddle_step_error(system, beta, order, noise, &mut pairs)?;
     let places = orbit.places(points);
     let along = measure(system.masses, &places, order, &mut pairs)?;
-    let response = Response::new(system, beta, orbit, motion, &along)?;
+    let response = Response::new(system, beta, orbit, motion, &along, None)?;
 
     let count = GROUPS.min(points);
     let mut axes = vec![0.0; count];
@@ -246,7 +246,7 @@ pub(crate) fn measured_step_error(
             })
         })
         .collect::<Result<_, SiError>>()?;
-    let response = Response::new(system, beta, along.orbit, motion, &along_orbit)?;
+    let response = Response::new(system, beta, along.orbit, motion, &along_orbit, None)?;
     let mut groups = [0.0; GROUPS];
     for (i, (green, measured)) in response.green.iter().zip(&along_orbit).enumerate() {
         groups[i * GROUPS / READ_AT] += 0.5 * dot(green, &measured.error);
@@ -276,7 +276,7 @@ pub(crate) fn noise_of_ln_kappa(
             error: Vec::new(),
         })
         .collect();
-    let response = Response::new(system, beta, along.orbit, motion, &along_orbit)?;
+    let response = Response::new(system, beta, along.orbit, motion, &along_orbit, None)?;
     let count = along.sites.len();
     let shares = ScatteredTable::new(
         (along.sites.iter().enumerate())
@@ -655,7 +655,7 @@ impl EvenModes {
 
 /// Derivative of `Σ ln 2 sinh(β ω / 2)` over the vibrations of the saddle by
 /// its mass-weighted Hessian.
-fn saddle_response(
+pub(crate) fn saddle_response(
     system: &ColdSystem<'_>,
     beta: f64,
     motion: ExternalMotion,
@@ -756,9 +756,9 @@ impl Field {
 }
 
 /// Inverse `G` of the fluctuations `A = −∂²_τ + H` about the orbit.
-struct Response {
+pub(crate) struct Response {
     /// `δ ln |det A| = Σ_i tr(green_i δH_i)` over the measured points `i`.
-    green: Vec<Vec<f64>>,
+    pub green: Vec<Vec<f64>>,
     /// Part of the period that each measured point stands for.
     weight: Vec<f64>,
     /// The [`SOFT_MODES`] modes of smallest `|value|`.
@@ -795,12 +795,17 @@ impl Response {
     /// rigid motions and the velocity of the orbit. Eliminating a ring
     /// polymer bead by bead would be cheaper, but it loses to rounding the
     /// eigenvalue for turning a bent orbit about its axis.
-    fn new(
+    ///
+    /// That `A` leaves out how an error of the Hessian moves its eigenvalue for the velocity. With
+    /// `star`, the angle at which the path crosses the barrier, `green` has that part and the
+    /// waves beyond the last one as well. The fluctuation along the velocity is then zero there.
+    pub fn new(
         system: &ColdSystem<'_>,
         beta: f64,
         orbit: &Orbit,
         motion: ExternalMotion,
         along: &[Measured],
+        star: Option<f64>,
     ) -> Result<Self, SiError> {
         let (d, points) = (system.masses.len(), along.len());
         let hessians: Vec<&[f64]> = along.iter().map(|point| &point.hessian[..]).collect();
@@ -812,6 +817,23 @@ impl Response {
             harmonics,
         } = Field::new(orbit, d, &hessians)?;
         let n = theta.len();
+        // The velocity in mass-weighted coordinates, by the angle.
+        let velocity = |theta: f64| -> Result<Vec<f64>, SiError> {
+            let phi = orbit.map.forward(theta)?;
+            let stretch = orbit.map.inverse(phi)?.g;
+            let mut v = orbit.derivative_mapped(phi, 1);
+            (v.iter_mut().zip(system.masses)).for_each(|(v, m)| *v *= m.sqrt() / stretch);
+            Ok(v)
+        };
+        let held = star
+            .map(|star| {
+                let along: Vec<_> = theta
+                    .iter()
+                    .map(|theta| velocity(*theta))
+                    .collect::<Result<_, _>>()?;
+                Ok::<_, SiError>((star, velocity(star)?, along))
+            })
+            .transpose()?;
         let measured: Vec<f64> = (0..points)
             .map(|i| {
                 let phi = PI * (i as f64 + 0.5) / points as f64;
@@ -827,6 +849,8 @@ impl Response {
             soft: Vec::new(),
         };
         let size = waves * d;
+        // What the even fluctuations answer to a push along the velocity at `star`.
+        let mut answer = 0.0;
         for parity in [Parity::Even, Parity::Odd] {
             let mut a = fluctuations(parity, beta, d, waves, &harmonics);
             let zero = zero_modes(parity, system, motion, &x, &theta, waves)?;
@@ -848,8 +872,16 @@ impl Response {
                     }
                     u
                 };
-                for (theta, block) in theta.iter().zip(green.chunks_exact_mut(d * d)) {
-                    let u = shape(*theta);
+                let at_star = |(star, v, _): &(f64, Vec<f64>, _)| dot(&shape(*star), v);
+                if let (Some(held), Parity::Even) = (&held, parity) {
+                    answer += at_star(held).powi(2) / value;
+                }
+                for (at, block) in green.chunks_exact_mut(d * d).enumerate() {
+                    let mut u = shape(theta[at]);
+                    if let (Some(held), Parity::Odd) = (&held, parity) {
+                        let back = at_star(held) / dot(&held.1, &held.1);
+                        (u.iter_mut().zip(&held.2[at])).for_each(|(u, v)| *u -= back * v);
+                    }
                     for (row, left) in block.chunks_exact_mut(d).zip(&u) {
                         let scale = left / (value * n as f64);
                         for (g, right) in row.iter_mut().zip(&u) {
@@ -870,6 +902,17 @@ impl Response {
                         },
                     );
                     out.soft.truncate(SOFT_MODES);
+                }
+            }
+            if let (Some((_, v, along)), Parity::Odd) = (&held, parity) {
+                let share = answer / dot(v, v).powi(2) / n as f64;
+                // The stiffness of a wave beyond the last one is about `(2πk/β)²`.
+                let rest = beta * beta / (2.0 * PI * PI * waves as f64) / n as f64;
+                for (block, v) in green.chunks_exact_mut(d * d).zip(along) {
+                    for (a, row) in block.chunks_exact_mut(d).enumerate() {
+                        (row.iter_mut().zip(v)).for_each(|(g, v_b)| *g -= share * v[a] * v_b);
+                        row[a] += rest;
+                    }
                 }
             }
             for (row, block) in weights.chunks_exact(points).zip(green.chunks_exact(d * d)) {
@@ -983,7 +1026,9 @@ fn overlap(q: &[f64], count: usize, v: &[f64]) -> f64 {
         .sum()
 }
 
-/// Orthonormal mass-weighted translations and rotations of the beads `x`.
+/// Orthonormal mass-weighted translations and rotations of the beads `x`. Noise of the forces
+/// moves a linear molecule a little off its line. That is no third rotation, whose direction
+/// would be one of its bends.
 fn rigid_motions(
     x: &[f64],
     masses: &[f64],
@@ -1015,7 +1060,23 @@ fn rigid_motions(
             entries[3 + last] = -root * (x[first + next] - centre[next]);
         }
     }
-    linalg::orthonormal_span(&out, x.len(), columns)
+    let (span, count) = linalg::orthonormal_span(&out, x.len(), columns)?;
+    if count < 6 || motion != (ExternalMotion::Molecule { linear: true }) {
+        return Ok((span, count));
+    }
+    let mut moments = [0.0; 9];
+    for row in out.chunks_exact(columns) {
+        for (at, moment) in moments.iter_mut().enumerate() {
+            *moment += row[3 + at / 3] * row[3 + at % 3];
+        }
+    }
+    let (moments, _) = linalg::eigh(&moments, 3)?;
+    if !crate::cold::nearly_straight(moments[0], moments[2]) {
+        return Ok((span, count));
+    }
+    // The directions are in the order of their size.
+    let kept = span.chunks_exact(count).flat_map(|row| &row[..5]);
+    Ok((kept.copied().collect(), 5))
 }
 
 #[cfg(test)]
@@ -1187,5 +1248,38 @@ mod tests {
     fn products_without_a_step_error_add_nothing() {
         let (error, saddle, _) = estimate(0.0, 0.0);
         assert_eq!((error, saddle), (0.0, 0.0));
+    }
+
+    /// Six columns would take one bend out of the fluctuations of a linear molecule.
+    #[test]
+    fn noise_off_the_line_is_no_third_rotation() -> Result<(), SiError> {
+        let masses: Vec<f64> = [2.0, 1.0, 1.0].iter().flat_map(|m| [*m; 3]).collect();
+        let count = |off: f64, linear: bool| -> Result<usize, SiError> {
+            // Two beads of three atoms on a line that is no axis.
+            let bead = |stretch: f64| {
+                [-1.8, 0.0, 1.8].map(|z: f64| [0.6 * z * stretch, 0.8 * z * stretch, 0.0])
+            };
+            let mut x = [bead(1.0), bead(1.1)]
+                .as_flattened()
+                .as_flattened()
+                .to_vec();
+            x[5] += off;
+            let motion = ExternalMotion::Molecule { linear };
+            let (span, count) = rigid_motions(&x, &masses, motion)?;
+            assert_eq!(span.len(), x.len() * count);
+            for a in 0..count {
+                for b in 0..count {
+                    let both: f64 = span.chunks_exact(count).map(|row| row[a] * row[b]).sum();
+                    assert!((both - f64::from(u8::from(a == b))).abs() < 1e-12);
+                }
+            }
+            Ok(count)
+        };
+        for off in [0.0, 1e-13, 1e-8, 1e-4] {
+            assert_eq!(count(off, true)?, 5, "{off:e}");
+        }
+        assert_eq!(count(0.1, true)?, 6);
+        assert_eq!(count(1e-4, false)?, 6);
+        Ok(())
     }
 }

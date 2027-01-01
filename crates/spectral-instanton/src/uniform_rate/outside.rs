@@ -20,11 +20,9 @@ use crate::error::SiError;
 use crate::outer_path::{End, Side, Station};
 
 /// Energies of the table, from this part of the quantum energy to this part of
-/// the barrier. Above it the wave is semiclassical down to the well. Where both
-/// wells are about to hold a level the flux goes as `1/E` almost to zero, and
-/// every decade counts alike.
+/// the barrier, [`Outside::HIGHEST`]. Where both wells are about to hold a level the
+/// flux goes as `1/E` almost to zero, and every decade counts alike.
 const LOWEST: f64 = 1.0e-9;
-const HIGHEST: f64 = 0.8;
 /// Ratio of two energies, below this part of the quantum energy and above.
 const SPACING: [f64; 2] = [1.25, 1.055];
 const SMALL: f64 = 1.0e-4;
@@ -385,6 +383,10 @@ pub(crate) struct Outside {
 }
 
 impl Outside {
+    /// Largest energy of the table, in heights of the barrier. Above it the wave is
+    /// semiclassical down to the well.
+    pub const HIGHEST: f64 = 0.8;
+
     /// `level` is the lowest level of the reactants, on the scale of the
     /// stations.
     pub fn new(sides: [&Side; 2], level: f64, quantum: f64) -> Result<Self, SiError> {
@@ -537,7 +539,7 @@ impl Action {
 
 fn tabulate(meshes: &[Mesh; 2], quantum: f64) -> Result<Table, SiError> {
     let top = meshes[0].top();
-    let highest = HIGHEST * top;
+    let highest = Outside::HIGHEST * top;
     if !(highest > quantum) || meshes.iter().any(|mesh| mesh.lowest() > highest) {
         return Err(SiError::runtime(
             "the barrier is too low for the wave beside it",

@@ -19,6 +19,7 @@ use maryada::{EnclosureOps, Interval, IntervalOps};
 use rgsafemath_core::{exact_sum_f64, gamma};
 use serde::{Deserialize, Serialize};
 
+use super::further_hill;
 use super::crossover::{self, Estimate};
 use super::reactant_level::Level;
 use super::saddle::{newton_step, shape, strain, Left, Target, NOISE_FACTOR};
@@ -768,6 +769,18 @@ impl Reaction {
         })
     }
 
+    /// The reactant in the order of the atoms of the saddle, where there is one.
+    pub(super) fn one_reactant(&self, settings: &RateConstantConfig) -> Option<Vec<f64>> {
+        let ([body], [reactant]) = (&self.reactants[..], &settings.reactants[..]) else {
+            return None;
+        };
+        let mut x = vec![0.0; body.x.len()];
+        for (from, to) in body.x.chunks_exact(3).zip(&reactant.atoms) {
+            x.get_mut(3 * to..3 * to + 3)?.copy_from_slice(from);
+        }
+        Some(x)
+    }
+
     /// Compare the plain rate of each row with the one over its soft mode again,
     /// with the orbits that either counts.
     pub(super) fn settle_counts(
@@ -862,9 +875,7 @@ impl Reaction {
     ) -> Counted {
         let (own, turned) = self.own_counts(config, geometry, row);
         let excess = soft_mirror_mode.map_or(0.0, f64::abs);
-        let formula = (row.recommended.as_ref())
-            .map(|best| best.formula)
-            .or_else(|| crossover::integrated_formula(row));
+        let formula = further_hill::formula(row).or_else(|| crossover::integrated_formula(row));
         let one = self.counts_saddles().then_some(1.0);
         let (recommended, bar) = match formula {
             _ if crossover::is_at_rest(row) => (one, 0.0),
@@ -880,7 +891,8 @@ impl Reaction {
                 | Formula::Uniform
                 | Formula::DirectionIntegrated
                 | Formula::UniformDirectionIntegrated
-                | Formula::FromReactantLevel,
+                | Formula::FromReactantLevel
+                | Formula::OverFurtherHill,
             )
             | None => {
                 let colder = (rows.iter())
@@ -1678,4 +1690,4 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -34,7 +34,7 @@ Raises:
 - =ValueError= for an unknown =command= or =format=;
 - =RuntimeError= when the configuration cannot be read or the run cannot start, with the message the command would print.
 
-A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows. A row with =status= =noise-limited= has a rate, but not with the accuracy of =certified= that was asked for. One with =bend-unfinished= has a rate whose bar lacks what the bend or another pair of modes does. One with =uncertain= has a rate whose error is not known; its bar reaches to the rate without tunnelling, is above 5, leaves out what follows a large first order, or is absent, as where the run recommends no rate.
+A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows. A row with =status= =noise-limited= has a rate, but not with the accuracy of =certified= that was asked for. One with =bend-unfinished= has a rate whose bar lacks what the bend or another pair of modes does. One with =uncertain= has a rate whose error is not known; its bar reaches to the rate without tunnelling, is above 5, leaves out what follows a large first order, or is absent, as where the run recommends no rate. One with =hill-undecided= has a rate over a further hill without a bar.
 
 #+begin_src python
 import json

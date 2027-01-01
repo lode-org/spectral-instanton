@@ -534,6 +534,16 @@ mod tests {
         temperatures: &[f64],
         settings: &str,
     ) -> (WorkflowReport, [u64; 2]) {
+        report_on(&mut SoftBend, geometry, temperatures, settings)
+    }
+
+    /// The same on another `surface`.
+    fn report_on<P: Pes + Send>(
+        surface: &mut P,
+        geometry: &Geometry,
+        temperatures: &[f64],
+        settings: &str,
+    ) -> (WorkflowReport, [u64; 2]) {
         let mut report = execute(&proton("uniform"), WorkflowCommand::Rate).expect("report");
         report.results.clear();
         let config: WorkflowConfig = toml::from_str(&format!(
@@ -549,9 +559,9 @@ mod tests {
             "#
         ))
         .expect("config");
-        let mut surface = SoftBend;
-        let mut pes = CallTally::new(&mut surface);
-        let saddle = pes.evaluate(&geometry.coordinates_bohr, 1, 18, 0).energy[0];
+        let mut pes = CallTally::new(surface);
+        let x = &geometry.coordinates_bohr;
+        let saddle = pes.evaluate(x, 1, x.len(), 0).energy[0];
         run_generic(
             &config,
             WorkflowCommand::Rate,
@@ -561,6 +571,168 @@ mod tests {
             &mut report,
         );
         (report, [pes.geometries, pes.products])
+    }
+
+    /// A light atom that goes through a heavy triangle's axis, `s` along it and `r` away
+    /// from it. A bend makes the barrier thinner, and the bend itself stiffens at first
+    /// along the path and softens further out:
+    ///
+    /// ```text
+    /// V = ½kr² + D/cosh²(as[1 + cr²/(1 + r²)]) + 0.15 kr² tanh²(2as)/cosh²(2as),
+    /// ```
+    ///
+    /// with 40 kJ/mol for `D`, a bend of 200 cm⁻¹, a crossover at 150 K and `cD = 0.7k`.
+    struct ThinnedByBend;
+
+    impl ThinnedByBend {
+        const HEIGHT: f64 = 40.0 / 2625.4996;
+        const MASS: f64 = 1822.888486209;
+        const SIDE: f64 = 4.0;
+
+        /// `[a, k, c]`.
+        fn shape() -> [f64; 3] {
+            let a = 2.0
+                * std::f64::consts::PI
+                * KB_DEFAULT
+                * 150.0
+                * (Self::MASS / (2.0 * Self::HEIGHT)).sqrt();
+            let k = Self::MASS * (200.0 / 219_474.631_363_2_f64).powi(2);
+            [a, k, 0.7 * k / Self::HEIGHT]
+        }
+
+        fn geometry() -> Geometry {
+            let out = Self::SIDE / 3.0_f64.sqrt();
+            let coordinates_bohr = vec![
+                out,
+                0.0,
+                0.0,
+                -0.5 * out,
+                2.0,
+                0.0,
+                -0.5 * out,
+                -2.0,
+                0.0,
+                0.0,
+                0.0,
+                2.5,
+            ];
+            let masses = [1.0e5, 1.0e5, 1.0e5, 1.0];
+            Geometry {
+                symbols: ["Xe", "Xe", "Xe", "H"].map(String::from).to_vec(),
+                coordinates_bohr,
+                masses_au: masses.iter().flat_map(|m| [m * Self::MASS; 3]).collect(),
+                cell_angstrom: [0.0; 9],
+                periodic_axes: [false; 3],
+                fixed: vec![false; 12],
+            }
+        }
+
+        /// The energy, and its derivatives by `s` and by `r²`.
+        fn model(s: f64, u: f64) -> [f64; 3] {
+            let [a, k, c] = Self::shape();
+            let thinner = 1.0 + c * u / (1.0 + u);
+            let tanh = (a * s * thinner).tanh();
+            let barrier = Self::HEIGHT * (1.0 - tanh * tanh);
+            let fall = -2.0 * a * tanh * barrier;
+            let near = (2.0 * a * s).tanh();
+            let square = near * near;
+            let stiffer = 0.15 * k * square * (1.0 - square);
+            let rise = 0.6 * k * a * near * (1.0 - square) * (1.0 - 2.0 * square);
+            [
+                0.5 * k * u + barrier + stiffer * u,
+                fall * thinner + rise * u,
+                0.5 * k + stiffer + fall * s * c / (1.0 + u).powi(2),
+            ]
+        }
+
+        fn at(x: &[f64]) -> (f64, Vec<f64>) {
+            let atom = |i: usize| [x[3 * i], x[3 * i + 1], x[3 * i + 2]];
+            let minus = |a: [f64; 3], b: [f64; 3]| [0, 1, 2].map(|k| a[k] - b[k]);
+            let dot = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| a[k] * b[k]).sum::<f64>();
+            let cross = |a: [f64; 3], b: [f64; 3]| {
+                [0, 1, 2].map(|k: usize| {
+                    let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+                    a[i] * b[j] - a[j] * b[i]
+                })
+            };
+            let heavy = [atom(0), atom(1), atom(2)];
+            let normal = cross(minus(heavy[1], heavy[0]), minus(heavy[2], heavy[0]));
+            let area = dot(normal, normal).sqrt();
+            let normal = normal.map(|v| v / area);
+            let centre = [0, 1, 2].map(|k| heavy.iter().map(|p| p[k]).sum::<f64>() / 3.0);
+            let from = minus(atom(3), centre);
+            let height = dot(from, normal);
+            let off = [0, 1, 2].map(|k| from[k] - height * normal[k]);
+            let [mut energy, along, across] = Self::model(height - 2.5, dot(off, off));
+            let pull = [0, 1, 2].map(|k| along * normal[k] + 2.0 * across * off[k]);
+            // The plane of the triangle turns with it.
+            let turn = (along - 2.0 * height * across) / area;
+            let mut gradient = vec![0.0; 12];
+            for i in 0..3 {
+                let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+                let side = minus(heavy[j], heavy[k]);
+                let turned = cross(side, off);
+                let length = dot(side, side).sqrt();
+                let stretch = length - Self::SIDE;
+                energy += 1.0e4 * stretch * stretch;
+                for a in 0..3 {
+                    gradient[3 * i + a] += turn * turned[a] - pull[a] / 3.0;
+                    let spring = 2.0e4 * stretch * side[a] / length;
+                    gradient[3 * j + a] += spring;
+                    gradient[3 * k + a] -= spring;
+                }
+            }
+            gradient[9..].copy_from_slice(&pull);
+            (energy, gradient)
+        }
+    }
+
+    impl Pes for ThinnedByBend {
+        fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let (energy, gradients): (Vec<_>, Vec<_>) =
+                xs.chunks_exact(n_dof).map(Self::at).unzip();
+            PesDeriv {
+                energy,
+                gradient: (deriv > 0).then(|| gradients.concat()),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let step = 2.0e-3 / v.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let mut out = vec![0.0; x.len()];
+            for (at, weight) in [(1.0, 8.0), (-1.0, -8.0), (2.0, -1.0), (-2.0, 1.0)] {
+                let moved: Vec<f64> = x.iter().zip(v).map(|(x, v)| x + at * step * v).collect();
+                for (out, g) in out.iter_mut().zip(Self::at(&moved).1) {
+                    *out += weight * g / (12.0 * step);
+                }
+            }
+            Ok(out)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The strong bends of a barrier that they make thinner are below their own crossover
+    /// where the straight molecule is above its own. The exact rates are those of the
+    /// states of `s` and the bend together, from a separate program: coupled channels on
+    /// a grid, with every energy above the lowest state of the reactants.
+    #[test]
+    fn a_barrier_that_a_bend_makes_thinner_has_its_exact_rate() {
+        let geometry = ThinnedByBend::geometry();
+        let exact = [(200.0, 1.1193), (222.0, 0.8773), (300.0, 0.4520)];
+        let temperatures = exact.map(|(kelvin, _)| kelvin);
+        let (report, _) = report_on(&mut ThinnedByBend, &geometry, &temperatures, "");
+        for (row, (kelvin, exact)) in report.results.iter().zip(exact) {
+            let best = row.recommended.as_ref().expect("a rate");
+            assert_eq!(best.formula, Formula::UniformBendIntegrated, "{kelvin} K");
+            let miss = (best.ln_kappa - exact).abs();
+            assert!(miss < 0.1, "{kelvin} K: {} {exact}", best.ln_kappa);
+            let bar = best.bar.expect("a bar");
+            assert!(miss < bar && bar < 0.3, "{kelvin} K: {miss} {bar}");
+        }
     }
 
     /// [`SoftBend`] with lengths and energies in other units. The harmonic saddle
@@ -643,7 +815,7 @@ mod tests {
             let (report, _) = soft_bend_report_from(geometry, &[160.0], settings);
             let row = &report.results[0];
             let best = row.recommended.as_ref().expect("rate");
-            assert_eq!(best.formula, Formula::BendIntegrated);
+            assert_eq!(best.formula, Formula::UniformBendIntegrated);
             let bend = row.bend.as_ref().expect("bend");
             let values = [
                 bend.integrated.ln_kappa.expect("integrated"),
@@ -666,7 +838,9 @@ mod tests {
         }
     }
 
-    /// The integral corrects the plain rate at 160 K and the uniform one at 200 K.
+    /// The bend keeps 0.49 of its curvature on the orbit at 1.36 times the crossover, so
+    /// it is held straight at all three temperatures. The crossover lies between 200 K
+    /// and 300 K. The colder two rows have their integral along the orbit.
     #[test]
     fn the_bend_is_integrated_where_the_recommended_rate_uses_it() {
         let temperatures = [160.0, 200.0, 300.0];
@@ -683,15 +857,50 @@ mod tests {
             // The other pairs are estimated on two solutions for the orbit.
             let [found, whole] = [found.2, whole.2].map(|bar| bar.expect("a bar"));
             assert!((found - whole).abs() < 1.0e-5, "{} K", row.temperature_k);
-            // An orbit that is integrated in any case needs no estimate.
-            assert_eq!(full.bend_estimate.is_some(), row.temperature_k > 250.0);
+            assert_eq!(value(row).0, Formula::UniformBendIntegrated);
+            // The higher side is a well, and the input names no reactants. The bend swings
+            // between two carbon atoms.
+            let known = |warning: &String| {
+                warning.contains("that side is a well")
+                    || warning.contains("the light atom H1 hops")
+            };
+            assert!(row.warning.iter().all(known), "{:?}", row.warning);
+            assert_eq!(row.bend.is_some(), row.temperature_k < 250.0);
+            let own = row.uniform.as_ref().and_then(|rate| rate.ln_kappa);
+            let shift = row.bend_estimate.as_ref().and_then(|bend| bend.shift);
+            let moved = own
+                .zip(shift)
+                .map(|(own, shift)| own + shift)
+                .expect("both");
+            assert!((value(row).1 - moved).abs() < 1.0e-12);
         }
         let [soft, uniform, hot] = &used.results[..] else {
             panic!("three rows");
         };
-        assert_eq!(value(soft).0, Formula::BendIntegrated);
-        assert!(soft.bend.is_some());
-        assert_eq!(value(uniform).0, Formula::UniformBendIntegrated);
+        // Both sides of the barrier count above the crossover without a colder row too.
+        let (alone, _) = soft_bend_report(&temperatures[2..], "");
+        let level = |row: &RateRecord| {
+            let level = row.reactant_level.as_ref().expect("the higher side");
+            [level.level_hartree, level.shift.unwrap_or(0.0)]
+        };
+        let [alone, hot_level] = [&alone.results[0], hot].map(|row| {
+            let (_, ln_kappa, bar) = value(row);
+            [level(row), [ln_kappa, bar.expect("a bar")]].concat()
+        });
+        for (alone, beside_colder) in alone.iter().zip(&hot_level) {
+            assert!((alone - beside_colder).abs() < 1.0e-6, "{alone}");
+        }
+        // The harmonic bend on the orbits, each moved by its integral, gives nearly the
+        // same rate. The plain rate is 8.973 and 4.230 at the colder two.
+        for (row, harmonic) in [(soft, 7.4286), (uniform, 3.3530), (hot, 0.7008)] {
+            let (_, ln_kappa, bar) = value(row);
+            assert!((ln_kappa - harmonic).abs() < 0.04, "{ln_kappa} {harmonic}");
+            assert!(bar.expect("a bar") > 0.1);
+        }
+        // Far below the crossover nothing is left beside the integral along the orbit.
+        let along = &soft.bend.as_ref().expect("bend").integrated;
+        let beyond = value(soft).1 - along.ln_kappa.expect("integrated");
+        assert!(beyond.abs() < 5.0e-3, "{beyond}");
         // The path shows both sides, and the higher one is a well. Only the reactants,
         // which this input does not name, tell whether anything is bound in it. The sign
         // of the unstable mode, which is arbitrary, decides which end comes first.
@@ -706,29 +915,32 @@ mod tests {
             assert!(warning.contains("that side is a well"), "{warning}");
             assert!(!warning.contains("was not looked at"), "{warning}");
         }
-        let own = uniform.uniform.as_ref().and_then(|rate| rate.ln_kappa);
-        let bend = &uniform.bend.as_ref().expect("bend").integrated;
-        let moved = own.zip(bend.ln_kappa).zip(uniform.ln_kappa);
-        let moved = moved.map(|((own, integrated), plain)| own + (integrated - plain));
-        assert_eq!(Some(value(uniform).1), moved);
 
         // Without the integral the row says that it is missing.
         let (off, _) = soft_bend_report(&temperatures[1..2], "bend_integral = false");
         assert_eq!(value(&off.results[0]).0, Formula::Uniform);
         let warning = off.results[0].warning.as_ref().expect("no integral");
         assert!(warning.contains("bend_integral = true"), "{warning}");
-        // Above the crossover the saddle takes the place of the orbit. A separate
-        // program gave -0.5782 for the shift.
-        assert_eq!(value(hot).0, Formula::UniformBendIntegrated);
-        assert!(hot.warning.is_none());
-        let bend = hot.bend_estimate.as_ref().expect("an estimate");
-        let (shift, error) = bend.shift.zip(bend.bar).expect("a shift");
+        // Above the crossover nothing is missing but the returns between the two carbon atoms.
+        let warning = hot.warning.as_ref().expect("two heavy ends");
+        assert!(warning.contains("the light atom H1 hops"), "{warning}");
+        // A separate program gave -0.5782 at 300 K for the integral over the potential of
+        // the bend at the saddle alone.
+        let geometry = SoftBend::geometry();
+        let system = ColdSystem {
+            masses: &geometry.masses_au,
+            x_ts: &geometry.coordinates_bohr,
+            e_ts: SoftBend::at(&geometry.coordinates_bohr).0,
+            molecule: true,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 300.0);
+        let rest = crate::bend::shift_at_rest(&mut SoftBend, &system, beta).expect("a shift");
+        let (shift, error) = (rest.shift, rest.error);
         assert!(
             (shift + 0.5782).abs() < 5.0e-4 && error < 1.0e-3,
             "{shift} {error}"
         );
-        let own = hot.uniform.as_ref().and_then(|rate| rate.ln_kappa);
-        assert_eq!(Some(value(hot).1), own.map(|own| own + shift));
 
         let shared = used.crossover.expect("crossover").evaluations;
         let totals = used.results.iter().filter_map(|row| row.total_evaluations);
@@ -744,6 +956,70 @@ mod tests {
         // No row counts the energy at the saddle, the gradient that shows that
         // geometry to be stationary, nor the two Hessians of the refusal at 300 K.
         assert_eq!([forces + 2, hvps + 24], received);
+    }
+
+    /// [`SoftBend`] whose energy, and not its forces, moves by `step` past some bend.
+    struct SteppedBend {
+        step: f64,
+    }
+
+    impl Pes for SteppedBend {
+        fn evaluate(&mut self, xs: &[f64], n: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let mut out = SoftBend.evaluate(xs, n, n_dof, deriv);
+            for (energy, x) in out.energy.iter_mut().zip(xs.chunks_exact(n_dof)) {
+                let distance = |i: usize, j: usize| {
+                    let along = (0..3).map(|a| (x[3 * i + a] - x[3 * j + a]).powi(2));
+                    along.sum::<f64>().sqrt()
+                };
+                if distance(0, 1) + distance(1, 2) - distance(0, 2) > 0.05 {
+                    *energy += self.step;
+                }
+            }
+            out
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            SoftBend.product(x, v)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The crossover lies between the two temperatures, so one row has the integral at
+    /// the saddle alone and the other one along its orbit too.
+    #[test]
+    fn a_step_of_the_energy_at_some_bend_is_in_the_bar_or_refuses_the_integral() {
+        let temperatures = [200.0, 300.0];
+        let rows = |step: f64| {
+            let geometry = SoftBend::geometry();
+            let (report, _) = report_on(
+                &mut SteppedBend { step },
+                &geometry,
+                &temperatures,
+                "bend_integral = true",
+            );
+            report.results
+        };
+        let best = |row: &RateRecord| row.recommended.clone().expect("a rate");
+        let smooth = rows(0.0);
+        for (row, smooth) in rows(-9.0e-5).iter().zip(&smooth) {
+            let (row, smooth) = (best(row), best(smooth));
+            assert_eq!(row.formula, Formula::UniformBendIntegrated);
+            let moved = (row.ln_kappa - smooth.ln_kappa).abs();
+            let wider = row.bar.expect("a bar") - smooth.bar.expect("a bar");
+            assert!(moved > 1.0e-3 && moved < wider, "{moved} {wider}");
+        }
+        let [cold, hot] = &rows(-3.0e-3)[..] else {
+            panic!("two rows");
+        };
+        for row in [cold, hot] {
+            assert_ne!(best(row).formula, Formula::UniformBendIntegrated);
+        }
+        assert_eq!(cold.status, "bend-unfinished");
+        let why = best(hot).reason;
+        assert!(why.contains(crate::held_action::MISFIT), "{why}");
     }
 
     fn system_of<'a>(geometry: &'a Geometry, x_ts: &'a [f64]) -> ColdSystem<'a> {

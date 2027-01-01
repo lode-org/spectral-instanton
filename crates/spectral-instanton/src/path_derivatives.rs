@@ -39,6 +39,7 @@ use crate::bead_times::BeadTimes;
 use crate::bend::{combine, dot, gram, Ring};
 use crate::error::SiError;
 use crate::linalg;
+use crate::line::MolecularLine;
 use crate::node_hessians::random_sign;
 use crate::pes::Pes;
 use crate::step_error::Orbit;
@@ -83,6 +84,11 @@ const MOST: usize = 1024;
 /// The same for [`PathDerivatives::coupling_only`]. A second derivative along the
 /// path is not known better with more times where the Hessians have noise.
 const MOST_OF_COUPLING: usize = 256;
+
+/// A bent molecule whose atoms all come this close to one line, in bohr, has no turn
+/// about that line there. The basis across the rigid motions then jumps from one time
+/// to the next, and the interpolated derivatives have no meaning.
+const ALMOST_STRAIGHT: f64 = 1.0e-4;
 
 /// The vectors along which one time takes its derivatives, and the shorter step in bohr
 /// along each.
@@ -966,6 +972,19 @@ impl<'m> PathDerivatives<'m> {
         Ok(out)
     }
 
+    /// Refuses a molecule with three rotations that has only two at `y`.
+    fn keeps_its_turns(&self, y: &[f64]) -> Result<(), SiError> {
+        let turns = self.motions.iter().filter(|m| m.turn.is_some()).count();
+        if turns == 3 && MolecularLine::through(&self.light(y))?.off_axis < ALMOST_STRAIGHT {
+            return Err(SiError::runtime(format!(
+                "the path passes a shape in which all atoms of the bent molecule lie within \
+                 {ALMOST_STRAIGHT:.0e} bohr of one line. It loses a rotation there, and the \
+                 first order has no value"
+            )));
+        }
+        Ok(())
+    }
+
     /// The basis across the rigid motions at `y`, those motions and their turns.
     #[allow(clippy::type_complexity)]
     fn frame(
@@ -973,6 +992,7 @@ impl<'m> PathDerivatives<'m> {
         y: &[f64],
         own: &[f64],
     ) -> Result<(Vec<f64>, Vec<f64>, Vec<Vec<f64>>), SiError> {
+        self.keeps_its_turns(y)?;
         let (d, k) = (y.len(), self.motions.len());
         let m = d - k;
         let mut rigid = Vec::new();
@@ -1438,6 +1458,7 @@ pub(crate) fn blend(weights: &[f64], values: &[&[f64]]) -> Vec<Vec<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ExternalMotion;
 
     #[test]
     fn a_short_cosine_series_is_carried_between_times_and_beads() {
@@ -1460,5 +1481,37 @@ mod tests {
                 assert!((dot(row, &values) - value).abs() < 1e-13);
             }
         }
+    }
+
+    #[test]
+    fn a_bent_molecule_that_gets_straight_on_its_path_is_refused() {
+        let masses: Vec<f64> = [2.0, 1.0, 2.0].map(|m: f64| [1822.9 * m; 3]).concat();
+        let root: Vec<f64> = masses.iter().map(|m| m.sqrt()).collect();
+        let shape = |aside: f64| vec![-1.9, 0.0, 0.0, 0.1, aside, 0.0, 1.8, 0.0, 0.0];
+        let motions = |linear| {
+            let at = if linear { shape(0.0) } else { shape(0.4) };
+            crate::anharmonic::generators(&at, &masses, ExternalMotion::Molecule { linear })
+                .expect("the motions")
+        };
+        // The middle atom crosses to `closest` at a quarter of the period.
+        let refused = |closest: f64, motions: &[Generator]| {
+            let beads: Vec<f64> = (0..8)
+                .flat_map(|k| {
+                    let x = shape(closest + 0.4 * bead_angle(k, 8).cos());
+                    x.into_iter()
+                        .zip(&root)
+                        .map(|(x, r)| x * r)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let path = PathDerivatives::through(beads, root.clone(), motions);
+            let own = linalg::eye(root.len());
+            (path.times.iter()).find_map(|time| path.frame(&time.y, &own).err())
+        };
+        let bent = motions(false);
+        let reason = refused(5.0e-5, &bent).expect("a refusal").to_string();
+        assert!(reason.contains("1e-4 bohr of one line"), "{reason}");
+        assert!(refused(5.0e-4, &bent).is_none());
+        assert!(refused(5.0e-5, &motions(true)).is_none());
     }
 }

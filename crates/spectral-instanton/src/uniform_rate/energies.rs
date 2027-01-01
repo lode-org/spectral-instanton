@@ -15,6 +15,8 @@
 //! `dE = -σ² db` the integral is `∫ e^{G(b) + (b - β) E(b)} s(b) σ(b) db` up to
 //! the `b` where `E = E₀`.
 
+mod thermal;
+
 use super::outside::Factors;
 use super::{fit_polynomial, horner, Outside, OwnOrbit};
 use crate::error::SiError;
@@ -165,11 +167,52 @@ pub struct Energies {
 const SOFT_LOSS: f64 = 0.4;
 
 impl Energies {
+    /// Between two rates at one temperature, with `part` of `self`. The distance
+    /// between them is in the bar where neither counts alone.
+    pub fn joined(self, other: Energies, part: f64) -> Energies {
+        let mix = |one: f64, two: f64| part * one + (1.0 - part) * two;
+        let apart = (self.shift - other.shift).abs();
+        Energies {
+            mean: mix(self.mean, other.mean),
+            spread: mix(self.spread, other.spread),
+            shift: mix(self.shift, other.shift),
+            rest: Rest {
+                threshold: mix(self.rest.threshold, other.rest.threshold),
+                orbits: mix(self.rest.orbits, other.rest.orbits)
+                    + 2.0 * part * (1.0 - part) * apart,
+            },
+            soft: mix(self.soft, other.soft),
+            below: self.below || other.below,
+            orbits_at: other.orbits_at,
+            refusal: other.refusal,
+        }
+    }
+
+    /// The same where the rate itself has another mean energy and spread than its orbit
+    /// and says no more. What a normal distribution of those has below the level is left
+    /// open.
+    pub fn no_better_known_than(mut self, rate: Option<[f64; 2]>) -> Result<Self, SiError> {
+        if let Some([mean, spread]) = rate.filter(|[_, spread]| *spread > 0.0) {
+            let open = ln_share(mean / spread)?.abs();
+            let known = self.shift.abs() + self.rest.orbits;
+            self.rest.orbits += (open - known).max(0.0);
+        }
+        Ok(self)
+    }
+
+    /// `weight` is the part of [`SOFT_LOSS`] that the bar takes.
     fn allow_for_soft_mode(&mut self, outside: Option<&Outside>, weight: f64) {
         if outside.is_some_and(|outside| outside.soft) {
             self.soft = weight * SOFT_LOSS;
             self.rest.threshold += self.soft;
         }
+    }
+
+    /// The same for a rate that has the shape of its soft mode on the barrier.
+    pub fn with_shape_of_soft_mode(mut self) -> Self {
+        self.rest.threshold = (self.rest.threshold - self.soft).max(0.0);
+        self.soft = 0.0;
+        self
     }
 
     /// What a level higher by `bar` changes, for a normal distribution of the
@@ -483,7 +526,7 @@ impl Threshold {
     }
 
     /// The barrier with the zero-point energies.
-    fn top(&self) -> f64 {
+    pub fn top(&self) -> f64 {
         self.barrier + 0.5 * self.frequencies.iter().sum::<f64>()
     }
 

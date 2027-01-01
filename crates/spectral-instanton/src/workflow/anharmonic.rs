@@ -44,6 +44,10 @@ const LARGEST_STIFF: f64 = 0.5;
 /// the safe side. On models with an exact rate it missed at most 0.12 of a term above 0.02,
 /// but for one of 0.03 with 0.30.
 const MISSED_OF_STIFF: f64 = 0.25;
+/// How many times the correction the bar of a rate without it is at least. The orders after
+/// the first belong to what that rate leaves out too. On models with an exact rate it left
+/// out up to 1.1 times the first order, and the rest is a rounded guess on the safe side.
+const BAR_OF_FIRST_ORDER: f64 = 1.25;
 /// Largest numerical error with which `ln_kappa` is still given.
 const LARGEST_NUMERICAL: f64 = 0.1;
 /// Temperature over the crossover temperature below which the correction is not
@@ -262,8 +266,9 @@ pub struct AnharmonicBar {
     /// large part means that the path is another one. Next to the crossover it is
     /// what is left at a fixed energy. Absent for a turn.
     pub zero_point_push: Option<f64>,
-    /// What the first order adds to `recommended.bar`, which is at least as large as
-    /// the correction and as the first order of the reactants.
+    /// What the first order adds to `recommended.bar`, which is at least
+    /// [`BAR_OF_FIRST_ORDER`] times the correction and at least the first order of the
+    /// reactants.
     pub recommended: Option<f64>,
     /// A quarter of `stiff_vibrations`, for what that term leaves out. It is in
     /// `next_order`.
@@ -850,6 +855,12 @@ impl Rigid {
     }
 }
 
+/// [`Crossing`] takes the modes across the path at each energy, and the integral over a soft
+/// bend takes them at the temperature. On H + CH4 at 300 K their sum is 0.23 too low.
+const OVER_SOFT_BEND: &str = "the bend is so soft that the rate is integrated over it, and the \
+    first order of the other modes is not known for that integral next to the crossover \
+    temperature. The rate itself holds the bend";
+
 /// Give the rows next to the crossover the orbits that they share. The surface
 /// is the one of the rows, and `failure` tells whether it failed since.
 pub(super) fn near_crossover<P: Pes>(
@@ -860,6 +871,11 @@ pub(super) fn near_crossover<P: Pes>(
     report: &mut WorkflowReport,
     failure: impl FnOnce(&mut P) -> Option<String>,
 ) {
+    for row in &mut report.results {
+        if row.anharmonic.is_some() && crossover::over_bend(row).is_some() {
+            row.anharmonic = Some(AnharmonicSummary::refused(OVER_SOFT_BEND));
+        }
+    }
     let near = |row: &RateRecord| row.anharmonic.as_ref().and_then(|own| own.parts.near);
     if !report.results.iter().any(|row| near(row).is_some()) {
         return;
@@ -1004,20 +1020,16 @@ fn same(one: f64, other: f64) -> bool {
 }
 
 impl AnharmonicSummary {
-    /// Take the corrected value out of a rate that keeps only energies above the
-    /// lowest level of the reactants. Returns the sizes of the first order and of
+    /// Take the corrected value out of a rate that the first order does not belong
+    /// to, for this reason. Returns the sizes of the first order and of
     /// `stiff_vibrations`.
-    pub(super) fn leave_out(&mut self) -> (Option<f64>, Option<f64>) {
+    pub(super) fn leave_out(&mut self, cut: &str) -> (Option<f64>, Option<f64>) {
         let Some(correction) = self.size else {
             return (None, None);
         };
         self.ln_kappa = None;
         self.ln_kappa_bar = None;
         self.ln_kappa_bar_leaves_out = None;
-        let cut = "the recommended rate keeps only energies from the lowest level of the reactants \
-                   up, and the first order belongs to a rate with the energies below it. So there is \
-                   no corrected rate, and the bar of the recommended one contains the size of the \
-                   correction";
         self.warning = Some(match self.warning.take() {
             Some(other) => format!("{other}. Also, {cut}"),
             None => cut.to_string(),
@@ -1033,22 +1045,25 @@ impl AnharmonicSummary {
         self.size.is_some()
     }
 
-    /// The larger one of the correction and of the first order of the reactants. The
-    /// two orders cancel in part, and a rate over harmonic reactants can miss as much
-    /// as either. Without a correction the first order of the path itself takes its place.
+    /// The larger one of [`BAR_OF_FIRST_ORDER`] times the correction and of the first
+    /// order of the reactants. The two orders cancel in part, and a rate over harmonic
+    /// reactants can miss as much as either. Without a correction the first order of the
+    /// path itself takes its place. Every form of the correction gets its factor here.
     fn floor(&self) -> Option<f64> {
         let reactants = (!self.reactants.is_empty())
             .then(|| self.reactants.iter().map(|term| term.value).sum::<f64>());
         let stiff = self.stiff_vibrations.unwrap_or(0.0);
         let whole = self.size.map(|first| first + stiff);
-        (whole.or(self.nearest).into_iter().chain(reactants))
+        let missing = whole.or(self.nearest);
+        (missing.map(|first| BAR_OF_FIRST_ORDER * first).into_iter())
+            .chain(reactants)
             .map(f64::abs)
             .reduce(f64::max)
     }
 }
 
 /// Make the bar of every recommended rate at least as large as the first order that it
-/// leaves out. This comes after the other steps that widen it.
+/// leaves out. Only a further hill widens it after this step.
 pub(super) fn charge(results: &mut [RateRecord]) {
     for row in results {
         let Some(own) = &mut row.anharmonic else {
@@ -2026,12 +2041,12 @@ mod tests {
             (row.recommended.expect("rate").bar, own.bar.recommended)
         };
         assert_eq!(
-            charged(Some(0.5), Some(-0.25), Some(2.0), &[0.25]),
-            (Some(0.5), Some(0.0))
+            charged(Some(0.3125), Some(-0.25), Some(2.0), &[0.25]),
+            (Some(0.3125), Some(0.0))
         );
         assert_eq!(
-            charged(Some(0.125), Some(-0.25), Some(2.0), &[0.125]),
-            (Some(0.25), Some(0.125))
+            charged(Some(0.125), Some(-0.25), Some(2.0), &[0.25]),
+            (Some(0.3125), Some(0.1875))
         );
         assert_eq!(
             charged(Some(0.125), Some(0.0), None, &[-0.25, -0.25]),
@@ -2039,7 +2054,7 @@ mod tests {
         );
         assert_eq!(
             charged(Some(0.125), None, Some(-1.0), &[0.25]),
-            (Some(1.0), Some(0.875))
+            (Some(1.25), Some(1.125))
         );
         assert_eq!(charged(Some(0.125), None, None, &[]), (Some(0.125), None));
         assert_eq!(charged(None, Some(0.25), None, &[]), (None, None));
@@ -2065,7 +2080,7 @@ mod tests {
             finish(row, 1.0, &mut |_| Err("no minimum".to_string()));
             let own = row.anharmonic.as_ref().unwrap();
             assert!(own.refusal.is_some() && own.size.is_none(), "{own:?}");
-            assert_eq!(own.floor(), Some(gamma.abs()));
+            assert_eq!(own.floor(), Some(BAR_OF_FIRST_ORDER * gamma.abs()));
         }
     }
 

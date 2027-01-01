@@ -68,7 +68,7 @@ mod jacobi;
 pub(crate) mod leave;
 pub(crate) mod noise;
 mod onset;
-mod reflection;
+pub(crate) mod reflection;
 mod second_variation;
 
 use checkpoint::{
@@ -1092,11 +1092,15 @@ pub struct ColdRate {
     /// checkpoint older than this field: `bar` then leaves out an error of
     /// unknown size.
     pub product_change: Option<Result<f64, String>>,
-    /// Estimate of what energies along the orbit that do not fit its gradients
-    /// do to the action. `bar` contains it, and the target does not limit it.
+    /// Estimate of what energies along the orbit, or between it and the saddle,
+    /// that do not fit the gradients do to the action. `bar` contains it, and the target does not limit it.
     /// `None` where it is below one hundredth of the rest of `bar`, and on a
     /// rate read from a checkpoint older than the field.
     pub energy_bar: Option<f64>,
+    /// The part of `energy_bar` from the way between the saddle and the orbit. Positive
+    /// where the energies of the orbit are too high. Zero on a rate read from a
+    /// checkpoint older than the field.
+    pub(crate) from_saddle: f64,
     /// The noise of the forces that kept the orbit from the target, and the larger
     /// one that `orbit_bar` holds for it. `None` where the target stands, and on
     /// a rate read from a checkpoint older than the field.
@@ -8560,6 +8564,23 @@ pub fn cold_ln_kappa_with_orbit<P: Pes>(
     orbit_rate(pes, system, beta, &mut options, sector_options, observe)
 }
 
+/// [`cold_ln_kappa_with_orbit`] that also takes an orbit with three negative
+/// modes. Its `ln κ` has the absolute value of the determinant, and is a rate only
+/// after the pair is integrated in another way.
+pub(crate) fn cold_ln_kappa_with_unstable_pair<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    mut options: ColdOptions<'_>,
+    observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
+    let sector_options = sector_det::SectorOptions {
+        unstable_pair: true,
+        ..Default::default()
+    };
+    orbit_rate(pes, system, beta, &mut options, sector_options, observe)
+}
+
 /// [`cold_ln_kappa_with_orbit`], which leaves [`ColdCurvature::Surface`] in the
 /// options when the search fell back to it.
 pub(crate) fn orbit_rate<P: Pes>(
@@ -13630,7 +13651,9 @@ fn cold_orbit_with_linear<'s, P: Pes>(
 /// one-sided curvature gaps and the eigenvalue-resolution term, each positive
 /// piece widened and each inexact addition rounded upward, then the orbit
 /// allowance and the same floating-point roundoff the default path reports.
-/// A sum above the target of `ln κ` is refused. Noise in the forces lifts
+/// A sum above the target of `ln κ` is refused. Energies that do not fit the
+/// gradients are added after that or refused, as on the default path
+/// ([`ColdRate::energy_bar`]). Noise in the forces lifts
 /// that target and the orbit allowance, as on the default path. It also
 /// moves the removed Hill modes, and the larger resolution term that
 /// follows still counts against the target. The nodal
@@ -13681,7 +13704,16 @@ pub fn cold_ln_kappa_with_curvature<P: Pes>(
     // certificate has to use that target, or a noisy orbit is judged against
     // the share the search was allowed to miss.
     let accuracy = options.accuracy()?.beside(orbit.force_noise);
-    let mut rate = finish_hill(
+    let (mismatch, from_saddle, link_forces) = energy_misfit(
+        pes,
+        system,
+        &orbit.point,
+        &orbit.local,
+        beta,
+        accuracy.target,
+        options.certify.strict,
+    )?;
+    let mut found = finish_hill(
         pes,
         system,
         &orbit,
@@ -13690,9 +13722,17 @@ pub fn cold_ln_kappa_with_curvature<P: Pes>(
         accuracy.target,
         options.certify,
     )?;
-    rate.secant_applied = applied;
-    rate.secant_skipped = skipped;
-    Ok(rate)
+    found.secant_applied = applied;
+    found.secant_skipped = skipped;
+    let rate = &mut found.rate;
+    rate.forces = (rate.forces.checked_add(link_forces))
+        .ok_or_else(|| SiError::runtime("the force count overflowed"))?;
+    rate.energy_bar = energy_fit::charge(beta * mismatch, rate.bar);
+    if let Some(charge) = rate.energy_bar {
+        rate.bar = crate::bound::add_bar(rate.bar, charge);
+        rate.from_saddle = beta * from_saddle;
+    }
+    Ok(found)
 }
 
 /// Highest cosine whose kinetic weight is above `tol`.
@@ -13783,6 +13823,40 @@ fn uniform_cosines_at(
         });
     }
     Ok(uniform)
+}
+
+/// How far the energies along a finished orbit, and that of the saddle, miss the
+/// gradients, in hartree, the signed part of the saddle, and the number of gradients that
+/// this took. Refused where one of the two is above
+/// [`crate::forcegate::LARGEST_ENERGY_JUMP`].
+fn energy_misfit<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    point: &Point,
+    local: &Local,
+    beta: f64,
+    limit: f64,
+    strict: bool,
+) -> Result<(f64, f64, u64), SiError> {
+    let d = system.masses.len();
+    let velocity = chirp::grid_series(&point.coeff, point.k_count, d, &local.grid, 1)?;
+    let on_orbit = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
+    // The limit is the same with and without `strict`, and the bar with it lies far
+    // below the limit.
+    let asked = if strict {
+        limit.min(crate::hill::LN_KAPPA_TARGET)
+    } else {
+        limit
+    };
+    let (from_saddle, forces) = energy_fit::from_saddle(
+        pes,
+        (system.x_ts, system.e_ts),
+        &local.eval.path,
+        &local.eval.energy,
+        &local.eval.gradient,
+        energy_fit::SMALLEST_SHARE * asked / beta,
+    )?;
+    Ok((on_orbit + from_saddle.abs(), from_saddle, forces))
 }
 
 /// One curvature pass on a uniform grid and the bordered Hill determinant.
@@ -14468,6 +14542,7 @@ fn finish_hill_rate(
         continuum_estimate: None,
         product_change: None,
         energy_bar: None,
+        from_saddle: 0.0,
         force_noise: orbit.force_noise,
         measured_noise: orbit.measured_noise,
         orbit_bar: split.orbit_bar,
@@ -14774,24 +14849,8 @@ fn finish_with_hill<P: Pes>(
             return Err(SiError::dtn(DtnRefusal::ShootingControls));
         }
     }
-    let velocity = chirp::grid_series(&point.coeff, point.k_count, masses.len(), &local.grid, 1)?;
-    let on_orbit = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
-    // The limit is the same for both routes, and the bar of the strict one lies far
-    // below it.
-    let asked = if strict {
-        limit.min(crate::hill::LN_KAPPA_TARGET)
-    } else {
-        limit
-    };
-    let (from_saddle, link_forces) = energy_fit::from_saddle(
-        pes,
-        (system.x_ts, system.e_ts),
-        &local.eval.path,
-        &local.eval.energy,
-        &local.eval.gradient,
-        energy_fit::SMALLEST_SHARE * asked / beta,
-    )?;
-    let mismatch = on_orbit + from_saddle;
+    let (mismatch, from_saddle, link_forces) =
+        energy_misfit(pes, system, point, local, beta, limit, strict)?;
     let mut nodal: Option<(NodalCurvature, Vec<f64>)> = None;
     let mut index_margin: Option<(f64, f64)> = None;
     let mut spectrum_bar = 0.0;
@@ -14989,7 +15048,8 @@ fn finish_with_hill<P: Pes>(
                 flow_hvps = Some(products);
             }
             meeting = near;
-            if index_one_count != 1 {
+            let pair = sector_options.unstable_pair && index_one_count == 3;
+            if index_one_count != 1 && !pair {
                 return Err(if flow_gate {
                     SiError::Index {
                         expected: 1,
@@ -15866,6 +15926,7 @@ fn finish_with_hill<P: Pes>(
         continuum_estimate,
         product_change,
         energy_bar,
+        from_saddle: energy_bar.map_or(0.0, |_| beta * from_saddle),
         force_noise: *force_noise,
         measured_noise: *measured_noise,
         orbit_bar: split.orbit_bar,
@@ -16063,7 +16124,7 @@ fn rigid_rotation(x: &[f64], m_atom: &[f64], axis: usize) -> Vec<f64> {
 /// largest one and of the smallest one of a bent saddle.
 const STRAIGHT: f64 = 1.0e-6;
 
-fn nearly_straight(about_the_line: f64, largest: f64) -> bool {
+pub(crate) fn nearly_straight(about_the_line: f64, largest: f64) -> bool {
     about_the_line <= STRAIGHT * largest
 }
 
@@ -17398,6 +17459,7 @@ fn read_rate(
         continuum_estimate: None,
         product_change: None,
         energy_bar: None,
+        from_saddle: 0.0,
         force_noise: None,
         measured_noise: None,
         orbit_bar,
@@ -23709,6 +23771,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             energy_bar: None,
+            from_saddle: 0.0,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 1e-8,
@@ -27364,6 +27427,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             energy_bar: None,
+            from_saddle: 0.0,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 0.0,
@@ -30871,6 +30935,7 @@ pub(crate) mod tests {
                 continuum_estimate,
                 product_change,
                 energy_bar,
+                from_saddle: _,
                 force_noise,
                 measured_noise,
                 orbit_bar,
@@ -34900,6 +34965,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             energy_bar: None,
+            from_saddle: 0.0,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 0.0,
@@ -45910,6 +45976,24 @@ pub(crate) mod tests {
             ColdOptions::default(),
             curvature,
         )
+    }
+
+    /// The parts add up to the digits of the rate and its bar, so the comparison of the
+    /// energies leaves both alone where these fit.
+    #[test]
+    fn energies_that_fit_leave_the_digits_of_a_secant_rate() -> Result<(), SiError> {
+        for update in [NodalUpdate::Powell, NodalUpdate::Bofill] {
+            for (temperature, _) in PROTON_PINS.iter().take(2) {
+                let rate = proton_with_curvature(*temperature, ColdCurvature::Secant(update))?.rate;
+                assert_eq!(rate.energy_bar, None);
+                let bar = rate.det_bar + rate.orbit_bar + rate.roundoff_bar + rate.symmetry_bar;
+                assert_eq!(rate.bar.to_bits(), bar.to_bits(), "{update:?} {rate:?}");
+                let log_kappa =
+                    rate.log_det + rate.phase + rate.log_rot + rate.log_2sinh - rate.action;
+                assert_eq!(rate.log_kappa.to_bits(), log_kappa.to_bits());
+            }
+        }
+        Ok(())
     }
 
     #[test]

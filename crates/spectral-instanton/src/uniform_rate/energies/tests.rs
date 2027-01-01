@@ -1,5 +1,5 @@
 use super::super::{ChirpMap, ColdMap, Orbit};
-use super::{Band, Energies, Outside, OwnOrbit, Reach, Threshold};
+use super::{Band, Energies, Outside, OwnOrbit, Reach, Rest, Threshold};
 use crate::outer_path::{walk, Scale};
 use crate::spectral::{ExternalMotion, PI};
 use crate::{cold_ln_kappa, ColdSystem, Pes, PesDeriv, SiError, KB_DEFAULT};
@@ -220,6 +220,10 @@ fn a_mode_that_turns_soft_widens_the_bar() {
         );
         let wider = soft.rest.total() - stiff.rest.total();
         assert!((wider - expected).abs() < 1.0e-5, "{kelvin}: {wider}");
+        let shaped = soft.with_shape_of_soft_mode();
+        assert_eq!(shaped.soft, 0.0);
+        let wider = shaped.rest.total() - stiff.rest.total();
+        assert!(wider.abs() < 1.0e-5, "{kelvin}: {wider}");
     }
 }
 
@@ -321,4 +325,27 @@ fn an_orbit_with_its_own_rate_put_on_it_is_the_same_orbit() {
         assert!((again.h - own.h).abs() < 1.0e-6);
         assert_eq!(again.ln_kappa, own.ln_kappa);
     }
+}
+
+#[test]
+fn an_orbit_does_not_hide_what_the_rate_leaves_open() -> Result<(), SiError> {
+    let of_orbit = Energies {
+        mean: 8.0,
+        spread: 1.0,
+        shift: 0.0,
+        rest: Rest {
+            threshold: 0.0,
+            orbits: 0.0,
+        },
+        soft: 0.0,
+        below: false,
+        orbits_at: Vec::new(),
+        refusal: None,
+    };
+    let bar = |rate| Ok::<_, SiError>(of_orbit.clone().no_better_known_than(rate)?.rest.orbits);
+    assert_eq!(bar(None)?, 0.0);
+    // Half of a normal distribution whose mean is the level lies below it.
+    assert!((bar(Some([0.0, 1.0]))? - 2.0_f64.ln()).abs() < 1.0e-12);
+    assert!(bar(Some([5.0, 1.0]))? < 1.0e-6);
+    Ok(())
 }

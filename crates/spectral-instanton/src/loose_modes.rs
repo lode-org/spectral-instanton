@@ -54,6 +54,9 @@ const SHORT: usize = 1;
 const FEWEST: usize = 4;
 /// Directions in the plane of a degenerate pair, a multiple of three and of four.
 const DIRECTIONS: usize = 24;
+/// Largest relative difference of the curvature of a pair from that of the bend that
+/// it is. Both are taken at the saddle.
+const SAME_BEND: f64 = 1e-2;
 /// Energy over `kT` where the integral over a mode ends.
 const TOP: f64 = 14.0;
 /// Thermal widths of the harmonic mode where it ends at the latest.
@@ -541,6 +544,22 @@ impl LooseModes {
         }
         let change = self.at_top(ratio, quartic)? - self.at_top(ratio, quartic + taken)?;
         Ok(change.abs())
+    }
+
+    /// The modes without the degenerate pair closest to the bend with this `curvature`
+    /// at the saddle, for a rate that is integrated over that bend, on orbits that hold
+    /// it straight. A single mode can be as close and stays.
+    pub fn without_bend(&self, curvature: f64) -> Self {
+        let far = |at: &usize| (self.modes[*at].curvature - curvature).abs();
+        let pair = (0..self.modes.len())
+            .filter(|&at| self.modes[at].plane.is_some())
+            .min_by(|a, b| far(a).total_cmp(&far(b)))
+            .filter(|at| far(at) < SAME_BEND * curvature);
+        let mut rest = self.clone();
+        if let Some(pair) = pair {
+            rest.modes.remove(pair);
+        }
+        rest
     }
 
     /// `A` times the quartic part of the barrier.
@@ -1216,6 +1235,49 @@ mod tests {
             ..modes(&mut Plane { ..PLANE })
         };
         assert!(own.size(beta).unwrap() > 0.1);
+    }
+
+    /// A single mode next to the bend, 0.17 % away in frequency, is another one.
+    #[test]
+    fn only_the_pair_that_is_the_bend_is_left_out() {
+        let mode = |curvature: f64, pair: bool| Mode {
+            at: [None; 2],
+            curvature,
+            cubic: 0.0,
+            quartic: 3e-9,
+            taken: 0.0,
+            plane: pair.then(|| super::Plane {
+                ripple: 0.0,
+                start: 0.0,
+                volume: Volume(Vec::new()),
+            }),
+            volume: Volume(Vec::new()),
+        };
+        let bend = 2e-6;
+        let found = [
+            (1e-6, false),
+            (bend, true),
+            (bend * 1.0034, false),
+            (4e-6, true),
+        ];
+        let whole = LooseModes {
+            beta_c: 900.0,
+            omega: 2.0 * PI / 900.0,
+            quartic: 1e-6,
+            modes: found
+                .map(|(curvature, pair)| mode(curvature, pair))
+                .to_vec(),
+            ..modes(&mut Plane { ..PLANE })
+        };
+        let mut rest = whole.clone();
+        rest.modes.remove(1);
+        let size = |modes: &LooseModes| modes.size(900.0).unwrap();
+        for near in [bend, bend * 1.0034, bend * 0.997] {
+            assert_eq!(size(&whole.without_bend(near)), size(&rest));
+        }
+        for other in [1e-6, 3e-6] {
+            assert_eq!(size(&whole.without_bend(other)), size(&whole));
+        }
     }
 
     #[test]

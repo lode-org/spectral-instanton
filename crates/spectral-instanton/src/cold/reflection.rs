@@ -42,18 +42,7 @@ pub(super) fn of_atoms(
     space: Propagated<'_>,
     ends: [&[f64]; 2],
 ) -> Result<Option<Vec<f64>>, SiError> {
-    let weights: Vec<f64> = space.masses.iter().step_by(3).copied().collect();
-    let shapes = ends.map(|x| centred(x, &weights));
-    let limit = LARGEST_MISFIT * distance(&shapes[0], &shapes[1]);
-    let mut best: Option<(f64, Swap, [f64; 9])> = None;
-    for swap in swaps(&weights, &shapes, limit) {
-        let turn = turn_of(&swap, &weights, &shapes)?;
-        let misfit = misfit(&swap, &turn, &shapes);
-        if misfit <= limit && best.as_ref().is_none_or(|(least, ..)| misfit < *least) {
-            best = Some((misfit, swap, turn));
-        }
-    }
-    let Some((misfit, swap, turn)) = best else {
+    let Some((misfit, swap, turn)) = own_image(space.masses, ends)? else {
         return Ok(None);
     };
     eprintln!("the orbit is its own mirror image to {misfit:.1e} bohr, with the atoms {swap:?}");
@@ -70,6 +59,41 @@ pub(super) fn of_atoms(
         }
     }
     Ok(Some(matrix))
+}
+
+/// The reflection of the molecule in all its coordinates, see [`of_atoms`]. `None` where the
+/// turning points `ends` are not one structure.
+pub(crate) fn of_coordinates(
+    masses: &[f64],
+    ends: [&[f64]; 2],
+) -> Result<Option<Vec<f64>>, SiError> {
+    let d = masses.len();
+    Ok(own_image(masses, ends)?.map(|(_, swap, turn)| {
+        let mut matrix = vec![0.0; d * d];
+        for (a, &b) in swap.iter().enumerate() {
+            for (rc, along) in turn.iter().enumerate() {
+                matrix[(3 * b + rc / 3) * d + 3 * a + rc % 3] = *along;
+            }
+        }
+        matrix
+    }))
+}
+
+/// How well the exchange and the turn that go with it map the turning points `ends` onto each
+/// other, where they do.
+fn own_image(masses: &[f64], ends: [&[f64]; 2]) -> Result<Option<(f64, Swap, [f64; 9])>, SiError> {
+    let weights: Vec<f64> = masses.iter().step_by(3).copied().collect();
+    let shapes = ends.map(|x| centred(x, &weights));
+    let limit = LARGEST_MISFIT * distance(&shapes[0], &shapes[1]);
+    let mut best: Option<(f64, Swap, [f64; 9])> = None;
+    for swap in swaps(&weights, &shapes, limit) {
+        let turn = turn_of(&swap, &weights, &shapes)?;
+        let misfit = misfit(&swap, &turn, &shapes);
+        if misfit <= limit && best.as_ref().is_none_or(|(least, ..)| misfit < *least) {
+            best = Some((misfit, swap, turn));
+        }
+    }
+    Ok(best)
 }
 
 /// The reflection of a model without atoms, which turns only the direction from

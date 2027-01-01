@@ -52,6 +52,17 @@ fn apart(a: Point, b: Point) -> f64 {
     norm([a[0] - b[0], a[1] - b[1], a[2] - b[2]])
 }
 
+/// Largest distance of an atom of `a` from one of its kind in `b`, for the best way
+/// to lay one on the other, mirrored or not. `None` where no way fits.
+pub(super) fn distance(geometry: &Geometry, a: &[f64], b: &[f64]) -> Option<f64> {
+    let (a, b) = (Path::new(geometry, a), Path::new(geometry, b));
+    match [&a, &b].map(|path| path.is_straight(SAME)) {
+        [false, false] => a.over(&b),
+        [true, true] => a.along_line(&b),
+        _ => None,
+    }
+}
+
 /// The atoms at several places along a path.
 #[derive(Clone, Debug)]
 pub(super) struct Path {
@@ -299,6 +310,82 @@ impl Path {
             || (self.rows.iter().flatten()).all(|x| dot(*x, normal).abs() <= SAME * size)
     }
 
+    /// [`distance`] of two single places that are not straight.
+    fn over(&self, other: &Self) -> Option<f64> {
+        let [first, second] = self.frame();
+        let from = axes(self.at(first), self.at(second));
+        let atoms = self.rows.len();
+        let flat = |path: &Self, order: &[usize], sign: f64| -> Vec<f64> {
+            (order.iter())
+                .flat_map(|atom| path.rows[*atom][0].map(|x| sign * x))
+                .collect()
+        };
+        let own: Vec<usize> = (0..atoms).collect();
+        let mut least: Option<f64> = None;
+        for sign in [1.0, -1.0] {
+            for (i, j) in (0..atoms).flat_map(|i| (0..atoms).map(move |j| (i, j))) {
+                let [p, q] = [i, j].map(|atom| other.rows[atom][0].map(|x| sign * x));
+                if (first.0 == second.0) != (i == j)
+                    || other.kinds[i] != self.kinds[first.0]
+                    || other.kinds[j] != self.kinds[second.0]
+                    || norm(cross(p, q)) <= SAME * norm(p)
+                {
+                    continue;
+                }
+                let to = axes(p, q);
+                let mut left: Vec<usize> = own.clone();
+                let order: Option<Vec<usize>> = (0..atoms)
+                    .map(|atom| {
+                        let along = from.map(|axis| dot(axis, self.rows[atom][0]));
+                        let x = [0, 1, 2].map(|k| (0..3).map(|n| along[n] * to[n][k]).sum::<f64>());
+                        let gap = |b: usize| apart(x, other.rows[b][0].map(|y| sign * y));
+                        let next = (0..left.len())
+                            .filter(|at| other.kinds[left[*at]] == self.kinds[atom])
+                            .min_by(|a, b| gap(left[*a]).total_cmp(&gap(left[*b])))?;
+                        Some(left.swap_remove(next))
+                    })
+                    .collect();
+                let Some(order) = order else { continue };
+                let (a, b) = (flat(self, &own, 1.0), flat(other, &order, sign));
+                let Ok((turn, _)) = crate::soft_doublet::procrustes_rotation(&a, &b, false) else {
+                    continue;
+                };
+                let farthest = (a.chunks_exact(3).zip(b.chunks_exact(3)))
+                    .map(|(a, b)| {
+                        let x = [0, 1, 2].map(|k| (0..3).map(|n| a[n] * turn[3 * n + k]).sum());
+                        apart(x, [b[0], b[1], b[2]])
+                    })
+                    .fold(0.0, f64::max);
+                least = Some(least.map_or(farthest, |least| least.min(farthest)));
+            }
+        }
+        least
+    }
+
+    /// [`distance`] of two straight single places.
+    fn along_line(&self, other: &Self) -> Option<f64> {
+        let line = |path: &Self| -> Vec<(f64, usize)> {
+            let end = path.at(path.frame()[0]);
+            let mut found: Vec<(f64, usize)> = (path.rows.iter().enumerate())
+                .map(|(atom, row)| (dot(row[0], end) / norm(end), atom))
+                .collect();
+            found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            found
+        };
+        let (own, mut other_line) = (line(self), line(other));
+        let mut least: Option<f64> = None;
+        for _ in 0..2 {
+            let pairs = || own.iter().zip(&other_line);
+            if pairs().all(|(a, b)| self.kinds[a.1] == other.kinds[b.1]) {
+                let farthest = pairs().map(|(a, b)| (a.0 - b.0).abs()).fold(0.0, f64::max);
+                least = Some(least.map_or(farthest, |least| least.min(farthest)));
+            }
+            other_line.reverse();
+            other_line.iter_mut().for_each(|(x, _)| *x = -*x);
+        }
+        least
+    }
+
     /// Ways to take the atoms of the mirror image for those of the path: the atom
     /// of the image that stands for each one. The image of every atom itself comes
     /// first. The others are those of the closest atoms of the same kind, for each
@@ -430,6 +517,34 @@ mod tests {
             [0.0, 0.0, 2.4],
             [1.7 * c, 1.7 * s, 3.0],
         ]
+    }
+
+    #[test]
+    fn a_structure_is_compared_whichever_way_it_lies() {
+        let line = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 5.0, 0.0, 0.0];
+        let bent = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 3.0, 0.0];
+        let geometry = |symbols: [&str; 3]| Geometry {
+            symbols: symbols.map(str::to_string).to_vec(),
+            coordinates_bohr: bent.to_vec(),
+            masses_au: vec![1.0; 9],
+            cell_angstrom: [0.0; 9],
+            periodic_axes: [false; 3],
+            fixed: vec![false; 9],
+        };
+        let kinds = geometry(["H", "O", "H"]);
+        let near = |a: &[f64], b: &[f64], at: f64| {
+            let found = distance(&kinds, a, b).expect("a way");
+            assert!((found - at).abs() < 1.0e-2, "{found}");
+        };
+        // The outer atoms swapped, turned and moved.
+        let swapped = [4.0, 1.0, 7.0, 1.0, 1.0, 7.0, 1.0, 1.0, 5.0];
+        near(&bent, &swapped, 0.0);
+        near(&line, &[1.0, 5.0, 0.0, 1.0, 2.0, 0.0, 1.0, 0.0, 0.0], 0.0);
+        near(&line, &[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 5.3, 0.0, 0.0], 0.2);
+        assert!(distance(&kinds, &bent, &line).is_none());
+        let other = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 4.0, 0.0];
+        assert!(distance(&kinds, &bent, &other).is_none_or(|far| far > 0.1));
+        assert!(distance(&geometry(["H", "O", "F"]), &bent, &swapped).is_none_or(|far| far > 0.1));
     }
 
     fn turn() -> Rotation {

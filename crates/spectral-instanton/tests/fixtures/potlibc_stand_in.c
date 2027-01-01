@@ -70,6 +70,8 @@ static const surface surfaces[] = {
     {"stiff-saddle", 1, {1}},
     {"creased-saddle", 1, {1}},
     {"second-valley", 1, {1}},
+    {"stepped-saddle", 1, {1}},
+    {"dropped-saddle", 1, {1}},
     {"short-bend", 3, {6, 8, 16}},
     {"creased-turn", 4, {1, 6, 8, 1}},
     {"stepped-turn", 4, {1, 6, 8, 1}},
@@ -95,6 +97,12 @@ static const double energy_step = 9e-5;
 static int is(const surface *s, const char *id)
 {
     return strcmp(s->id, id) == 0;
+}
+
+static int is_stiff_saddle(const surface *s)
+{
+    return is(s, "stiff-saddle") || is(s, "creased-saddle") || is(s, "second-valley")
+           || is(s, "stepped-saddle") || is(s, "dropped-saddle");
 }
 
 static int turns(const surface *s)
@@ -405,7 +413,9 @@ static double stepped(const surface *s)
 /* "stiff-saddle": a sech^2 barrier of opacity 18 at its crossover of 300 K. The mode along y is
  * softest beside the saddle, and a wall of y^4 keeps the path on y = 0. With a crease its
  * stiffness has two corners on one side, and the determinant does not converge there. In
- * "second-valley" a hole of the surface along y gives the orbit another one beside it. */
+ * "second-valley" a hole of the surface along y gives the orbit another one beside it. The energy
+ * of "stepped-saddle", and not its force, rises by energy_step where y is more than 0.12 bohr. That
+ * of "dropped-saddle" falls there by 1e-3 hartree. */
 static void stiff_saddle(const surface *s, const double *x, double *energy, double *g1, double *h2)
 {
     int creased = is(s, "creased-saddle");
@@ -485,9 +495,12 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
         *energy = turn(x, crease(s, x), stepped(s), force);
         return SUCCESS;
     }
-    if (is(s, "stiff-saddle") || is(s, "creased-saddle") || is(s, "second-valley")) {
+    if (is_stiff_saddle(s)) {
         double g1[3], h2[3];
         stiff_saddle(s, x, energy, g1, h2);
+        if (fabs(x[1]) > 0.12) {
+            *energy += is(s, "stepped-saddle") ? energy_step : is(s, "dropped-saddle") ? -1e-3 : 0.0;
+        }
         for (int k = 0; k < 3; ++k) {
             force[k] = -g1[k];
         }
@@ -556,7 +569,7 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
         }
         return SUCCESS;
     }
-    if (is(s, "stiff-saddle") || is(s, "creased-saddle") || is(s, "second-valley")) {
+    if (is_stiff_saddle(s)) {
         double energy, g1[3], h2[3];
         stiff_saddle(s, x, &energy, g1, h2);
         product[0] = h2[0] * v[0] + h2[1] * v[1];

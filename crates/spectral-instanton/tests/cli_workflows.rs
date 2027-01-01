@@ -246,6 +246,7 @@ fn every_row_refused_exits_three_after_writing_the_report() {
             "gp_observations",
             "bar_products",
             "bar_force_jump",
+            "bar_force_error",
         ] {
             let index = header.iter().position(|name| *name == key).expect(key);
             assert!(cells[index].is_empty(), "{key} printed {}", cells[index]);
@@ -911,6 +912,11 @@ fn the_uniform_route_is_refused_where_it_does_not_apply() {
             "determinant setting",
         ),
         ("orbit = \"direct\"", proton, "orbit setting"),
+        (
+            "returns_by_trajectories = true",
+            proton,
+            "returns_by_trajectories needs",
+        ),
         ("", eckart, "proton, cbe, rgpot or potlibc"),
     ] {
         std::fs::write(

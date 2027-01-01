@@ -2,6 +2,7 @@
 
 `cold_ln_kappa_with_curvature(.., ColdCurvature::Secant(update))` runs the cold continuation with one mass-weighted `d x d` secant curvature block per chirped node in place of surface Hessian products.
 It then takes the surface curvature once on a uniform grid and evaluates one bordered Hill determinant.
+Energies that do not fit the gradients, along the orbit or between it and the saddle, are added to its bar or refused, as on the default path.
 `ColdCurvature::Products` is the default path.
 The default Hill spectrum is the dense eigensolver.
 The 150 K and 100 K proton secant rows and the nodal model rows were measured on one thread of reference BLAS 3.12.0 and reference LAPACK 3.12.0 (`libblas3` and `liblapack3` 3.12.0-3build1.1).
@@ -11,6 +12,7 @@ The H + CH4 rows were measured with the same libraries on this series over devel
 The H + CH4 products row uses the default route and the two secant rows use the FEAST window.
 The 50 K bar and the 30 K outcome were recorded with that FEAST window on OpenBLAS.
 The other rows, and the gradient and HVP counts at 50 K and 30 K, were recorded on base commit `31fc7631` with the dense Hill spectrum.
+The gradient counts of the 100 K secant rows and of the H + CH4 rows were measured again with the gradients between the saddle and the orbit, 3 in each.
 The malonaldehyde rows are the status lines `si-malonaldehyde-rgpot` prints.
 Proton and H + CH4 temperatures are `pre_codata_kelvin(T)`.
 Malonaldehyde temperatures are raw kelvin, as the driver uses.
@@ -25,8 +27,8 @@ The 20 K and 10 K proton GY values are `PROTON_GY_REFEREES`, the independent ref
 | 150 | Powell | `1114.3970945063` | `5.03e-5` | `1.57e-8` | 3447 | 1028 | rate |
 | 150 | Bofill | `1114.3970945081` | `5.03e-5` | `1.39e-8` | 3373 | 1028 | rate |
 | 100 | products | `2150.6218435743` | `6.77e-5` | `2.97e-8` | 2957 | 20817 | rate |
-| 100 | Powell | `2150.6218439971` | `5.87e-5` | `4.53e-7` | 7454 | 2052 | rate |
-| 100 | Bofill | `2150.6218459925` | `7.30e-5` | `2.45e-6` | 7355 | 2052 | rate |
+| 100 | Powell | `2150.6218439971` | `5.87e-5` | `4.53e-7` | 7457 | 2052 | rate |
+| 100 | Bofill | `2150.6218459925` | `7.30e-5` | `2.45e-6` | 7358 | 2052 | rate |
 | 50 | Powell | | `2.24e-1` | | 7827 | 8196 | bar refusal |
 | 30 | Powell | | | | 8903 | 8196 | `UnresolvedHillMode` |
 | 20 | products | | | | 12476 | 106712 | `Index { 1, 0 }` |
@@ -54,9 +56,9 @@ One complex factor at order 65538 takes 69 GB, and the 20 K run was stopped befo
 
 | schedule | ln kappa | bar | referee distance | gradients | HVP count |
 |:---|---:|---:|---:|---:|---:|
-| products | `2.2734054462` | `6.13e-5` | `1.12e-8` | 994 | 4427 |
-| Powell | `2.2734053085` | `5.31e-5` | `1.27e-7` | 929 | 2334 |
-| Bofill | `2.2734047075` | `8.86e-5` | `7.27e-7` | 820 | 2334 |
+| products | `2.2734054462` | `6.13e-5` | `1.12e-8` | 997 | 4427 |
+| Powell | `2.2734053085` | `5.31e-5` | `1.27e-7` | 932 | 2334 |
+| Bofill | `2.2734047075` | `8.86e-5` | `7.27e-7` | 823 | 2334 |
 
 The comparison is `2.2734054350`, the shooting referee of `cbe_300k_agrees_with_the_shooting_referee_inside_its_bar`.
 That referee was `2.27340607912810677` on the surface with the rounded unit of its forces, and the exact unit moves it by `-6.441e-7`.
@@ -66,6 +68,7 @@ Some of them lie closer together than twice the Weyl radius, so the matching rad
 ## Malonaldehyde (rgpot libxtb engine, Richardson HVP)
 
 Engine forces include four per HVP.
+The Powell rows were recorded before that schedule compared the energies with the gradients, which takes up to 63 engine forces more.
 
 | T (K) | schedule | ln kappa | bar | engine forces | HVP count | outcome |
 |---:|:---|---:|---:|---:|---:|:---|

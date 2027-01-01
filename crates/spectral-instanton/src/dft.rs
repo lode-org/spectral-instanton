@@ -28,7 +28,11 @@ use crate::hill::{hill_log_ratio_on_orbit, logdet_tolerance, translation_level, 
 use crate::outward::add_up;
 #[cfg(feature = "gpridge")]
 use crate::index::vibrational_spectrum;
+#[cfg(feature = "gpridge")]
+use crate::linalg;
 use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse};
+#[cfg(feature = "gpridge")]
+use crate::orbit_response::{curvature_weights, nodes_for_weights, period_mean};
 use crate::pbc::{displacement, prepare_cell};
 #[cfg(feature = "gpridge")]
 use crate::pes::Phase;
@@ -1171,6 +1175,162 @@ pub fn learned_log_2sinh_error<O: Pes>(
         return Err(SiError::NonFiniteCurvature);
     }
     Ok(error)
+}
+
+/// What [`learn_curvature_along_orbit`] reached.
+#[cfg(feature = "gpridge")]
+#[derive(Debug, Clone, Copy)]
+pub struct OrbitCurvature {
+    /// Error of `-(1/2) ln|det|` from the learned curvatures along the whole orbit.
+    pub error: f64,
+    /// The part of it that is the posterior deviation of the surface.
+    pub deviation: f64,
+    /// The part that the noise of the forces has in a curvature from one pair.
+    pub noise: f64,
+    /// The part that the learned curvature has beside the slope of the learned force.
+    pub beside: f64,
+    /// Geometries where forces were bought.
+    pub forces: usize,
+}
+
+/// Buy forces beside the orbit until its determinant is known within their noise, and
+/// return the error that is left.
+///
+/// Forces on the orbit say little about the curvature across it. To first order a change
+/// `dH` of the Hessian moves `-(1/2) ln|det|` by the mean over the period of `tr(A dH)`,
+/// with the weight `A` of the orbit's fluctuations. The posterior deviation of that trace,
+/// averaged over the period, is the deviation of the determinant if all times err
+/// together, and is above it otherwise.
+///
+/// Forces are bought in pairs, `step` to both sides of the orbit, at the time where the
+/// deviation is largest and along the axis of `A` that has most of it. The rule for the
+/// end is that of [`active_curvature_refine`]: the deviation is at most what the noise
+/// of the forces does to a curvature from such a pair.
+///
+/// The error is the deviation, that noise, and what the learned curvature is beside the
+/// slope of the learned force over a step, as in [`learned_log_2sinh_error`].
+#[cfg(feature = "gpridge")]
+pub fn learn_curvature_along_orbit<O: Pes>(
+    pes: &mut GpCurvaturePes<O>,
+    orbit: &HillVerifyOrbit<'_>,
+    gradient_noise: f64,
+    step: f64,
+    counter: &mut CallCounter,
+) -> Result<OrbitCurvature, SiError> {
+    let d = orbit.masses.len();
+    if !(gradient_noise.is_finite() && gradient_noise >= 0.0 && step.is_finite() && step > 0.0) {
+        return Err(SiError::value(
+            "the curvature along an orbit needs a finite noise and a positive step",
+        ));
+    }
+    let hill_orbit = HillOrbit {
+        coeff: orbit.coeff,
+        k_count: orbit.k_count,
+        masses: orbit.masses,
+        beta: orbit.beta,
+        n_remove: hill_n_remove(orbit.motion, d)?,
+    };
+    let noise = gradient_noise / step;
+    let mut nq = orbit.min_nq.max(8);
+    let mut pairs: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut forces = 0;
+    loop {
+        pes.set_phase(Phase::Surrogate);
+        let mut sample = |pes: &mut GpCurvaturePes<O>, nq: usize| {
+            fluctuation_samples(
+                orbit.coeff,
+                orbit.k_count,
+                orbit.beta,
+                orbit.masses,
+                pes,
+                counter,
+                nq,
+            )
+        };
+        let (mut w, mut path) = sample(pes, nq)?;
+        let needed = nodes_for_weights(&w, nq, d, orbit.beta)?.next_power_of_two();
+        if needed > nq {
+            nq = needed;
+            pairs.clear();
+            (w, path) = sample(pes, nq)?;
+        }
+        let weights = curvature_weights(&hill_orbit, &w, nq)?;
+        let mut deviations = Vec::with_capacity(weights.len());
+        let mut noises = Vec::with_capacity(weights.len());
+        let mut axes = Vec::with_capacity(weights.len());
+        for (x, weight) in path.chunks_exact(d).zip(&weights) {
+            deviations.push(pes.hessian_trace_variance(x, weight)?.sqrt());
+            let (sizes, vectors) = linalg::eigh(weight, d)?;
+            noises.push(noise * sizes.iter().map(|size| size.abs()).sum::<f64>());
+            axes.push((sizes, vectors));
+        }
+        let axis_of = |t: usize, axis: usize| -> Vec<f64> {
+            (0..d).map(|row| axes[t].1[row * d + axis]).collect()
+        };
+        let deviation = period_mean(&deviations);
+        let allowed = period_mean(&noises);
+        if !(deviation.is_finite() && allowed.is_finite()) {
+            return Err(SiError::NonFiniteCurvature);
+        }
+        // Every axis of every node once is more than the surface can need. What is
+        // still open then stays in the error.
+        if deviation <= action_tolerance() + allowed || forces >= 2 * d * weights.len() {
+            let mut besides = Vec::with_capacity(weights.len());
+            for (t, x) in path.chunks_exact(d).take(weights.len()).enumerate() {
+                let mut beside = 0.0;
+                for (axis, size) in axes[t].0.iter().enumerate() {
+                    let u = axis_of(t, axis);
+                    let curvature: f64 = pes
+                        .directional(x, &u)?
+                        .value
+                        .iter()
+                        .zip(&u)
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    beside += size.abs() * curvature_beside_its_slope(pes, x, &u, step, curvature)?;
+                }
+                besides.push(beside);
+            }
+            let beside = period_mean(&besides);
+            let error = deviation + allowed + beside;
+            if !error.is_finite() {
+                return Err(SiError::NonFiniteCurvature);
+            }
+            return Ok(OrbitCurvature {
+                error,
+                deviation,
+                noise: allowed,
+                beside,
+                forces,
+            });
+        }
+        let widest = |values: &[f64]| {
+            (0..values.len())
+                .max_by(|&a, &b| values[a].total_cmp(&values[b]))
+                .unwrap_or(0)
+        };
+        let t = widest(&deviations);
+        let x = &path[t * d..][..d];
+        let mut parts = Vec::with_capacity(d);
+        for (axis, size) in axes[t].0.iter().enumerate() {
+            let u = axis_of(t, axis);
+            let along: Vec<f64> = (0..d * d)
+                .map(|cell| size * u[cell / d] * u[cell % d])
+                .collect();
+            parts.push(pes.hessian_trace_variance(x, &along)?);
+        }
+        let axis = widest(&parts);
+        let u = axis_of(t, axis);
+        let times = pairs.entry((t, axis)).or_insert(0);
+        *times += 1;
+        let reach = *times as f64 * step;
+        let places: Vec<f64> = [reach, -reach]
+            .iter()
+            .flat_map(|side| x.iter().zip(&u).map(move |(c, a)| c + side * a))
+            .collect();
+        pes.acquire(&places, 2)?;
+        forces += 2;
+    }
 }
 
 /// Rigid-mode count of `motion` for a coordinate vector of length `dof`.

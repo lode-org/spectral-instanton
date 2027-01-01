@@ -46,10 +46,11 @@ use spectral_instanton::{
     action_tolerance, cbe_masses, cell_motion, cold_ln_kappa_with_options, cosine_path,
     cosine_velocity, coupled_masses,
     dft::{
-        active_curvature_refine, certify_production_saddle, learned_log_2sinh_error,
-        ln_kappa_from_ts_product, probe_displacement_bohr, reactant_log_2sinh,
-        reactant_rigid_count, spectrum_log_2sinh, verified_hill_ratio, CrystalFrame, CrystalLayout,
-        DftPes, HillVerifyOrbit, VerifiedHill, TA_H_DIFFUSION_FACTOR_CM2,
+        active_curvature_refine, certify_production_saddle, learn_curvature_along_orbit,
+        learned_log_2sinh_error, ln_kappa_from_ts_product, probe_displacement_bohr,
+        reactant_log_2sinh, reactant_rigid_count, spectrum_log_2sinh, verified_hill_ratio,
+        CrystalFrame, CrystalLayout, DftPes, HillVerifyOrbit, VerifiedHill,
+        TA_H_DIFFUSION_FACTOR_CM2,
     },
     dealias_m, fluctuation_nq, hill_grid, imaginary_mode, kinetic_integrals, potential_integral,
     production_prefactor_with_limit, solve_orbit_with, surrogate_orbit, thermal_phase,
@@ -2227,6 +2228,37 @@ fn run_dft_ta_h() -> Result<bool, SiError> {
                 );
                     }
 
+                    let min_nq =
+                        hill_grid(&final_inst.coeff, k, d, &masses, beta, action_tolerance())?
+                            .max(prev_hill_nodes);
+                    let hill_verify_tol = action_tolerance() + noise_floor;
+                    let hill_orbit = HillVerifyOrbit {
+                        coeff: &final_inst.coeff,
+                        correction: &final_inst.correction,
+                        k_count: k,
+                        beta,
+                        masses: &masses,
+                        min_nq,
+                        tol: hill_verify_tol,
+                        motion,
+                    };
+                    let orbit_curvature = learn_curvature_along_orbit(
+                        &mut pes,
+                        &hill_orbit,
+                        gradient_noise,
+                        delta_probe,
+                        &mut counter,
+                    )?;
+                    refinement_err_u.push(orbit_curvature.error);
+                    eprintln!(
+                        "Ta+H {temp} K curvature along the orbit: error {:.3e} = deviation {:.3e} + noise {:.3e} + beside the slope {:.3e}, {} forces",
+                        orbit_curvature.error,
+                        orbit_curvature.deviation,
+                        orbit_curvature.noise,
+                        orbit_curvature.beside,
+                        orbit_curvature.forces
+                    );
+
                     // Orbit training changed the surface. The product taken before
                     // solve_orbit cancels in ln k and is not the product in ln κ.
                     pes.set_freeze_learning(true);
@@ -2259,20 +2291,6 @@ fn run_dft_ta_h() -> Result<bool, SiError> {
                     let (kinetic, b_int) =
                         kinetic_integrals(&final_inst.coeff, k, d, beta, &masses);
                     pes.set_phase(Phase::Hill);
-                    let min_nq =
-                        hill_grid(&final_inst.coeff, k, d, &masses, beta, action_tolerance())?
-                            .max(prev_hill_nodes);
-                    let hill_verify_tol = action_tolerance() + noise_floor;
-                    let hill_orbit = HillVerifyOrbit {
-                        coeff: &final_inst.coeff,
-                        correction: &final_inst.correction,
-                        k_count: k,
-                        beta,
-                        masses: &masses,
-                        min_nq,
-                        tol: hill_verify_tol,
-                        motion,
-                    };
                     let VerifiedHill {
                         ratio,
                         products: hill_hvps,
@@ -2374,12 +2392,13 @@ fn run_dft_ta_h() -> Result<bool, SiError> {
                     let dft_total = pes.oracle().calls();
                     let dft_delta = dft_total - dft_before;
                     let row = format!(
-                "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"regime\":\"instanton\",\"rate_policy\":\"rise_on_cooling_is_a_warning\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"cosines\":{k},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"ln_k_qtst_s\":{:.9},\"ln_kappa\":{ln_kappa:.9},\"action\":{action:.9},\"ln_det\":{:.9},\"hill_bar\":{published:.3e},\"hill_third_order\":{:.3e},\"phase\":{phase:.9},\"ln_k_s\":{ln_k_s:.9},\"ln_k_bar\":{published:.3e},\"status\":\"{status}\",\"warning\":\"{warning}\",\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0,\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}",
+                "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"regime\":\"instanton\",\"rate_policy\":\"rise_on_cooling_is_a_warning\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"cosines\":{k},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"ln_k_qtst_s\":{:.9},\"ln_kappa\":{ln_kappa:.9},\"action\":{action:.9},\"ln_det\":{:.9},\"hill_bar\":{published:.3e},\"orbit_curvature_bar\":{:.3e},\"hill_third_order\":{:.3e},\"phase\":{phase:.9},\"ln_k_s\":{ln_k_s:.9},\"ln_k_bar\":{published:.3e},\"status\":\"{status}\",\"warning\":\"{warning}\",\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0,\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}",
                 barrier_ha / HARTREE_PER_EV,
                 ratio.modes,
                 ratio.n_negative_kept,
                 ln_k_qtst - AU_TIME_S.ln(),
                 ratio.raw,
+                orbit_curvature.error,
                 ratio.third_order.abs(),
                 t_start.elapsed().as_secs_f64(),
                 started.elapsed().as_secs_f64(),

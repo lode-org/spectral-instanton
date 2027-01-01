@@ -3747,14 +3747,17 @@ The surrogate loop (=surrogate_orbit=) returns its last orbit together with the 
 =si-gpridge-cpmd --dft= buys forces around the saddle and the well until the learned curvatures are known within the noise of the forces, =--gradient-noise=. It needs a gpridge library with C ABI 1.27 or later.
 
 - Above the crossover temperature the rate is the harmonic one without tunnelling. Its error =ln_k_bar= holds what is not known about the learned curvatures and the noise of the forces. The error of the formula is not in it, so every row has the =status= =uncertain=. Where the bar itself is too wide for a rate, =warning= says that too.
-- Below the crossover temperature the rate has the orbit through the barrier and its determinant. The bar then also holds what is not known about the curvatures along that orbit, from three of its points, and how far the forces for the orbit moved the curvatures at the saddle. A move larger than their error is refused.
+- Below the crossover temperature the rate has the orbit through the barrier and its determinant. The bar then also holds what is not known about the curvatures along that orbit, and how far the forces for the orbit moved the curvatures at the saddle. A move larger than their error is refused.
+- Forces on the orbit say little about the curvature across it. So the program buys forces beside the orbit, in pairs, where the learned curvatures matter most for the determinant and are known worst, until they too are known within the noise of the forces. What is left is printed as =orbit_curvature_bar= and is part of =ln_k_bar=.
 - The bar follows the noise of the forces. For hydrogen at 100 to 155 K over barriers of 0.16 to 0.4 eV it was:
 
-  | =--gradient-noise= in hartree/bohr | =ln_k_bar= | What the rate is good for              |
-  |------------------------------------+------------+----------------------------------------|
-  | 1.94469e-4, the default            | 2 to 10    | nothing: a factor of 7 or more is open |
-  | 1e-5                               | 0.5 to 1.8 | a rough rate, to a factor of 1.6 to 6  |
-  | 1e-6                               | 0.1 to 0.5 | a rate to a factor of 1.1 to 1.7       |
+  | =--gradient-noise= in hartree/bohr | =ln_k_bar= | What the rate is good for               |
+  |------------------------------------+------------+-----------------------------------------|
+  | 1.94469e-4, the default            | 2.7 to 11  | nothing: a factor of 15 or more is open |
+  | 1e-5                               | 0.6 to 2   | a rough rate, to a factor of 1.8 to 7   |
+  | 1e-6                               | 0.1 to 0.6 | a rate to a factor of 1.1 to 1.8        |
+
+  At 100 K over 0.4 eV it was wider, 4.8 with 1e-5 and 1.4 with 1e-6. Far below the crossover temperature the determinant reacts strongly to a small change of the curvature along the path.
 
   The number has to be the noise that the forces of the DFT program really have, not the one you would like. Measure it, for example from the forces of one geometry with tighter settings, and tighten the program first. With a smaller number than the real noise the bars are too small, and the true rate can lie outside.
 - Below the crossover temperature every bar of a run also holds what is not known about the saddle at the coldest temperature of that run. So one much colder temperature widens the bars of the others and leaves their rates as they are: at 140 K the bar was 0.19 alone and 0.85 in a run that went down to 20 K. Ask for very cold temperatures in a run of their own.

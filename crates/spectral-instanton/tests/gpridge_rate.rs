@@ -260,10 +260,11 @@ fn assert_holds_the_rate_below(row: &Value) {
     assert_eq!(row["regime"], "instanton", "{row}");
     assert_eq!(row["status"], "uncertain", "{row}");
     let gap = row["ln_k_s"].as_f64().expect("a rate") - exact;
-    assert!(
-        gap.abs() <= row["ln_k_bar"].as_f64().expect("a bar"),
-        "gap {gap:e}: {row}"
-    );
+    let bar = row["ln_k_bar"].as_f64().expect("a bar");
+    assert!(gap.abs() <= bar, "gap {gap:e}: {row}");
+    // The bar has a part from the curvatures along the whole orbit.
+    let along = row["orbit_curvature_bar"].as_f64().expect("that part");
+    assert!(0.0 < along && along < bar, "{row}");
 }
 
 #[test]
